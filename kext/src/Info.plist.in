@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>English</string>
+	<key>CFBundleExecutable</key>
+	<string>@EXEC_NAME@</string>
+	<key>CFBundleIdentifier</key>
+	<string>@BUNDLE_ID@</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>KrakenFS</string>
+	<key>CFBundlePackageType</key>
+	<string>KEXT</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleSignature</key>
+	<string>????</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>MacOSX</string>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Based on the osxfuse 3.8.3 kernel extension. Copyright (c) 2006-2008 Amit Singh/Google Inc., 2010 Tuxera Inc., 2011-2018 Benjamin Fleischer. BSD-style licence, see NOTICE.</string>
+	<key>OSBundleLibraries</key>
+	<dict>
+		<key>com.apple.kpi.bsd</key>
+		<string>@KPI_VERSION@</string>
+		<key>com.apple.kpi.iokit</key>
+		<string>@KPI_VERSION@</string>
+		<key>com.apple.kpi.libkern</key>
+		<string>@KPI_VERSION@</string>
+		<key>com.apple.kpi.mach</key>
+		<string>@KPI_VERSION@</string>
+		<key>com.apple.kpi.unsupported</key>
+		<string>@KPI_VERSION@</string>
+	</dict>
+</dict>
+</plist>

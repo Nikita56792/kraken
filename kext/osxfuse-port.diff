@@ -1,0 +1,3305 @@
+diff -ruN -x I src/common/fuse_param.h krakenfs/src/common/fuse_param.h
+--- osxfuse/common/fuse_param.h	2026-09-26 17:27:58
++++ krakenfs/src/common/fuse_param.h	2026-09-26 17:27:58
+@@ -28,6 +28,14 @@
+     #define M_OSXFUSE_ENABLE_SPECFS                     0
+     #define M_OSXFUSE_ENABLE_TSLOCKING                  1
+     #define M_OSXFUSE_ENABLE_UNSUPPORTED                1
++
++    /*
++     * KrakenFS: never register the legacy "macfuse" sysctl tree (it would
++     * clash with other FUSE implementations).
++     */
++    #ifndef OSXFUSE_ENABLE_MACFUSE_MODE
++        #define OSXFUSE_ENABLE_MACFUSE_MODE             0
++    #endif
+     #define M_OSXFUSE_ENABLE_XATTR                      1
+     #define M_OSXFUSE_ENABLE_DSELECT                    1
+ 
+@@ -83,15 +91,12 @@
+ #endif
+ #define OSXFUSE_BUNDLE_PREFIX           FUSE_PP_STRINGIFY(OSXFUSE_BUNDLE_PREFIX_LITERAL)
+ 
+-#define OSXFUSE_BUNDLE_PATH             OSXFUSE_BUNDLE_PREFIX "/Library/Filesystems/osxfuse.fs"
++#define OSXFUSE_BUNDLE_PATH             OSXFUSE_BUNDLE_PREFIX "/Library/Filesystems/" OSXFUSE_NAME ".fs"
+ #define OSXFUSE_RESOURCES_PATH          OSXFUSE_BUNDLE_PATH "/Contents/Resources"
+ #define OSXFUSE_EXTENSIONS_PATH         OSXFUSE_BUNDLE_PATH "/Contents/Extensions"
+-#define OSXFUSE_KEXT_NAME               "osxfuse.kext"
+-#define OSXFUSE_LOAD_PROG               OSXFUSE_RESOURCES_PATH "/load_osxfuse"
+-#define OSXFUSE_MOUNT_PROG              OSXFUSE_RESOURCES_PATH "/mount_osxfuse"
++#define OSXFUSE_KEXT_NAME               OSXFUSE_DISPLAY_NAME ".kext"
++#define OSXFUSE_MOUNT_PROG              OSXFUSE_RESOURCES_PATH "/mount_" OSXFUSE_NAME
+ #define OSXFUSE_VOLUME_ICON             OSXFUSE_RESOURCES_PATH "/Volume.icns"
+-#define SYSTEM_KEXTLOAD                 "/sbin/kextload"
+-#define SYSTEM_KEXTUNLOAD               "/sbin/kextunload"
+ 
+ /*
+  * User Control
+@@ -127,8 +132,6 @@
+  * File system interface
+  */
+ 
+-#define FUSE_MAX_UPL_SIZE                       8192
+-
+ /*
+  * This is the default block size of the virtual storage devices that are
+  * implicitly implemented by the FUSE kernel extension. This can be changed
+@@ -144,11 +147,17 @@
+  * devices. It can be changed on a per-mount and per-file basis.
+  *
+  * Nevertheless, the I/O size must be at least as big as the block size.
++ *
++ * KrakenFS: PAGE_SIZE is not a compile-time constant on arm64 (it is 16 KiB on
++ * Apple silicon), so the limits are given in bytes. The kernel rounds the
++ * requested I/O size up to a power of two in [FUSE_MIN_IOSIZE,
++ * FUSE_MAX_IOSIZE]. FUSE_MAX_IOSIZE must not exceed the maximum UPL size of
++ * the cluster layer (64 MiB, MAX_UPL_SIZE_BYTES).
+  */
+-#define FUSE_DEFAULT_IOSIZE                     (16 * PAGE_SIZE)
++#define FUSE_DEFAULT_IOSIZE                     (1024 * 1024)        /*  1 MiB */
+ 
+-#define FUSE_MIN_IOSIZE                         PAGE_SIZE
+-#define FUSE_MAX_IOSIZE                         (FUSE_MAX_UPL_SIZE * PAGE_SIZE)
++#define FUSE_MIN_IOSIZE                         (16 * 1024)          /* 16 KiB */
++#define FUSE_MAX_IOSIZE                         (16 * 1024 * 1024)   /* 16 MiB */
+ 
+ /* User-Kernel IPC buffer */
+ 
+@@ -169,6 +178,20 @@
+      * through the vfs.generic.osxfuse.* sysctl interface.
+      */
+     #define FUSE_DEFAULT_MAX_FREE_TICKETS       1024
++
++    /*
++     * KrakenFS: upper bound for the size of an unsolicited notification
++     * (FUSE_NOTIFY_*) written by the daemon. The largest supported
++     * notification carries a name of at most FUSE_MAXNAMLEN bytes.
++     */
++    #define FUSE_MAX_NOTIFY_SIZE                4096
++
++    /*
++     * KrakenFS: a max_write value announced in the FUSE_INIT reply is only
++     * honoured if it is at least this large (0 or garbage means "no limit
++     * announced", which is what osxfuse assumed).
++     */
++    #define FUSE_MIN_MAX_WRITE                  4096
+     #define FUSE_DEFAULT_IOV_PERMANENT_BUFSIZE  (1 << 19)
+     #define FUSE_DEFAULT_IOV_CREDIT             16
+ 
+diff -ruN -x I src/common/fuse_version.h krakenfs/src/common/fuse_version.h
+--- osxfuse/common/fuse_version.h	2026-09-26 17:27:58
++++ krakenfs/src/common/fuse_version.h	2026-09-26 17:27:58
+@@ -12,15 +12,22 @@
+ 
+ /* File system name */
+ 
+-#define OSXFUSE_NAME_LITERAL                osxfuse
+-#define OSXFUSE_DISPLAY_NAME_LITERAL        OSXFUSE
++/*
++ * KrakenFS: renamed so that it can coexist with macFUSE / osxfuse.
++ *   file system type name   krakenfs
++ *   device nodes            /dev/krakenfs0 ... /dev/krakenfs63
++ *   sysctl subtree          vfs.generic.krakenfs.*
++ *   bundle identifier       com.kraken.filesystems.krakenfs
++ */
++#define OSXFUSE_NAME_LITERAL                krakenfs
++#define OSXFUSE_DISPLAY_NAME_LITERAL        KrakenFS
+ 
+ #define OSXFUSE_NAME                        FUSE_PP_STRINGIFY(OSXFUSE_NAME_LITERAL)
+ #define OSXFUSE_DISPLAY_NAME                FUSE_PP_STRINGIFY(OSXFUSE_DISPLAY_NAME_LITERAL)
+ 
+ /* Identifier */
+ 
+-#define OSXFUSE_IDENTIFIER_LITERAL          com.github.osxfuse
++#define OSXFUSE_IDENTIFIER_LITERAL          com.kraken
+ #define OSXFUSE_BUNDLE_IDENTIFIER_LITERAL   OSXFUSE_IDENTIFIER_LITERAL.filesystems.OSXFUSE_NAME_LITERAL
+ 
+ #define OSXFUSE_IDENTIFIER                  FUSE_PP_STRINGIFY(OSXFUSE_IDENTIFIER_LITERAL)
+@@ -28,8 +35,13 @@
+ 
+ /* Version */
+ 
+-#define OSXFUSE_VERSION_LITERAL             3.8.3
+-#define OSXFUSE_TIMESTAMP                   __DATE__ ", " __TIME__
++/* 1.0.0 = osxfuse 3.8.3 kernel extension ported to arm64e / macOS 27 */
++#define OSXFUSE_VERSION_LITERAL             1.0.0
++#ifdef KRAKENFS_BUILD_TIMESTAMP
++    #define OSXFUSE_TIMESTAMP               KRAKENFS_BUILD_TIMESTAMP
++#else
++    #define OSXFUSE_TIMESTAMP               "unknown build time"
++#endif
+ 
+ #define OSXFUSE_VERSION                     FUSE_PP_STRINGIFY(OSXFUSE_VERSION_LITERAL)
+ 
+diff -ruN -x I src/fuse.h krakenfs/src/fuse.h
+--- osxfuse/fuse.h	2026-09-26 17:27:58
++++ krakenfs/src/fuse.h	2026-09-26 17:27:58
+@@ -14,9 +14,17 @@
+ #include <libkern/OSMalloc.h>
+ #include <mach/mach_types.h>
+ #include <sys/kernel_types.h>
++#include <sys/param.h>
+ #include <sys/types.h>
+ #include <vfs/vfs_support.h>
+ 
++/*
++ * KrakenFS: IOKit's min()/max() macros are deprecated; use the sys/param.h
++ * MIN()/MAX() macros (all call sites pass side-effect free arguments).
++ */
++#define FUSE_MIN(a, b) MIN((a), (b))
++#define FUSE_MAX(a, b) MAX((a), (b))
++
+ #ifndef _FUSE_KERNEL_H_
+     #define _FUSE_KERNEL_H_
+     #include "fuse_kernel.h"
+@@ -130,18 +138,44 @@
+ 
+ extern int32_t fuse_memory_allocated;
+ 
++/*
++ * KrakenFS: allocation that may fail. Returns NULL instead of panicking and
++ * refuses sizes that do not fit OSMalloc()'s 32-bit size argument (the
++ * original code silently truncated them).
++ */
+ FUSE_INLINE
+ void *
++FUSE_OSMalloc_canfail(size_t size, OSMallocTag tag)
++{
++    void *addr;
++
++    if (size == 0 || size > (size_t)INT32_MAX) {
++        return NULL;
++    }
++
++    addr = OSMalloc((uint32_t)size, tag);
++    if (addr) {
++        FUSE_OSAddAtomic((SInt32)size, (SInt32 *)&fuse_memory_allocated);
++    }
++
++    return addr;
++}
++
++/*
++ * Allocation that must not fail. Only used for small, kernel-controlled
++ * sizes (tickets, nodes, request headers); daemon-controlled sizes go through
++ * FUSE_OSMalloc_canfail().
++ */
++FUSE_INLINE
++void *
+ FUSE_OSMalloc(size_t size, OSMallocTag tag)
+ {
+-    void *addr = OSMalloc((uint32_t)size, tag);
++    void *addr = FUSE_OSMalloc_canfail(size, tag);
+ 
+     if (!addr) {
+-        panic("osxfuse: memory allocation failed (size=%lu)", size);
++        panic("krakenfs: memory allocation failed (size=%lu)", size);
+     }
+ 
+-    FUSE_OSAddAtomic((UInt32)size, (SInt32 *)&fuse_memory_allocated);
+-
+     return addr;
+ }
+ 
+@@ -151,10 +185,11 @@
+ {
+     OSFree(addr, (uint32_t)size, tag);
+ 
+-    FUSE_OSAddAtomic(-(UInt32)(size), (SInt32 *)&fuse_memory_allocated);
++    FUSE_OSAddAtomic(-(SInt32)(size), (SInt32 *)&fuse_memory_allocated);
+ }
+ 
+ #else /* !FUSE_COUNT_MEMORY */
++#  error "KrakenFS requires FUSE_COUNT_MEMORY (FUSE_OSMalloc_canfail)"
+ #  define FUSE_OSAddAtomic(amount, value)    {}
+ #  define FUSE_OSMalloc(size, tag)           OSMalloc((uint32_t)(size), (tag))
+ #  define FUSE_OSFree(addr, size, tag)       OSFree((addr), (size), (tag))
+@@ -168,7 +203,7 @@
+ 
+     data = FUSE_OSMalloc(newsize, fuse_malloc_tag);
+     if (!data) {
+-        panic("osxfuse: OSMalloc failed in realloc");
++        panic("krakenfs: OSMalloc failed in realloc");
+     }
+ 
+     FUSE_OSFree(oldptr, oldsize, fuse_malloc_tag);
+@@ -183,7 +218,7 @@
+ {
+     void *data;
+ 
+-    data = FUSE_OSMalloc(newsize, fuse_malloc_tag);
++    data = FUSE_OSMalloc_canfail(newsize, fuse_malloc_tag);
+     if (!data) {
+         goto out;
+     } else {
+diff -ruN -x I src/fuse_biglock_vnops.c krakenfs/src/fuse_biglock_vnops.c
+--- osxfuse/fuse_biglock_vnops.c	2026-09-26 17:27:58
++++ krakenfs/src/fuse_biglock_vnops.c	2026-09-26 17:27:58
+@@ -737,7 +737,7 @@
+     { &vnop_close_desc,         (fuse_vnode_op_t) fuse_biglock_vnop_close         },
+ //  { &vnop_copyfile_desc,      (fuse_vnode_op_t) fuse_biglock_vnop_copyfile      },
+     { &vnop_create_desc,        (fuse_vnode_op_t) fuse_biglock_vnop_create        },
+-    { &vnop_default_desc,       (fuse_vnode_op_t) vn_default_error        },
++    { &vnop_default_desc,       (fuse_vnode_op_t)(void (*)(void))vn_default_error },
+     { &vnop_exchange_desc,      (fuse_vnode_op_t) fuse_biglock_vnop_exchange      },
+     { &vnop_fsync_desc,         (fuse_vnode_op_t) fuse_biglock_vnop_fsync         },
+     { &vnop_getattr_desc,       (fuse_vnode_op_t) fuse_biglock_vnop_getattr       },
+diff -ruN -x I src/fuse_biglock_vnops.h krakenfs/src/fuse_biglock_vnops.h
+--- osxfuse/fuse_biglock_vnops.h	2026-09-26 17:27:58
++++ krakenfs/src/fuse_biglock_vnops.h	2026-09-26 17:27:58
+@@ -73,6 +73,9 @@
+ 	do { \
+ 		errno_t res; \
+ 		struct fuse_data *data __unused = fuse_get_mpdata((mp)); \
++		if (data == NULL) { /* KrakenFS: no private data (yet) */ \
++			return ENXIO; \
++		} \
+ 		fuse_biglock_lock(data->biglock); \
+ 		res = vfsop(mp, ##args); \
+ 		fuse_biglock_unlock(data->biglock); \
+diff -ruN -x I src/fuse_device.c krakenfs/src/fuse_device.c
+--- osxfuse/fuse_device.c	2026-09-26 17:27:58
++++ krakenfs/src/fuse_device.c	2026-09-26 17:27:58
+@@ -106,9 +106,28 @@
+ fuse_reject_answers(struct fuse_data *data)
+ {
+     struct fuse_ticket *ftick;
++    TAILQ_HEAD(, fuse_ticket) rejected;
+ 
++    /*
++     * KrakenFS: the original code took each ticket's tk_mtx while holding
++     * aw_mtx. fticket_wait_answer() and fuse_device_read() hold tk_mtx while
++     * queueing a FUSE_INTERRUPT, which takes aw_mtx (fuse_insert_callback):
++     * an ABBA deadlock between device close and a signalled request. Move the
++     * tickets to a private list under aw_mtx, then answer them without it.
++     * Ownership is unchanged: the reference held by the answer list is
++     * transferred to the private list and dropped below.
++     */
++    TAILQ_INIT(&rejected);
++
+     fuse_lck_mtx_lock(data->aw_mtx);
+     while ((ftick = fuse_aw_pop(data))) {
++        TAILQ_INSERT_TAIL(&rejected, ftick, tk_aw_link);
++    }
++    fuse_lck_mtx_unlock(data->aw_mtx);
++
++    while ((ftick = TAILQ_FIRST(&rejected))) {
++        TAILQ_REMOVE(&rejected, ftick, tk_aw_link);
++
+         fuse_lck_mtx_lock(ftick->tk_mtx);
+         fticket_set_answered(ftick);
+         ftick->tk_aw_errno = ENOTCONN;
+@@ -116,7 +135,6 @@
+         fuse_lck_mtx_unlock(ftick->tk_mtx);
+         fuse_ticket_release(ftick);
+     }
+-    fuse_lck_mtx_unlock(data->aw_mtx);
+ }
+ 
+ /* /dev/osxfuseN implementation */
+@@ -133,28 +151,24 @@
+ #  define fuse_device_select (d_select_t*)enodev
+ #endif /* M_OSXFUSE_ENABLE_DSELECT */
+ 
++/*
++ * KrakenFS: use the SDK's eno_* helpers (sys/conf.h) for the unused entry
++ * points instead of casting enodev() to incompatible function types.
++ */
+ static struct cdevsw fuse_device_cdevsw = {
+     /* open     */ fuse_device_open,
+     /* close    */ fuse_device_close,
+     /* read     */ fuse_device_read,
+     /* write    */ fuse_device_write,
+     /* ioctl    */ fuse_device_ioctl,
+-    /* stop     */ (d_stop_t *)enodev,
+-    /* reset    */ (d_reset_t *)enodev,
++    /* stop     */ eno_stop,
++    /* reset    */ eno_reset,
+     /* ttys     */ 0,
+     /* select   */ fuse_device_select,
+-    /* mmap     */ (d_mmap_t *)enodev,
+-    /* strategy */ (d_strategy_t *)enodev_strat,
+-#ifdef d_getc_t
+-    /* getc     */ (d_getc_t *)enodev,
+-#else
+-    /* reserved */ (void *)enodev,
+-#endif
+-#ifdef d_putc_t
+-    /* putc     */ (d_putc_t *)enodev,
+-#else
+-    /* reserved */ (void *)enodev,
+-#endif
++    /* mmap     */ eno_mmap,
++    /* strategy */ eno_strat,
++    /* reserved */ eno_getc,
++    /* reserved */ eno_putc,
+     /* flags    */ D_TTY,
+ };
+ 
+@@ -174,16 +188,11 @@
+ 
+     unit = minor(dev);
+     if ((unit >= OSXFUSE_NDEVICES) || (unit < 0)) {
+-        FUSE_DEVICE_GLOBAL_UNLOCK();
++        /* KrakenFS: the global lock is not held here; do not unlock it. */
+         return ENOENT;
+     }
+ 
+     fdev = FUSE_DEVICE_FROM_UNIT(unit);
+-    if (!fdev) {
+-        FUSE_DEVICE_GLOBAL_UNLOCK();
+-        IOLog("osxfuse: device found with no softc\n");
+-        return ENXIO;
+-    }
+ 
+     FUSE_DEVICE_GLOBAL_LOCK();
+ 
+@@ -243,22 +252,25 @@
+     fuse_trace_printf_func();
+ 
+     unit = minor(dev);
+-    if (unit >= OSXFUSE_NDEVICES) {
++    if ((unit >= OSXFUSE_NDEVICES) || (unit < 0)) {
+         return ENOENT;
+     }
+ 
+     fdev = FUSE_DEVICE_FROM_UNIT(unit);
+-    if (!fdev) {
+-        return ENXIO;
+-    }
+ 
++    FUSE_DEVICE_LOCAL_LOCK(fdev);
++
+     data = fdev->data;
+     if (!data) {
+-        panic("osxfuse: no device private data in device_close");
++        /*
++         * KrakenFS: was a panic. Nothing to tear down, but still drop the
++         * use count taken in fuse_device_open().
++         */
++        FUSE_DEVICE_LOCAL_UNLOCK(fdev);
++        IOLog("krakenfs: no device private data in device_close\n");
++        goto out;
+     }
+ 
+-    FUSE_DEVICE_LOCAL_LOCK(fdev);
+-
+     fdata_set_dead(data, true);
+ 
+     data->dataflags &= ~FSESS_OPENED;
+@@ -276,6 +288,7 @@
+ 
+     FUSE_DEVICE_LOCAL_UNLOCK(fdev);
+ 
++out:
+     FUSE_DEVICE_GLOBAL_LOCK();
+ 
+     /*
+@@ -307,12 +320,21 @@
+ 
+     fuse_trace_printf_func();
+ 
+-    fdev = FUSE_DEVICE_FROM_UNIT(minor(dev));
+-    if (!fdev) {
++    if ((minor(dev) < 0) || (minor(dev) >= OSXFUSE_NDEVICES)) {
+         return ENXIO;
+     }
+ 
++    fdev = FUSE_DEVICE_FROM_UNIT(minor(dev));
++
++    /*
++     * The device is open (we are called through an open file descriptor), so
++     * fdev->data cannot be destroyed underneath us: it is only released in
++     * fuse_device_close() or, after the device has been closed, at unmount.
++     */
+     data = fdev->data;
++    if (!data) {
++        return ENXIO;
++    }
+ 
+     fuse_lck_mtx_lock(data->ms_mtx);
+ 
+@@ -380,7 +402,7 @@
+             break;
+ 
+         default:
+-            panic("osxfuse: unknown message type %d for ticket %p",
++            panic("krakenfs: unknown message type %d for ticket %p",
+                   ftick->tk_ms_type, ftick);
+     }
+ 
+@@ -448,18 +470,24 @@
+ 
+     fuse_trace_printf_func();
+ 
+-    fdev = FUSE_DEVICE_FROM_UNIT(minor(dev));
+-    if (!fdev) {
++    if ((minor(dev) < 0) || (minor(dev) >= OSXFUSE_NDEVICES)) {
+         return ENXIO;
+     }
+ 
++    fdev = FUSE_DEVICE_FROM_UNIT(minor(dev));
++
+     data = fdev->data;
++    if (!data) {
++        return ENXIO;
++    }
+     if (fdata_dead_get(data)) {
+         return ENOTCONN;
+     }
+ 
++    bzero(&ohead, sizeof(ohead));
++
+     if (uio_resid(uio) < (user_ssize_t)sizeof(struct fuse_out_header)) {
+-        IOLog("osxfuse: Incorrect header size. Got %lld, expected at least %lu\n",
++        IOLog("krakenfs: Incorrect header size. Got %lld, expected at least %lu\n",
+               uio_resid(uio), sizeof(struct fuse_out_header));
+         return EINVAL;
+     }
+@@ -471,19 +499,17 @@
+     /* begin audit */
+ 
+     if (uio_resid(uio) + sizeof(struct fuse_out_header) != ohead.len) {
+-        IOLog("osxfuse: message body size does not match that in the header\n");
++        IOLog("krakenfs: message body size does not match that in the header\n");
+         return EINVAL;
+     }
+ 
+     if (uio_resid(uio) && ohead.unique && ohead.error) {
+-        IOLog("osxfuse: non-zero error for a message with a body\n");
++        IOLog("krakenfs: non-zero error for a message with a body\n");
+         return EINVAL;
+     }
+ 
+     /* end audit */
+ 
+-    data = fdev->data;
+-
+     if (!ohead.unique) {
+         /* Unsolicited notification */
+         err = fuse_ipc_notify_handler(data, ohead.error, uio);
+@@ -546,7 +572,7 @@
+ 
+     fuse_cdev_major = cdevsw_add(cdevsw_index, &fuse_device_cdevsw);
+     if (fuse_cdev_major == -1) {
+-        IOLog("osxfuse: Failed to register major device number\n");
++        IOLog("krakenfs: Failed to register major device number\n");
+         goto error;
+     }
+ 
+@@ -616,7 +642,7 @@
+             FUSE_DEVICE_GLOBAL_UNLOCK();
+             proc_name(fuse_device_table[i].pid, p_comm, MAXCOMLEN + 1);
+ 
+-            IOLog("osxfuse: /dev/" OSXFUSE_DEVICE_BASENAME "%d is still active "
++            IOLog("krakenfs: /dev/" OSXFUSE_DEVICE_BASENAME "%d is still active "
+                   "(pid=%d %s)\n", i, fuse_device_table[i].pid, p_comm);
+             return KERN_FAILURE;
+         }
+@@ -626,7 +652,7 @@
+             FUSE_DEVICE_GLOBAL_UNLOCK();
+             proc_name(fuse_device_table[i].pid, p_comm, MAXCOMLEN + 1);
+             /* The pid can't possibly be active here. */
+-            IOLog("osxfuse: /dev/" OSXFUSE_DEVICE_BASENAME "%d has a lingering "
++            IOLog("krakenfs: /dev/" OSXFUSE_DEVICE_BASENAME "%d has a lingering "
+                   "mount (pid=%d, %s)\n", i, fuse_device_table[i].pid, p_comm);
+             return KERN_FAILURE;
+         }
+@@ -646,7 +672,7 @@
+ 
+     ret = cdevsw_remove(fuse_cdev_major, &fuse_device_cdevsw);
+     if (ret != fuse_cdev_major) {
+-        IOLog("osxfuse: fuse_cdev_major != return from cdevsw_remove()\n");
++        IOLog("krakenfs: fuse_cdev_major != return from cdevsw_remove()\n");
+     }
+ 
+     fuse_cdev_major = -1;
+@@ -668,11 +694,12 @@
+ 
+     fuse_trace_printf_func();
+ 
+-    fdev = FUSE_DEVICE_FROM_UNIT(minor(dev));
+-    if (!fdev) {
++    if ((minor(dev) < 0) || (minor(dev) >= OSXFUSE_NDEVICES)) {
+         return ENXIO;
+     }
+ 
++    fdev = FUSE_DEVICE_FROM_UNIT(minor(dev));
++
+     FUSE_DEVICE_LOCAL_LOCK(fdev);
+ 
+     data = fdev->data;
+@@ -711,27 +738,41 @@
+      */
+     case FUSEDEVIOCALTERVNODEFORINODE:
+         {
+-            HNodeRef hn;
+-            vnode_t  vn;
++            HNodeRef hn = NULL;
++            vnode_t  vn = NULLVP;
+             fuse_device_t dummy_device = data->fdev;
+ 
+             struct fuse_avfi_ioctl *avfi = (struct fuse_avfi_ioctl *)udata;
+ 
+-            ret = HNodeLookupRealQuickIfExists(dummy_device, avfi->inode,
+-                                               0 /* fork index */, &hn, &vn);
+-            if (ret) {
++            /*
++             * KrakenFS: only valid on a mounted, initialised file system,
++             * and the vnode work (vnode_getwithvid(), ubc_msync(), ...) must
++             * not be done while holding the device mutex: fdata_set_dead()
++             * (called from request timeouts in arbitrary vnops) takes the
++             * device mutex, which could deadlock against a vnode that is
++             * being reclaimed. The device is open (we are called through an
++             * open file descriptor), so data stays valid after unlocking.
++             */
++            if (data->mount_state != FM_MOUNTED ||
++                !(data->dataflags & FSESS_INITED) ||
++                fdata_dead_get(data)) {
++                ret = ENXIO;
+                 break;
+             }
+ 
+-            assert(vn != NULL);
++            FUSE_DEVICE_LOCAL_UNLOCK(fdev);
+ 
+-            ret = fuse_internal_ioctl_avfi(vn, (vfs_context_t)0, avfi);
+-
+-            if (vn) {
++            ret = HNodeLookupRealQuickIfExists(dummy_device, avfi->inode,
++                                               0 /* fork index */, &hn, &vn);
++            if (ret == 0 && vn != NULLVP) {
++                ret = fuse_internal_ioctl_avfi(vn, (vfs_context_t)0, avfi);
+                 vnode_put(vn);
++            } else if (ret == 0) {
++                ret = ENOENT;
+             }
++
++            return ret;
+         }
+-        break;
+ 
+     default:
+         break;
+@@ -755,18 +796,16 @@
+     fuse_trace_printf_func();
+ 
+     unit = minor(dev);
+-    if (unit >= OSXFUSE_NDEVICES) {
++    if ((unit >= OSXFUSE_NDEVICES) || (unit < 0)) {
+         return 1;
+     }
+ 
+     fdev = FUSE_DEVICE_FROM_UNIT(unit);
+-    if (!fdev) {
+-        return 1;
+-    }
+ 
+     data = fdev->data;
+     if (!data) {
+-        panic("osxfuse: no device private data in device_select");
++        /* KrakenFS: was a panic; report "ready" so that read() fails. */
++        return 1;
+     }
+ 
+     switch (which) {
+@@ -865,6 +904,12 @@
+     struct fuse_data *data = fdev->data;
+     if (data) {
+         mount_t mp = data->mp;
++
++        /* KrakenFS: data->mp is NULL while the device is open but unmounted. */
++        if (data->mount_state != FM_MOUNTED || mp == NULL) {
++            FUSE_DEVICE_LOCAL_UNLOCK(fdev);
++            return ENXIO;
++        }
+ 
+         if (vfs_busy(mp, LK_NOWAIT)) {
+             FUSE_DEVICE_LOCAL_UNLOCK(fdev);
+diff -ruN -x I src/fuse_file.c krakenfs/src/fuse_file.c
+--- osxfuse/fuse_file.c	2026-09-26 17:27:58
++++ krakenfs/src/fuse_file.c	2026-09-26 17:27:58
+@@ -42,9 +42,10 @@
+     fufh = &(fvdat->fufh[fufh_type]);
+ 
+     if (FUFH_IS_VALID(fufh)) {
+-        panic("osxfuse: filehandle_get called despite valid fufh (type=%d)",
++        /* KrakenFS: was a panic (callers check validity first). */
++        IOLog("krakenfs: filehandle_get called despite valid fufh (type=%d)\n",
+               fufh_type);
+-        /* NOTREACHED */
++        return EBUSY;
+     }
+ 
+     /*
+@@ -56,7 +57,7 @@
+     if (vnode_isdir(vp)) {
+         op = FUSE_OPENDIR;
+         if (fufh_type != FUFH_RDONLY) {
+-            IOLog("osxfuse: non-rdonly fufh requested for directory\n");
++            IOLog("krakenfs: non-rdonly fufh requested for directory\n");
+             fufh_type = FUFH_RDONLY;
+         }
+     }
+@@ -88,7 +89,7 @@
+             cache_purge(vp);
+         }
+ #if M_OSXFUSE_ENABLE_UNSUPPORTED
+-        IOLog("osxfuse: filehandle_get: failed for %s "
++        IOLog("krakenfs: filehandle_get: failed for %s "
+               "(type=%d, err=%d, caller=%p)\n",
+               (vname) ? vname : "?", fufh_type, err,
+                __builtin_return_address(0));
+@@ -141,9 +142,10 @@
+     fufh = &(fvdat->fufh[fufh_type]);
+ 
+     if (FUFH_IS_VALID(fufh)) {
+-        panic("osxfuse: filehandle_put called on a valid fufh (type=%d)",
++        /* KrakenFS: was a panic (callers reset the use count first). */
++        IOLog("krakenfs: filehandle_put called on a valid fufh (type=%d)\n",
+               fufh_type);
+-        /* NOTREACHED */
++        return EBUSY;
+     }
+ 
+     if (fuse_isdeadfs_mp(vnode_mount(vp))) {
+diff -ruN -x I src/fuse_file.h krakenfs/src/fuse_file.h
+--- osxfuse/fuse_file.h	2026-09-26 17:27:58
++++ krakenfs/src/fuse_file.h	2026-09-26 17:27:58
+@@ -49,7 +49,7 @@
+     } else if (fflags & (PROT_READ | PROT_EXEC)) {
+         return FUFH_RDONLY;
+     } else {
+-        IOLog("osxfuse: mmap being attempted with no region accessibility\n");
++        IOLog("krakenfs: mmap being attempted with no region accessibility\n");
+         return FUFH_INVALID;
+     }
+ }
+@@ -74,11 +74,12 @@
+          * calls to VNOP_OPEN and VNOP_CLOSE do match up
+          * even with this fudging.
+          */
+-        if (fflags == 0) {
+-            return FUFH_RDONLY;
+-        } else {
+-            panic("osxfuse: What kind of a flag is this (%x)?", fflags);
+-        }
++        /*
++         * KrakenFS: was a panic for anything but 0. Any open without FREAD
++         * or FWRITE (e.g. O_EVTONLY-style opens) is treated as read-only.
++         */
++        (void)fflags;
++        return FUFH_RDONLY;
+     }
+ 
+     return FUFH_INVALID;
+diff -ruN -x I src/fuse_internal.c krakenfs/src/fuse_internal.c
+--- osxfuse/fuse_internal.c	2026-09-26 17:27:58
++++ krakenfs/src/fuse_internal.c	2026-09-26 17:27:58
+@@ -58,7 +58,6 @@
+     int err = 0;
+     int default_error = ENOTSUP;
+     uint32_t mask = 0;
+-    int dataflags;
+     mount_t mp;
+     struct fuse_dispatcher  fdi;
+     struct fuse_abi_data    fai;
+@@ -69,7 +68,6 @@
+     mp = vnode_mount(vp);
+ 
+     data = fuse_get_mpdata(mp);
+-    dataflags = data->dataflags;
+ 
+     /* Allow for now; let checks be handled inline later. */
+     if (fuse_isdeferpermissions_mp(mp)) {
+@@ -156,7 +154,7 @@
+         vname = vnode_getname(vp);
+ #endif /* M_OSXFUSE_ENABLE_UNSUPPORTED */
+ 
+-        IOLog("osxfuse: disappearing vnode %p (name=%s type=%d action=%x)\n",
++        IOLog("krakenfs: disappearing vnode %p (name=%s type=%d action=%x)\n",
+               vp, (vname) ? vname : "?", vnode_vtype(vp), action);
+ 
+ #if M_OSXFUSE_ENABLE_UNSUPPORTED
+@@ -209,6 +207,11 @@
+ 
+     data = fuse_get_mpdata(vnode_mount(fvp));
+ 
++    /* KrakenFS: parentvp is NULL only for the root; never exchange that. */
++    if (fdvp == NULLVP || tdvp == NULLVP) {
++        return EINVAL;
++    }
++
+     fdata_wait_init(data);
+     fdisp_init(&fdi, fuse_exchange_in_sizeof(DATOI(data)) + flen + tlen + 2);
+     fdisp_make_vp(&fdi, FUSE_EXCHANGE, fvp, context);
+@@ -268,8 +271,55 @@
+         fuse_biglock_lock(data->biglock);
+ #endif
+ 
+-        fuse_kludge_exchange(fvp, tvp);
++        /*
++         * KrakenFS: the original code swapped vp->v_name and vp->v_parent by
++         * poking into struct vnode at hard-coded offsets. Use the
++         * vnode_update_identity() KPI instead: fvp now carries the name and
++         * parent of tvp and vice versa (the daemon swapped the directory
++         * entries). vnode_update_identity() takes a usecount on the new
++         * parent and drops the one on the old parent; we hold iocounts on
++         * both parents meanwhile, so no parent can go inactive (and re-enter
++         * the file system) inside those calls, and the biglock is released
++         * because VNOP_INACTIVE may run when we drop the iocounts.
++         */
++        {
++            uint64_t fparent_nodeid = ffud->parent_nodeid;
++            uint64_t tparent_nodeid = tfud->parent_nodeid;
++            bool have_f = false, have_t = false;
+ 
++#if M_OSXFUSE_ENABLE_BIG_LOCK
++            fuse_biglock_unlock(data->biglock);
++#endif
++            have_f = (vnode_get(fdvp) == 0);
++            have_t = (vnode_get(tdvp) == 0);
++
++            if (have_f && have_t) {
++                vnode_update_identity(fvp, tdvp, tname, (int)tlen, 0,
++                                      VNODE_UPDATE_PARENT | VNODE_UPDATE_NAME |
++                                      VNODE_UPDATE_CACHE);
++                vnode_update_identity(tvp, fdvp, fname, (int)flen, 0,
++                                      VNODE_UPDATE_PARENT | VNODE_UPDATE_NAME |
++                                      VNODE_UPDATE_CACHE);
++            }
++
++            if (have_t) {
++                vnode_put(tdvp);
++            }
++            if (have_f) {
++                vnode_put(fdvp);
++            }
++#if M_OSXFUSE_ENABLE_BIG_LOCK
++            fuse_biglock_lock(data->biglock);
++#endif
++
++            if (have_f && have_t) {
++                ffud->parentvp = tdvp;
++                ffud->parent_nodeid = tparent_nodeid;
++                tfud->parentvp = fdvp;
++                tfud->parent_nodeid = fparent_nodeid;
++            }
++        }
++
+         /*
+          * Another approach (will need additional kernel support to work):
+          *
+@@ -313,7 +363,7 @@
+         } else if (fticket_opcode(ftick) == FUSE_FSYNCDIR) {
+             fuse_clear_implemented(ftick->tk_data, FSESS_NOIMPLBIT(FSYNCDIR));
+         } else {
+-            IOLog("osxfuse: unexpected opcode in sync handling\n");
++            IOLog("krakenfs: unexpected opcode in sync handling\n");
+         }
+     }
+ 
+@@ -471,6 +521,14 @@
+ 
+     err = fdisp_simple_putget_vp(&fdi, FUSE_GETXTIMES, vp, context);
+     if (err) {
++        /*
++         * KrakenFS: remember that the daemon does not implement GETXTIMES
++         * (otherwise every getattrlist() asking for backup/creation times
++         * costs a round trip).
++         */
++        if (err == ENOSYS) {
++            fuse_clear_implemented(data, FSESS_NOIMPLBIT(GETXTIMES));
++        }
+         /* We don't ever treat this as a hard error. */
+         err = 0;
+         goto fake;
+@@ -810,7 +868,7 @@
+              */
+             size = 4 * size / 5;
+         }
+-        size = (uint32_t)min(size, data->iosize);
++        size = (uint32_t)FUSE_MIN(size, data->iosize);
+ 
+         fuse_read_in_set_fh(&fri, fufh->fh_id);
+         fuse_read_in_set_offset(&fri, uio_offset(uio));
+@@ -925,19 +983,20 @@
+         fiov_adjust(cookediov, bytesavail);
+ 
+         if (flags & VNODE_READDIR_EXTENDED) {
++            /* bytesavail <= DIRENT64_LEN(FUSE_MAXNAMLEN), namelen <= 255 */
+             de64 = (struct direntry *)cookediov->base;
+             de64->d_ino = fudge->ino;
+             de64->d_seekoff = 0;
+-            de64->d_reclen = bytesavail;
+-            de64->d_namlen = fudge->namelen;
+-            de64->d_type = fudge->type;
++            de64->d_reclen = (uint16_t)bytesavail;
++            de64->d_namlen = (uint16_t)fudge->namelen;
++            de64->d_type = (uint8_t)fudge->type;
+             de_name = de64->d_name;
+         } else {
+             de32 = (struct dirent *)cookediov->base;
+             de32->d_ino = (ino_t)fudge->ino;
+-            de32->d_reclen = bytesavail;
+-            de32->d_type = fudge->type;
+-            de32->d_namlen = fudge->namelen;
++            de32->d_reclen = (uint16_t)bytesavail;
++            de32->d_type = (uint8_t)fudge->type;
++            de32->d_namlen = (uint8_t)fudge->namelen;
+             de_name = de32->d_name;
+         }
+ 
+@@ -1055,7 +1114,7 @@
+ #endif
+             vfs_unbusy(mp);
+         } else {
+-            IOLog("osxfuse: skipping link count fixup upon remove\n");
++            IOLog("krakenfs: skipping link count fixup upon remove\n");
+         }
+     }
+ 
+@@ -1150,7 +1209,6 @@
+ int
+ fuse_internal_strategy(vnode_t vp, buf_t bp)
+ {
+-    size_t biosize;
+     size_t chunksize;
+     size_t respsize;
+ 
+@@ -1175,8 +1233,6 @@
+ 
+     data = fuse_get_mpdata(mp);
+ 
+-    biosize = data->blocksize;
+-
+     if (!(vtype == VREG || vtype == VDIR)) {
+         err = ENOTSUP;
+         goto out;
+@@ -1203,15 +1259,30 @@
+              * FN_CREATING and wake us up.
+              *
+              * See fuse_vnop_open for more details.
++             *
++             * KrakenFS: VNOP_STRATEGY is entered with the biglock only; the
++             * node lock is held only if this thread came through
++             * vnop_read/vnop_write (cluster_read/cluster_write call us
++             * synchronously). The original code unconditionally unlocked
++             * (and re-locked) the node lock, which panics on the
++             * pagein/pageout paths where it is not held. Also, re-locking
++             * must not fail here (the caller unlocks it later), hence
++             * FUSEFS_FORCE_LOCK, and we never return without biodone.
+              */
++            bool had_nodelock = (fvdat->nodelockowner == current_thread());
++
+             fuse_biglock_unlock(data->biglock);
+-            fuse_nodelock_unlock(VTOFUD(vp));
++            if (had_nodelock) {
++                fusefs_unlock(fvdat);
++            }
+ #endif
+             (void)fuse_msleep(fvdat->creator, fvdat->createlock,
+                               PDROP | PINOD | PCATCH, "fuse_internal_strategy",
+                               NULL, data);
+ #if M_OSXFUSE_ENABLE_BIG_LOCK
+-            fuse_nodelock_lock(VTOFUD(vp), FUSEFS_EXCLUSIVE_LOCK);
++            if (had_nodelock) {
++                (void)fusefs_lock(fvdat, FUSEFS_FORCE_LOCK);
++            }
+             fuse_biglock_lock(data->biglock);
+ #endif
+         } else {
+@@ -1265,11 +1336,11 @@
+             goto out;
+         }
+ 
+-        IOLog("osxfuse: strategy failed to get fh "
++        IOLog("krakenfs: strategy failed to get fh "
+               "(vtype=%d, fufh_type=%d, err=%d)\n", vtype, fufh_type, err);
+ 
+         if (!vfs_issynchronous(mp)) {
+-            IOLog("osxfuse: asynchronous write failed!\n");
++            IOLog("krakenfs: asynchronous write failed!\n");
+         }
+ 
+         err = EIO;
+@@ -1277,19 +1348,21 @@
+     }
+ 
+     if (!fufh) {
+-        panic("osxfuse: tried everything but still no fufh");
+-        /* NOTREACHED */
++        /* KrakenFS: was a panic. */
++        IOLog("krakenfs: strategy: no file handle\n");
++        err = EIO;
++        goto out;
+     }
+ 
+ #define B_INVAL 0x00040000 /* Does not contain valid info. */
+ #define B_ERROR 0x00080000 /* I/O error occurred. */
+ 
+     if (bflags & B_INVAL) {
+-        IOLog("osxfuse: buffer does not contain valid information\n");
++        IOLog("krakenfs: buffer does not contain valid information\n");
+     }
+ 
+     if (bflags & B_ERROR) {
+-        IOLog("osxfuse: an I/O error has occured\n");
++        IOLog("krakenfs: an I/O error has occured\n");
+     }
+ 
+     if (buf_count(bp) == 0) {
+@@ -1304,7 +1377,16 @@
+         struct fuse_abi_data fri;
+ 
+         buf_setresid(bp, buf_count(bp));
+-        offset = (off_t)((off_t)buf_blkno(bp) * biosize);
++        /*
++         * KrakenFS: the "physical" block number of a FUSE buffer is its byte
++         * offset in the file (see fuse_vnop_blockmap()). The original code
++         * used blkno * blocksize, with blockmap returning
++         * foffset / blocksize: for any I/O that does not start on a
++         * blocksize boundary (every pagein with blocksize > PAGE_SIZE) the
++         * offset was truncated, e.g. all pageins of a file smaller than
++         * blocksize read offset 0.
++         */
++        offset = (off_t)buf_blkno(bp);
+ 
+         if (offset >= fvdat->filesize) {
+             /* Trying to read at/after EOF? */
+@@ -1329,7 +1411,7 @@
+         fuse_biglock_lock(data->biglock);
+ #endif
+         if (err) {
+-            IOLog("osxfuse: failed to map buffer in strategy\n");
++            IOLog("krakenfs: failed to map buffer in strategy\n");
+             err = EFAULT;
+             goto out;
+         } else {
+@@ -1338,7 +1420,7 @@
+ 
+         while (buf_resid(bp) > 0) {
+ 
+-            chunksize = min((size_t)buf_resid(bp), VTOVA(vp)->va_iosize);
++            chunksize = FUSE_MIN((size_t)buf_resid(bp), VTOVA(vp)->va_iosize);
+ 
+             fdi.iosize = fuse_read_in_sizeof(DATOI(data));
+ 
+@@ -1409,7 +1491,7 @@
+         fuse_biglock_lock(data->biglock);
+ #endif
+         if (err) {
+-            IOLog("osxfuse: failed to map buffer in strategy\n");
++            IOLog("krakenfs: failed to map buffer in strategy\n");
+             err = EFAULT;
+             goto out;
+         } else {
+@@ -1419,7 +1501,8 @@
+         /* Write begin */
+ 
+         buf_setresid(bp, buf_count(bp));
+-        offset = (off_t)((off_t)buf_blkno(bp) * biosize);
++        /* KrakenFS: byte offset, see the read case above. */
++        offset = (off_t)buf_blkno(bp);
+ 
+         /* XXX: TBD -- Check here for extension (writing past end) */
+ 
+@@ -1427,7 +1510,15 @@
+ 
+         while (left > 0) {
+ 
+-            chunksize = min((size_t)left, VTOVA(vp)->va_iosize);
++            chunksize = FUSE_MIN((size_t)left, VTOVA(vp)->va_iosize);
++            /*
++             * KrakenFS: honour the max_write the daemon announced in its
++             * FUSE_INIT reply (osxfuse ignored it). A request larger than the
++             * daemon's read buffer would fail with EIO in fuse_device_read().
++             */
++            if (data->max_write >= FUSE_MIN_MAX_WRITE) {
++                chunksize = FUSE_MIN(chunksize, (size_t)data->max_write);
++            }
+ 
+             fdi.iosize = fuse_write_in_sizeof(DATOI(data));
+             op = FUSE_WRITE;
+@@ -1516,7 +1607,7 @@
+     struct fuse_data *data;
+ 
+     if (!vp || vtype == VCHR || vtype == VBLK) {
+-        panic("osxfuse: buf_strategy: b_vp == NULL || vtype == VCHR | VBLK\n");
++        panic("krakenfs: buf_strategy: b_vp == NULL || vtype == VCHR | VBLK\n");
+     }
+ 
+     bflags = buf_flags(bp);
+@@ -1544,16 +1635,17 @@
+ 
+         if (blkno == lblkno) {
+             off_t  f_offset;
+-            size_t contig_bytes;
+ 
+             // Still think this is a kludge?
+             f_offset = lblkno * data->blocksize;
+-            blkno = f_offset / data->blocksize;
++            /*
++             * KrakenFS: the physical block number is the byte offset (see
++             * fuse_vnop_blockmap() and fuse_internal_strategy()).
++             */
++            blkno = f_offset;
+ 
+             buf_setblkno(bp, blkno);
+ 
+-            contig_bytes = buf_count(bp);
+-
+             if (blkno == -1) {
+                 buf_clear(bp);
+             }
+@@ -1809,7 +1901,7 @@
+     if (how != REVOKE_NONE) {
+         err = fuse_internal_revoke(vp, REVOKEALL, context, how);
+         if (err) {
+-            IOLog("osxfuse: disappearing act: revoke failed (%d)\n", err);
++            IOLog("krakenfs: disappearing act: revoke failed (%d)\n", err);
+         }
+ 
+         /*
+@@ -1820,13 +1912,13 @@
+          * flow of a recycle operation, but it seems that we shouldn't call this again
+          * if a recycle operation was the reason that we got here.
+          */
+-        if (!fuse_kludge_vnode_isrecycled(vp)) {
++        if (!vnode_isrecycled(vp)) {
+             err = vnode_recycle(vp);
+             if (err) {
+-                IOLog("osxfuse: disappearing act: recycle failed (%d)\n", err);
++                IOLog("krakenfs: disappearing act: recycle failed (%d)\n", err);
+             }
+         } else {
+-            IOLog("osxfuse: Avoided 'vnode reclaim in progress' kernel panic. What now?\n");
++            IOLog("krakenfs: Avoided 'vnode reclaim in progress' kernel panic. What now?\n");
+         }
+     }
+ }
+@@ -1844,9 +1936,13 @@
+     vnode_t rootvp = (vnode_t)parameter;
+     uint32_t vid = vnode_vid(rootvp);
+ 
+-    vnode_rele(rootvp);
+-
++    /*
++     * KrakenFS: take the iocount before dropping the usecount taken by
++     * fuse_internal_init_handler(); the original dropped the usecount first
++     * and then used the (possibly recycled) vnode.
++     */
+     err = vnode_getwithvid(rootvp, vid);
++    vnode_rele(rootvp);
+     if (err) {
+         goto out;
+     }
+@@ -1855,7 +1951,7 @@
+ 
+     err = vfs_update_vfsstat(vnode_mount(rootvp), context, VFS_KERNEL_EVENT);
+     if (err) {
+-        IOLog("osxfuse: failed to update vfsstat (err=%d)\n", err);
++        IOLog("krakenfs: failed to update vfsstat (err=%d)\n", err);
+     }
+ 
+     vfs_context_rele(context);
+@@ -1904,7 +2000,7 @@
+ 
+     err = ftick->tk_aw_ohead.error;
+     if (err) {
+-        IOLog("osxfuse: user space initialization failed (%d)\n", err);
++        IOLog("krakenfs: user space initialization failed (%d)\n", err);
+         goto out_biglock;
+     }
+ 
+@@ -1913,7 +2009,7 @@
+     DTOABI(data)->minor = fio_raw->minor;
+ 
+     if (ABITOI(DTOABI(data)) < FUSE_ABI_VERSION_MIN) {
+-        IOLog("osxfuse: ABI version of user space library too low\n");
++        IOLog("krakenfs: ABI version of user space library too low\n");
+         err = EPROTONOSUPPORT;
+         goto out_biglock;
+     }
+@@ -1974,7 +2070,7 @@
+         if (kr == KERN_SUCCESS) {
+             thread_deallocate(vfsstat_thread);
+         } else {
+-            IOLog("osxfuse: could not start vfsstat update thread\n");
++            IOLog("krakenfs: could not start vfsstat update thread\n");
+             vnode_rele(rootvp);
+         }
+     }
+@@ -2027,16 +2123,16 @@
+ #endif /* M_OSXFUSE_ENABLE_UNSUPPORTED */
+ 
+     if (vname) {
+-        IOLog("osxfuse: vp=%p ino=%lld parent=%lld inuse=%d %s\n",
++        IOLog("krakenfs: vp=%p ino=%lld parent=%lld inuse=%d %s\n",
+               vp, fvdat->nodeid, fvdat->parent_nodeid,
+               vnode_isinuse(vp, 0), vname);
+     } else {
+         if (fvdat->nodeid == FUSE_ROOT_ID) {
+-            IOLog("osxfuse: vp=%p ino=%lld parent=%lld inuse=%d /\n",
++            IOLog("krakenfs: vp=%p ino=%lld parent=%lld inuse=%d /\n",
+                   vp, fvdat->nodeid, fvdat->parent_nodeid,
+                   vnode_isinuse(vp, 0));
+         } else {
+-            IOLog("osxfuse: vp=%p ino=%lld parent=%lld inuse=%d\n",
++            IOLog("krakenfs: vp=%p ino=%lld parent=%lld inuse=%d\n",
+                   vp, fvdat->nodeid, fvdat->parent_nodeid,
+                   vnode_isinuse(vp, 0));
+         }
+@@ -2073,11 +2169,11 @@
+ #endif /* M_OSXFUSE_ENABLE_UNSUPPORTED */
+ 
+     if (vname) {
+-        IOLog("osxfuse: file handle preflight "
++        IOLog("krakenfs: file handle preflight "
+               "(caller=%s, type=%d, err=%d, name=%s)\n",
+               message, fufh_type, err, vname);
+     } else {
+-        IOLog("osxfuse: file handle preflight "
++        IOLog("krakenfs: file handle preflight "
+               "(caller=%s, type=%d, err=%d)\n", message, fufh_type, err);
+     }
+ 
+diff -ruN -x I src/fuse_internal.h krakenfs/src/fuse_internal.h
+--- osxfuse/fuse_internal.h	2026-09-26 17:27:58
++++ krakenfs/src/fuse_internal.h	2026-09-26 17:27:58
+@@ -82,6 +82,53 @@
+          ((tvp)->tv_nsec cmp (uvp)->tv_nsec) : \
+          ((tvp)->tv_sec cmp (uvp)->tv_sec))
+ 
++/*
++ * KrakenFS: convert a (sec, nsec) validity period received from the daemon
++ * (entry_valid / attr_valid) into an absolute uptime deadline. The daemon
++ * sends 64-bit seconds; the original code cast them to time_t, so "valid
++ * forever" (e.g. UINT64_MAX) became -1, i.e. already expired, and large
++ * values could overflow when the current uptime was added.
++ */
++#define FUSE_MAX_VALID_SEC (10ULL * 365 * 24 * 3600) /* 10 years */
++
++FUSE_INLINE
++void
++fuse_valid_to_deadline(struct timespec *deadline, uint64_t sec, uint32_t nsec)
++{
++    struct timespec now;
++
++    if (sec > FUSE_MAX_VALID_SEC) {
++        sec = FUSE_MAX_VALID_SEC;
++    }
++    if (nsec > 999999999) {
++        nsec = 999999999;
++    }
++
++    deadline->tv_sec = (__darwin_time_t)sec;
++    deadline->tv_nsec = (long)nsec;
++
++    nanouptime(&now);
++    fuse_timespec_add(deadline, &now);
++}
++
++FUSE_INLINE
++bool
++fuse_valid_is_zero(uint64_t sec, uint32_t nsec)
++{
++    return sec == 0 && nsec == 0;
++}
++
++/* KrakenFS: true if the entry timeout of vp's last lookup reply has passed. */
++FUSE_INLINE
++bool
++fuse_entry_expired(vnode_t vp)
++{
++    struct timespec now;
++
++    nanouptime(&now);
++    return fuse_timespec_cmp(&now, &VTOFUD(vp)->entry_valid, >);
++}
++
+ /* miscellaneous */
+ 
+ #if M_OSXFUSE_ENABLE_UNSUPPORTED
+@@ -384,18 +431,7 @@
+ uint32_t
+ fuse_round_iosize(uint32_t size)
+ {
+-    uint32_t max_iosize = FUSE_MAX_IOSIZE;
+-
+-    if (version_major < 11) {
+-        /*
+-         * Note: Because of a bug in Mac OS X 10.6 and earlier versions there is
+-         * an increased probability of kernel panics due to potentially running
+-         * out of vm maps when using I/O sizes greater than 16 MiB.
+-         */
+-        max_iosize = min(max_iosize, 16 * 1024 * 1024);
+-    }
+-
+-    return fuse_round_size(size, FUSE_MIN_IOSIZE, max_iosize);
++    return fuse_round_size(size, FUSE_MIN_IOSIZE, FUSE_MAX_IOSIZE);
+ }
+ 
+ #define DS_STORE ".DS_Store"
+@@ -547,7 +583,7 @@
+     t.tv_nsec = fuse_attr_get_crtimensec(fat);
+     VATTR_RETURN(vap, va_create_time, t);
+ 
+-    VATTR_RETURN(vap, va_mode, fuse_attr_get_mode(fat) & ~S_IFMT);
++    VATTR_RETURN(vap, va_mode, (mode_t)(fuse_attr_get_mode(fat) & ~S_IFMT));
+     VATTR_RETURN(vap, va_nlink, fuse_attr_get_nlink(fat));
+     VATTR_RETURN(vap, va_uid, fuse_attr_get_uid(fat));
+     VATTR_RETURN(vap, va_gid, fuse_attr_get_gid(fat));
+@@ -705,15 +741,12 @@
+ 
+ #define cache_attrs(vp, struct_name, fuse_out) \
+     do { \
+-        struct timespec uptsp_ ## __funct__; \
+         struct fuse_abi_data fa_ ## __func__; \
+         \
+-        /* XXX: truncation; user space sends us a 64-bit tv_sec */ \
+-        VTOFUD(vp)->attr_valid.tv_sec = (time_t)struct_name ## _get_attr_valid(fuse_out); \
+-        VTOFUD(vp)->attr_valid.tv_nsec = struct_name ## _get_attr_valid_nsec(fuse_out); \
+-        nanouptime(&uptsp_ ## __funct__); \
+-        \
+-        fuse_timespec_add(&VTOFUD(vp)->attr_valid, &uptsp_ ## __funct__); \
++        /* KrakenFS: clamped, overflow-free deadline (see above). */ \
++        fuse_valid_to_deadline(&VTOFUD(vp)->attr_valid, \
++                               struct_name ## _get_attr_valid(fuse_out), \
++                               struct_name ## _get_attr_valid_nsec(fuse_out)); \
+         \
+         fuse_abi_data_init(&fa_ ## __func__, (fuse_out)->fad_version, struct_name ## _get_attr(fuse_out)); \
+         fuse_internal_attr_fat2vat(vp, &fa_ ## __func__, VTOVA(vp)); \
+diff -ruN -x I src/fuse_ipc.c krakenfs/src/fuse_ipc.c
+--- osxfuse/fuse_ipc.c	2026-09-26 17:27:58
++++ krakenfs/src/fuse_ipc.c	2026-09-26 17:27:58
+@@ -56,7 +56,7 @@
+ 
+     fiov->base = FUSE_OSMalloc(msize, fuse_malloc_tag);
+     if (!fiov->base) {
+-        panic("osxfuse: OSMalloc failed in fiov_init");
++        panic("krakenfs: OSMalloc failed in fiov_init");
+     }
+ 
+     FUSE_OSAddAtomic(1, (SInt32 *)&fuse_iov_current);
+@@ -86,7 +86,7 @@
+         fiov->base = FUSE_OSRealloc_nocopy(fiov->base, fiov->allocated_size,
+                                            FU_AT_LEAST(size));
+         if (!fiov->base) {
+-            panic("osxfuse: realloc failed");
++            panic("krakenfs: realloc failed");
+         }
+ 
+         fiov->allocated_size = FU_AT_LEAST(size);
+@@ -137,7 +137,7 @@
+     ftick = (struct fuse_ticket *)FUSE_OSMalloc(sizeof(struct fuse_ticket),
+                                                 fuse_malloc_tag);
+     if (!ftick) {
+-        panic("osxfuse: OSMalloc failed in fticket_alloc");
++        panic("krakenfs: OSMalloc failed in fticket_alloc");
+     }
+ 
+     FUSE_OSAddAtomic(1, (SInt32 *)&fuse_tickets_current);
+@@ -201,6 +201,13 @@
+     FUSE_OSAddAtomic(-1, (SInt32 *)&fuse_tickets_current);
+ }
+ 
++/*
++ * KrakenFS: how long a request that has been interrupted by a non-fatal
++ * signal, but not yet been read by the daemon, sleeps before re-checking for a
++ * fatal signal (see fticket_wait_answer()).
++ */
++#define FUSE_UNSENT_POLL_NSEC (100 * 1000 * 1000) /* 100 ms */
++
+ static int
+ fticket_wait_answer(struct fuse_ticket *ftick)
+ {
+@@ -209,6 +216,9 @@
+     struct fuse_data *data;
+     int pri;
+     bool remove_callback = true;
++    bool polling = false;
++    bool set_dead = false;
++    struct timespec deadline = { 0, 0 };
+ 
+     fuse_lck_mtx_lock(ftick->tk_mtx);
+ 
+@@ -226,9 +236,25 @@
+         goto out;
+     }
+ 
+-    err = fuse_msleep(ftick, ftick->tk_mtx, pri, "fu_ans",
+-                      data->daemon_timeout_p, data);
++    /*
++     * KrakenFS: once a request has been interrupted we never sleep with
++     * PCATCH again, because the signal stays pending until the system call
++     * returns and msleep(PCATCH) would return immediately (the original code
++     * spun in that case). If the request has not been read by the daemon yet
++     * we sleep in short slices, so that a fatal signal (SIGKILL, process exit)
++     * can still abandon it; otherwise it behaves like Linux FUSE: the
++     * request is sent, followed by FUSE_INTERRUPT, and we wait for the answer.
++     */
++    polling = (!(pri & PCATCH) && !fticket_sent(ftick));
+ 
++    if (polling) {
++        struct timespec slice = { 0, FUSE_UNSENT_POLL_NSEC };
++        err = fuse_msleep(ftick, ftick->tk_mtx, pri, "fu_ans", &slice, data);
++    } else {
++        err = fuse_msleep(ftick, ftick->tk_mtx, pri, "fu_ans",
++                          data->daemon_timeout_p, data);
++    }
++
+     if (err && fticket_answered(ftick)) {
+         /*
+          * msleep() has been interrupted or timed out after having received an
+@@ -252,14 +278,49 @@
+         goto out;
+     }
+ 
++    if (polling) {
++        /* One slice elapsed and the request is still unanswered. */
++        if (fticket_sent(ftick)) {
++            /*
++             * The daemon has read the request in the meantime;
++             * fuse_device_read() queued the FUSE_INTERRUPT. Wait for the
++             * answer (with the regular daemon timeout).
++             */
++            goto restart;
++        }
++        if (fuse_kludge_thread_should_abort()) {
++            /* Not sent yet and the thread is being killed: abandon it. */
++            fticket_set_answered(ftick);
++            err = err_interrupt ? err_interrupt : EINTR;
++            goto out;
++        }
++        if (data->daemon_timeout_p) {
++            struct timespec now;
++            nanouptime(&now);
++            if (fuse_timespec_cmp(&now, &deadline, >=)) {
++                /* The daemon did not even read the request in time. */
++                fticket_set_answered(ftick);
++                set_dead = true;
++                err = ENOTCONN;
++                goto out;
++            }
++        }
++        goto restart;
++    }
++
+     if (err == EWOULDBLOCK /* same as EAGAIN */) {
+         if (fticket_interrupted(ftick)) {
+             /*
+              * We did not receive an answer within the timeout interval. At this
+              * point the file system is considered dead.
++             *
++             * KrakenFS: fdata_set_dead() takes the device mutex; it is called
++             * after tk_mtx has been dropped (see "out") to respect the lock
++             * order device mutex -> aw_mtx -> tk_mtx used by
++             * fuse_device_close()/fuse_reject_answers().
+              */
+             fticket_set_answered(ftick);
+-            fdata_set_dead(data, false);
++            set_dead = true;
+ 
+             err = ENOTCONN;
+             goto out;
+@@ -275,8 +336,7 @@
+     }
+ 
+     if (err == EINTR || err == ERESTART) {
+-        if (!fticket_sent(ftick)
+-            && fuse_kludge_thread_should_abort(current_thread())) {
++        if (!fticket_sent(ftick) && fuse_kludge_thread_should_abort()) {
+             fticket_set_answered(ftick);
+             remove_callback = true;
+             goto out;
+@@ -293,12 +353,14 @@
+                  * The interrupt request will be queued in fuse_device_read()
+                  * after the original request has been read by the daemon.
+                  */
++                if (data->daemon_timeout_p) {
++                    nanouptime(&deadline);
++                    fuse_timespec_add(&deadline, data->daemon_timeout_p);
++                }
+             }
+         }
+ 
+-        if (fticket_sent(ftick)) {
+-            pri &= ~PCATCH;
+-        }
++        pri &= ~PCATCH;
+         goto restart;
+     }
+ 
+@@ -312,7 +374,7 @@
+         remove_callback = true;
+ 
+         if (!err) {
+-            IOLog("osxfuse: requester was woken up but still no answer");
++            IOLog("krakenfs: requester was woken up but still no answer");
+             err = ENXIO;
+         }
+     }
+@@ -323,6 +385,10 @@
+         fuse_remove_callback(ftick);
+     }
+ 
++    if (set_dead) {
++        fdata_set_dead(ftick->tk_data, false);
++    }
++
+     return err;
+ }
+ 
+@@ -333,33 +399,44 @@
+     int err = 0;
+     size_t len = (size_t)uio_resid(uio);
+ 
++    /* uiomove() takes an int; device writes are limited to INT_MAX anyway. */
++    if (uio_resid(uio) < 0 || uio_resid(uio) > INT32_MAX) {
++        fticket_set_kill(ftick);
++        return EINVAL;
++    }
++
+     if (len) {
+         switch (ftick->tk_aw_type) {
+         case FT_A_FIOV:
+             err = fiov_adjust_canfail(fticket_resp(ftick), len);
+             if (err) {
+                 fticket_set_kill(ftick);
+-                IOLog("osxfuse: failed to pull uio (error=%d)\n", err);
++                IOLog("krakenfs: failed to pull uio (error=%d)\n", err);
+                 break;
+             }
+             err = uiomove(fticket_resp(ftick)->base, (int)len, uio);
+             if (err) {
+-                IOLog("osxfuse: FT_A_FIOV error is %d (%p, %ld, %p)\n",
++                IOLog("krakenfs: FT_A_FIOV error is %d (%p, %ld, %p)\n",
+                       err, fticket_resp(ftick)->base, len, uio);
+             }
+             break;
+ 
+         case FT_A_BUF:
++            /*
++             * The reply is copied straight into the caller's buffer, whose
++             * size is the requested size (fuse_body_audit() checked
++             * len <= requested size for FUSE_READ).
++             */
+             ftick->tk_aw_bufsize = len;
+             err = uiomove(ftick->tk_aw_bufdata, (int)len, uio);
+             if (err) {
+-                IOLog("osxfuse: FT_A_BUF error is %d (%p, %ld, %p)\n",
++                IOLog("krakenfs: FT_A_BUF error is %d (%p, %ld, %p)\n",
+                       err, ftick->tk_aw_bufdata, len, uio);
+             }
+             break;
+ 
+         default:
+-            panic("osxfuse: unknown answer type for ticket %p", ftick);
++            panic("krakenfs: unknown answer type for ticket %p", ftick);
+         }
+     }
+ 
+@@ -391,7 +468,7 @@
+     data = (struct fuse_data *)FUSE_OSMalloc(sizeof(struct fuse_data),
+                                              fuse_malloc_tag);
+     if (!data) {
+-        panic("osxfuse: OSMalloc failed in fdata_alloc");
++        panic("krakenfs: OSMalloc failed in fdata_alloc");
+     }
+ 
+     bzero(data, sizeof(struct fuse_data));
+@@ -439,6 +516,15 @@
+ {
+     struct fuse_ticket *ftick;
+ 
++#if M_OSXFUSE_ENABLE_DSELECT
++    /*
++     * KrakenFS: make sure no select set still links to the waitq embedded
++     * in d_rsel before the memory is freed (idempotent; normally
++     * fuse_device_close() already called selwakeup()).
++     */
++    selthreadclear((struct selinfo *)&data->d_rsel);
++#endif /* M_OSXFUSE_ENABLE_DSELECT */
++
+     lck_mtx_free(data->ms_mtx, fuse_lock_group);
+     data->ms_mtx = NULL;
+ 
+@@ -520,7 +606,18 @@
+ fdata_wait_init_locked(struct fuse_data *data)
+ {
+     if (!fdata_dead_get(data) && !(data->dataflags & FSESS_INITED)) {
+-        return fuse_msleep(&data->ticketer, data->ticket_mtx, PDROP, "fu_ini", 0, data);
++        /*
++         * KrakenFS: bounded by the daemon timeout (the original slept without
++         * a timeout, so a daemon that never answered FUSE_INIT left every
++         * process touching the volume hung for good). On EWOULDBLOCK the
++         * caller (fuse_ticket_fetch) marks the file system dead.
++         */
++        int err = fuse_msleep(&data->ticketer, data->ticket_mtx, PDROP,
++                              "fu_ini", data->daemon_timeout_p, data);
++        if (err == EWOULDBLOCK && (data->dataflags & FSESS_INITED)) {
++            err = 0;
++        }
++        return err;
+     } else {
+         fuse_lck_mtx_unlock(data->ticket_mtx);
+         return 0;
+@@ -564,7 +661,7 @@
+ 
+     if (STAILQ_EMPTY(&data->freetickets_head) &&
+         (data->freeticket_counter != 0)) {
+-        panic("osxfuse: ticket count mismatch!");
++        panic("krakenfs: ticket count mismatch!");
+     }
+ 
+     return ftick;
+@@ -610,7 +707,7 @@
+         fuse_lck_mtx_unlock(data->ticket_mtx);
+         ftick = fticket_alloc(data);
+         if (!ftick) {
+-            panic("osxfuse: ticket allocation failed");
++            panic("krakenfs: ticket allocation failed");
+         }
+         fuse_lck_mtx_lock(data->ticket_mtx);
+         fuse_push_allticks(ftick);
+@@ -618,7 +715,7 @@
+         /* locked here */
+         ftick = fuse_pop_freeticks(data);
+         if (!ftick) {
+-            panic("osxfuse: no free ticket despite the counter's value");
++            panic("krakenfs: no free ticket despite the counter's value");
+         }
+     }
+     ftick->tk_ref_count = 1;
+@@ -713,7 +810,7 @@
+ fuse_insert_message(struct fuse_ticket *ftick)
+ {
+     if (ftick->tk_flag & FT_DIRTY) {
+-        panic("osxfuse: ticket reused without being refreshed");
++        panic("krakenfs: ticket reused without being refreshed");
+     }
+ 
+     if (fdata_dead_get(ftick->tk_data)) {
+@@ -736,7 +833,7 @@
+ fuse_insert_message_head(struct fuse_ticket *ftick)
+ {
+     if (ftick->tk_flag & FT_DIRTY) {
+-        panic("osxfuse: ticket reused without being refreshed");
++        panic("krakenfs: ticket reused without being refreshed");
+     }
+ 
+     if (fdata_dead_get(ftick->tk_data)) {
+@@ -779,7 +876,9 @@
+         FB_AUDIT_CASE_OUT(FUSE_LOOKUP, fuse_entry_out)
+ 
+         case FUSE_FORGET:
+-            panic("osxfuse: a handler has been installed for FUSE_FORGET");
++            /* KrakenFS: was a panic. FORGET never has a reply handler. */
++            IOLog("krakenfs: a handler has been installed for FUSE_FORGET\n");
++            err = EINVAL;
+             break;
+ 
+         FB_AUDIT_CASE_OUT(FUSE_GETATTR, fuse_attr_out)
+@@ -816,21 +915,33 @@
+ 
+         FB_AUDIT_CASE_NO_OUT(FUSE_FSYNC)
+ 
+-        case FUSE_SETXATTR:
+-            /* TBD */
+-            break;
++        /*
++         * KrakenFS: the xattr replies were not audited at all ("TBD"), which
++         * let the daemon make the kernel allocate arbitrarily large reply
++         * buffers. Same rules as Linux FUSE: a size query (size == 0) is
++         * answered with struct fuse_getxattr_out, otherwise the reply carries
++         * at most the requested number of bytes.
++         */
++        FB_AUDIT_CASE_NO_OUT(FUSE_SETXATTR)
+ 
+         case FUSE_GETXATTR:
+-            /* TBD */
+-            break;
+-
+         case FUSE_LISTXATTR:
+-            /* TBD */
++        {
++            struct fuse_abi_data fgxi;
++            fuse_abi_data_init(&fgxi, DATOI(data),
++                               (char *)ftick->tk_ms_fiov.base +
++                               sizeof(struct fuse_in_header));
++            uint32_t reqsize = fuse_getxattr_in_get_size(&fgxi);
++            if (reqsize == 0) {
++                err = (blen == fuse_getxattr_out_sizeof(DATOI(data))) ?
++                      0 : EINVAL;
++            } else {
++                err = (blen <= reqsize) ? 0 : EINVAL;
++            }
+             break;
++        }
+ 
+-        case FUSE_REMOVEXATTR:
+-            /* TBD */
+-            break;
++        FB_AUDIT_CASE_NO_OUT(FUSE_REMOVEXATTR)
+ 
+         FB_AUDIT_CASE_NO_OUT(FUSE_FLUSH)
+ 
+@@ -846,16 +957,11 @@
+ 
+         FB_AUDIT_CASE_NO_OUT(FUSE_FSYNCDIR)
+ 
++        /* KrakenFS: these were panics; the kernel never sends them. */
+         case FUSE_GETLK:
+-            panic("osxfuse: no response body format check for FUSE_GETLK");
+-            break;
+-
+         case FUSE_SETLK:
+-            panic("osxfuse: no response body format check for FUSE_SETLK");
+-            break;
+-
+         case FUSE_SETLKW:
+-            panic("osxfuse: no response body format check for FUSE_SETLKW");
++            err = EINVAL;
+             break;
+ 
+         FB_AUDIT_CASE_NO_OUT(FUSE_ACCESS)
+@@ -898,8 +1004,10 @@
+         FB_AUDIT_CASE_NO_OUT(FUSE_EXCHANGE);
+ 
+         default:
+-            IOLog("osxfuse: opcodes out of sync (%d)\n", opcode);
+-            panic("osxfuse: opcodes out of sync (%d)", opcode);
++            /* KrakenFS: was a panic. */
++            IOLog("krakenfs: opcodes out of sync (%d)\n", opcode);
++            err = EINVAL;
++            break;
+     }
+ 
+     return err;
+@@ -1000,7 +1108,7 @@
+         }
+         fuse_lck_mtx_unlock(data->aw_mtx);
+ 
+-        IOLog("osxfuse: new ticket created op=%d ms_count=%d aw_count=%d\n",
++        IOLog("krakenfs: new ticket created op=%d ms_count=%d aw_count=%d\n",
+               op, ms_count, aw_count);
+     }
+ #endif
+@@ -1131,6 +1239,14 @@
+         return EINVAL;
+     }
+ 
++    /*
++     * KrakenFS: bound the size of a notification; the payload is copied into
++     * a kernel buffer of that size.
++     */
++    if (notify_len > FUSE_MAX_NOTIFY_SIZE) {
++        return EINVAL;
++    }
++
+     switch (notify) {
+         FN_AUDIT_CASE_OUT(FUSE_NOTIFY_POLL, fuse_notify_poll_wakeup_out)
+ 
+@@ -1147,7 +1263,12 @@
+                            fuse_notify_delete_out_sizeof(DATOI(data)))
+ 
+         default:
+-            panic("osxfuse: notification codes out of sync (%d)", notify);
++            /*
++             * KrakenFS: was a panic. Reachable with notify == 0 (a message
++             * with unique == 0 and error == 0).
++             */
++            err = EINVAL;
++            break;
+     }
+ 
+     return err;
+@@ -1171,13 +1292,35 @@
+         return 0;
+     }
+ 
++    /*
++     * KrakenFS: notifications only make sense for a mounted and initialised
++     * file system. Before the mount has completed data->mp is NULL (and
++     * fuse_notify_inval_inode() dereferenced it).
++     */
++    if (!(data->dataflags & FSESS_INITED) ||
++        data->mount_state != FM_MOUNTED || data->mp == NULL) {
++        return 0;
++    }
++
++    if (uio_resid(uio) < 0) {
++        return EINVAL;
++    }
++
+     err = fuse_ipc_notify_audit(data, notify, (size_t)uio_resid(uio));
+     if (err) {
+         return err;
+     }
+ 
+-    fiov_init(&iov, (size_t)uio_resid(uio));
+-    err = uiomove(iov.base, (int)uio_resid(uio), uio);
++    size_t notify_len = (size_t)uio_resid(uio);
++
++    fiov_init(&iov, notify_len);
++    /*
++     * KrakenFS: fiov_init() leaves iov.len at 0, but the notification
++     * handlers bound the embedded name by iov->len; with len == 0 that check
++     * underflowed and the name was copied from beyond the payload.
++     */
++    iov.len = notify_len;
++    err = uiomove(iov.base, (int)notify_len, uio);
+     if (err) {
+         goto out;
+     }
+diff -ruN -x I src/fuse_ipc.h krakenfs/src/fuse_ipc.h
+--- osxfuse/fuse_ipc.h	2026-09-26 17:27:58
++++ krakenfs/src/fuse_ipc.h	2026-09-26 17:27:58
+@@ -49,7 +49,7 @@
+             (spc2) = (char *)(fiov)->base + (sizeof(*(spc1))); \
+         } while (0)
+ 
+-#define FU_AT_LEAST(siz) max((size_t)(siz), (size_t)160)
++#define FU_AT_LEAST(siz) FUSE_MAX((size_t)(siz), (size_t)160)
+ 
+ struct fuse_ticket;
+ struct fuse_data;
+@@ -349,7 +349,7 @@
+     } while (!OSCompareAndSwap(count, count + 1, &(ticket->tk_ref_count)));
+ 
+     if (count == 0) {
+-        panic("osxfuse: fuse_ticket_retain: ticket reference count is 0");
++        panic("krakenfs: fuse_ticket_retain: ticket reference count is 0");
+     }
+ }
+ 
+@@ -367,7 +367,7 @@
+     } while (!OSCompareAndSwap(count, count - 1, &(ticket->tk_ref_count)));
+ 
+     if (count == 0) {
+-        panic("osxfuse: fuse_ticket_release: ticket reference count is 0");
++        panic("krakenfs: fuse_ticket_release: ticket reference count is 0");
+     }
+     if (count == 1) {
+         if (ticket->tk_interrupt) {
+diff -ruN -x I src/fuse_kludges.c krakenfs/src/fuse_kludges.c
+--- osxfuse/fuse_kludges.c	2026-09-26 17:27:58
++++ krakenfs/src/fuse_kludges.c	2026-09-26 17:27:58
+@@ -3,499 +3,30 @@
+  * Copyright (c) 2012 Tuxera Inc.
+  * Copyright (c) 2015-2018 Benjamin Fleischer
+  * All rights reserved.
++ *
++ * KrakenFS port (2026): rewritten to use public KPIs only.
+  */
+ 
+ #include "fuse_kludges.h"
+ 
+-#include <libkern/version.h>
+-#include <string.h>
++#include <sys/proc.h>
++#include <sys/signal.h>
++#include <sys/vnode.h>
+ 
+-typedef enum {
+-    FUSE_KLUDGE_KERNEL_RELEASE,
+-    FUSE_KLUDGE_KERNEL_DEBUG,
+-    FUSE_KLUDGE_KERNEL_DEVELOPMENT,
+-} fuse_kludge_kernel_t;
+-
+-fuse_kludge_kernel_t fuse_kludge_kernel;
+-
+-static
+-char *
+-fuse_strstr(const char *in, const char *str)
+-{
+-    char c;
+-    size_t len;
+-
+-    c = *str++;
+-    if (!c) {
+-        return (char *)in;
+-    }
+-
+-    len = strlen(str);
+-    do {
+-        char sc;
+-        do {
+-            sc = *in++;
+-            if (!sc) {
+-                return NULL;
+-            }
+-        } while (sc != c);
+-    } while (strncmp(in, str, len) != 0);
+-
+-    return (char *)(in - 1);
+-}
+-
+-void
+-fuse_kludge_init()
+-{
+-    /*
+-     * Note: There might be a better way to do detect which kernel this is,
+-     * but so far this is the only one we got. If the version string does
+-     * neither contain DEBUG nor DEVELOPMENT, we assume this is a RELEASE
+-     * kernel.
+-     */
+-
+-    if (fuse_strstr(version, "DEBUG")) {
+-        fuse_kludge_kernel = FUSE_KLUDGE_KERNEL_DEBUG;
+-    } else if (fuse_strstr(version, "DEVELOPMENT")) {
+-        fuse_kludge_kernel = FUSE_KLUDGE_KERNEL_DEVELOPMENT;
+-    } else {
+-        fuse_kludge_kernel = FUSE_KLUDGE_KERNEL_RELEASE;
+-    }
+-}
+-
+-/*
+- * sizeof(struct vnode)
+- *
+- *     10.5              144
+- *     10.6    i386      148
+- *     10.6    x86_64    248
+- *     10.7    i386      148
+- *     10.7    x86_64    248
+- *     10.9              240
+- *
+- * offsetof(struct vnode, v_lflag)
+- *
+- *     10.5               48
+- *     10.6    i386       48
+- *     10.6    x86_64     88
+- *     10.7    i386       44
+- *     10.7    x86_64     80
+- *     10.9               80
+- *
+- * offsetof(struct vnode, v_name)
+- *
+- *     10.5              112
+- *     10.6    i386      116
+- *     10.6    x86_64    184
+- *     10.7    i386      112
+- *     10.7    x86_64    176
+- *     10.9              176
+- *     10.12             184
+- *
+- * offsetof(struct vnode, v_parent)
+- *
+- *     10.5              116
+- *     10.6    i386      120
+- *     10.6    x86_64    192
+- *     10.7    i386      116
+- *     10.7    x86_64    184
+- *     10.9              184
+- *     10.12             192
+- */
+-
+-struct fuse_kludge_vnode_9
+-{
+-    char v_lock[12];
+-    char dummy0[36];
+-    uint16_t v_lflag;
+-    char dummy1[62];
+-    char *v_name;
+-    vnode_t v_parent;
+-} __attribute__ ((packed));
+-
+-#ifdef __LP64__
+-
+-struct fuse_kludge_vnode_10
+-{
+-    char v_lock[24];
+-    char dummy0[64];
+-    uint16_t v_lflag;
+-    char dummy1[94];
+-    char *v_name;
+-    vnode_t v_parent;
+-} __attribute__ ((packed));
+-
+-#else /* __LP64__ */
+-
+-struct fuse_kludge_vnode_10
+-{
+-    char v_lock[12];
+-    char dummy0[36];
+-    uint16_t v_lflag;
+-    char dummy1[66];
+-    char *v_name;
+-    vnode_t v_parent;
+-} __attribute__ ((packed));
+-
+-#endif /* __LP64__ */
+-
+-struct fuse_kludge_vnode_11
+-{
+-    void *v_lock[2];
+-    void *dummy0[7];
+-    char dummy1[8];
+-    uint16_t v_lflag;
+-    void *dummy2[7];
+-    char dummy3[38];
+-    char *v_name;
+-    vnode_t v_parent;
+-} __attribute__ ((packed));
+-
+-struct fuse_kludge_vnode_16
+-{
+-    char dummy3[184];
+-    char *v_name;
+-    vnode_t v_parent;
+-} __attribute__ ((packed));
+-
+ __private_extern__
+-void
+-fuse_kludge_exchange(vnode_t vp1, vnode_t vp2)
++bool
++fuse_kludge_thread_should_abort(void)
+ {
+-    if (version_major > 15) {
+-        char *tmp_v_name = ((struct fuse_kludge_vnode_16 *)vp1)->v_name;
+-        ((struct fuse_kludge_vnode_16 *)vp1)->v_name =
+-        ((struct fuse_kludge_vnode_16 *)vp2)->v_name;
+-        ((struct fuse_kludge_vnode_16 *)vp2)->v_name = tmp_v_name;
++    /* vfs_context_current()/vfs_context_proc() are public BSD KPIs. */
++    proc_t p = vfs_context_proc(vfs_context_current());
+ 
+-        vnode_t tmp_v_parent = ((struct fuse_kludge_vnode_16 *)vp1)->v_parent;
+-        ((struct fuse_kludge_vnode_16 *)vp1)->v_parent =
+-        ((struct fuse_kludge_vnode_16 *)vp2)->v_parent;
+-        ((struct fuse_kludge_vnode_16 *)vp2)->v_parent = tmp_v_parent;
+-
+-    } else if (version_major > 10) {
+-        char *tmp_v_name = ((struct fuse_kludge_vnode_11 *)vp1)->v_name;
+-        ((struct fuse_kludge_vnode_11 *)vp1)->v_name =
+-        ((struct fuse_kludge_vnode_11 *)vp2)->v_name;
+-        ((struct fuse_kludge_vnode_11 *)vp2)->v_name = tmp_v_name;
+-
+-        vnode_t tmp_v_parent = ((struct fuse_kludge_vnode_11 *)vp1)->v_parent;
+-        ((struct fuse_kludge_vnode_11 *)vp1)->v_parent =
+-        ((struct fuse_kludge_vnode_11 *)vp2)->v_parent;
+-        ((struct fuse_kludge_vnode_11 *)vp2)->v_parent = tmp_v_parent;
+-
+-    } else if (version_major > 9) {
+-        char *tmp_v_name = ((struct fuse_kludge_vnode_10 *)vp1)->v_name;
+-        ((struct fuse_kludge_vnode_10 *)vp1)->v_name =
+-        ((struct fuse_kludge_vnode_10 *)vp2)->v_name;
+-        ((struct fuse_kludge_vnode_10 *)vp2)->v_name = tmp_v_name;
+-
+-        vnode_t tmp_v_parent = ((struct fuse_kludge_vnode_10 *)vp1)->v_parent;
+-        ((struct fuse_kludge_vnode_10 *)vp1)->v_parent =
+-        ((struct fuse_kludge_vnode_10 *)vp2)->v_parent;
+-        ((struct fuse_kludge_vnode_10 *)vp2)->v_parent = tmp_v_parent;
+-
+-    } else {
+-        char *tmp_v_name = ((struct fuse_kludge_vnode_9 *)vp1)->v_name;
+-        ((struct fuse_kludge_vnode_9 *)vp1)->v_name =
+-        ((struct fuse_kludge_vnode_9 *)vp2)->v_name;
+-        ((struct fuse_kludge_vnode_9 *)vp2)->v_name = tmp_v_name;
+-
+-        vnode_t tmp_v_parent = ((struct fuse_kludge_vnode_9 *)vp1)->v_parent;
+-        ((struct fuse_kludge_vnode_9 *)vp1)->v_parent =
+-        ((struct fuse_kludge_vnode_9 *)vp2)->v_parent;
+-        ((struct fuse_kludge_vnode_9 *)vp2)->v_parent = tmp_v_parent;
++    if (p == NULL) {
++        return false;
+     }
+-}
+ 
+-#if VERSION_MAJOR < 10
+-
+-FUSE_INLINE
+-lck_mtx_t *
+-fuse_kludge_vnode_get_v_lock(vnode_t vp)
+-{
+-    if (version_major >= 11) {
+-        return (lck_mtx_t *)((struct fuse_kludge_vnode_11 *)vp)->v_lock;
+-    } else if (version_major >= 10) {
+-        return (lck_mtx_t *)((struct fuse_kludge_vnode_10 *)vp)->v_lock;
+-    } else {
+-        return (lck_mtx_t *)((struct fuse_kludge_vnode_9 *)vp)->v_lock;
++    if (proc_exiting(p)) {
++        return true;
+     }
+-}
+ 
+-/*
+- * Constants from bsd/sys/vnode_internal.h.
+- */
+-#define FUSE_KLUDGE_VL_TERMINATE    0x0004
+-#define FUSE_KLUDGE_VL_DEAD         0x0010
+-
+-FUSE_INLINE
+-uint16_t
+-fuse_kludge_vnode_get_v_lflag(vnode_t vp)
+-{
+-    if (version_major >= 11) {
+-        return ((struct fuse_kludge_vnode_11 *)vp)->v_lflag;
+-    } else if (version_major >= 10) {
+-        return ((struct fuse_kludge_vnode_10 *)vp)->v_lflag;
+-    } else {
+-        return ((struct fuse_kludge_vnode_9 *)vp)->v_lflag;
+-    }
+-}
+-
+-#endif /* VERSION_MAJOR < 10 */
+-
+-__private_extern__
+-int
+-fuse_kludge_vnode_isrecycled(vnode_t vp)
+-{
+-#if VERSION_MAJOR < 10
+-    /*
+-     * Note: This hack should only be used in case of Mac OS X 10.5. Starting
+-     * with Mac OS X 10.6 vnode_isrecycled() is available to third party kernel
+-     * extensions.
+-     */
+-
+-    lck_mtx_t *v_lock;
+-    uint16_t v_lflag;
+-
+-    v_lock = fuse_kludge_vnode_get_v_lock(vp);
+-
+-    /*
+-     * Note: vnode_isrecycled() uses lck_mtx_lock_spin() for i386/x86_64, but
+-     * this is kernel private so we can only use the 'regular' lck_mtx_lock().
+-     */
+-    lck_mtx_lock(v_lock);
+-    v_lflag = fuse_kludge_vnode_get_v_lflag(vp);
+-    lck_mtx_unlock(v_lock);
+-
+-    if (v_lflag & (FUSE_KLUDGE_VL_TERMINATE | FUSE_KLUDGE_VL_DEAD)) {
+-        return 1;
+-    } else {
+-        return 0;
+-    }
+-#else /* VERSION_MAJOR < 10 */
+-    return vnode_isrecycled(vp);
+-#endif /* VERSION_MAJOR < 10 */
+-}
+-
+-/*
+- * offsetof(thread_t, sched_mode)
+- *
+- *     10.5    ppc        96
+- *     10.5    i386      152
+- *     10.6    i386      152
+- *     10.6    x86_64    276
+- */
+-
+-#ifdef __ppc__
+-
+-struct fuse_kludge_thread_9
+-{
+-    char dummy[96];
+-    uint32_t sched_mode;
+-} __attribute__ ((packed));
+-
+-#else /* __ppc__ */
+-
+-struct fuse_kludge_thread_9
+-{
+-    char dummy[152];
+-    uint32_t sched_mode;
+-} __attribute__ ((packed));
+-
+-#endif /* __ppc__ */
+-
+-#ifdef __LP64__
+-
+-struct fuse_kludge_thread_10
+-{
+-    char dummy[276];
+-    uint32_t sched_mode;
+-} __attribute__ ((packed));
+-
+-#else /* __LP64__ */
+-
+-struct fuse_kludge_thread_10
+-{
+-    char dummy[152];
+-    uint32_t sched_mode;
+-} __attribute__ ((packed));
+-
+-#endif /* __LP64__ */
+-
+-/*
+- * offsetof(thread_t, sched_flags)
+- *
+- * RELEASE kernel
+- *     10.7    i386       88
+- *     10.7    x86_64    140
+- *     10.9              132
+- *     10.12             136
+- *     10.14             168
+- */
+-
+-#ifdef __LP64__
+-
+-struct fuse_kludge_thread_11
+-{
+-    char dummy[140];
+-    uint32_t sched_flags;
+-} __attribute__ ((packed));
+-
+-#else /* __LP64__ */
+-
+-struct fuse_kludge_thread_11
+-{
+-    char dummy[88];
+-    uint32_t sched_flags;
+-} __attribute__ ((packed));
+-
+-#endif /* __LP64__ */
+-
+-struct fuse_kludge_thread_13
+-{
+-    char dummy[132];
+-    uint32_t sched_flags;
+-} __attribute__ ((packed));
+-
+-struct fuse_kludge_thread_16
+-{
+-    char dummy[136];
+-    uint32_t sched_flags;
+-} __attribute__ ((packed));
+-
+-struct fuse_kludge_thread_18
+-{
+-    char dummy[168];
+-    uint32_t sched_flags;
+-} __attribute__ ((packed));
+-
+-/*
+- * offsetof(thread_t, sched_flags)
+- *
+- * DEBUG kernel
+- *     10.7    i386      152
+- *     10.7    x86_64    268
+- *     10.9              260
+- *     10.12             272
+- *     10.14             304
+- */
+-
+-#ifdef __LP64__
+-
+-struct fuse_kludge_thread_debug_11
+-{
+-    char dummy[268];
+-    uint32_t sched_flags;
+-} __attribute__ ((packed));
+-
+-#else /* __LP64__ */
+-
+-struct fuse_kludge_thread_debug_11
+-{
+-    char dummy[152];
+-    uint32_t sched_flags;
+-} __attribute__ ((packed));
+-
+-#endif /* __LP64__ */
+-
+-struct fuse_kludge_thread_debug_13
+-{
+-    char dummy[260];
+-    uint32_t sched_flags;
+-} __attribute__ ((packed));
+-
+-struct fuse_kludge_thread_debug_16
+-{
+-    char dummy[272];
+-    uint32_t sched_flags;
+-} __attribute__ ((packed));
+-
+-struct fuse_kludge_thread_debug_18
+-{
+-    char dummy[304];
+-    uint32_t sched_flags;
+-} __attribute__ ((packed));
+-
+-/*
+- * offsetof(thread_t, sched_flags)
+- *
+- * DEVELOPMENT kernel
+- *     10.10             132
+- *     10.12             144
+- *     10.14             176
+- */
+-
+-struct fuse_kludge_thread_development_14
+-{
+-    char dummy[132];
+-    uint32_t sched_flags;
+-} __attribute__ ((packed));
+-
+-struct fuse_kludge_thread_development_16
+-{
+-    char dummy[144];
+-    uint32_t sched_flags;
+-} __attribute__ ((packed));
+-
+-struct fuse_kludge_thread_development_18
+-{
+-    char dummy[176];
+-    uint32_t sched_flags;
+-} __attribute__ ((packed));
+-
+-/*
+- * Constants from osfmk/kern/thread.h
+- */
+-#define FUSE_KLUDGE_TH_SFLAG_ABORT          0x0010
+-#define FUSE_KLUDGE_TH_SFLAG_ABORTSAFELY    0x0020
+-#define FUSE_KLUDGE_TH_SFLAG_ABORTED_MASK   (FUSE_KLUDGE_TH_SFLAG_ABORT | FUSE_KLUDGE_TH_SFLAG_ABORTSAFELY)
+-
+-__private_extern__
+-bool
+-fuse_kludge_thread_should_abort(thread_t th)
+-{
+-    uint32_t sched_flags;
+-
+-    switch (fuse_kludge_kernel) {
+-        case FUSE_KLUDGE_KERNEL_RELEASE:
+-            if (version_major >= 18) {
+-                sched_flags = ((struct fuse_kludge_thread_18 *)th)->sched_flags;
+-            } else if (version_major >= 16) {
+-                sched_flags = ((struct fuse_kludge_thread_16 *)th)->sched_flags;
+-            } else if (version_major >= 13) {
+-                sched_flags = ((struct fuse_kludge_thread_13 *)th)->sched_flags;
+-            } else if (version_major >= 11) {
+-                sched_flags = ((struct fuse_kludge_thread_11 *)th)->sched_flags;
+-            } else if (version_major >= 10) {
+-                sched_flags = ((struct fuse_kludge_thread_10 *)th)->sched_mode;
+-            } else {
+-                sched_flags = ((struct fuse_kludge_thread_9 *)th)->sched_mode;
+-            }
+-            break;
+-
+-        case FUSE_KLUDGE_KERNEL_DEBUG:
+-            if (version_major >= 18) {
+-                sched_flags = ((struct fuse_kludge_thread_debug_18 *)th)->sched_flags;
+-            } else if (version_major >= 16) {
+-                sched_flags = ((struct fuse_kludge_thread_debug_16 *)th)->sched_flags;
+-            } else if (version_major >= 13) {
+-                sched_flags = ((struct fuse_kludge_thread_debug_13 *)th)->sched_flags;
+-            } else {
+-                sched_flags = ((struct fuse_kludge_thread_debug_11 *)th)->sched_flags;
+-            }
+-            break;
+-
+-        case FUSE_KLUDGE_KERNEL_DEVELOPMENT:
+-            if (version_major >= 18) {
+-                sched_flags = ((struct fuse_kludge_thread_development_18 *)th)->sched_flags;
+-            } else if (version_major >= 16) {
+-                sched_flags = ((struct fuse_kludge_thread_development_16 *)th)->sched_flags;
+-            } else {
+-                sched_flags = ((struct fuse_kludge_thread_development_14 *)th)->sched_flags;
+-            }
+-            break;
+-    }
+-
+-    return ((sched_flags & FUSE_KLUDGE_TH_SFLAG_ABORTED_MASK) == FUSE_KLUDGE_TH_SFLAG_ABORT);
++    return proc_issignal(proc_pid(p), sigmask(SIGKILL)) != 0;
+ }
+diff -ruN -x I src/fuse_kludges.h krakenfs/src/fuse_kludges.h
+--- osxfuse/fuse_kludges.h	2026-09-26 17:27:58
++++ krakenfs/src/fuse_kludges.h	2026-09-26 17:27:58
+@@ -3,6 +3,11 @@
+  * Copyright (c) 2012 Tuxera Inc.
+  * Copyright (c) 2012-2018 Benjamin Fleischer
+  * All rights reserved.
++ *
++ * KrakenFS port (2026): the original "shop of horrors" accessed private
++ * kernel structures (struct vnode, struct thread) at hard-coded offsets.
++ * All of that has been removed; only public KPIs are used now.
++ * See CHANGES.md for details.
+  */
+ 
+ #ifndef _FUSE_KLUDGES_H_
+@@ -12,34 +17,36 @@
+ 
+ #include <stdbool.h>
+ 
+-/*
+- * The shop of horrors
+- */
+-
+ #if M_OSXFUSE_ENABLE_DSELECT
+ 
+ /*
+- * sizeof(struct selinfo)
++ * struct selinfo is KERNEL_PRIVATE, so kernel extensions have to provide
++ * opaque storage for it. selrecord()/selwakeup()/selthreadclear() are public
++ * KPIs that operate on it.
+  *
+- *     10.5               24
+- *     10.6    i386       24
+- *     10.6    x86_64     48
+- *     10.11              64
++ *     sizeof(struct selinfo)
++ *
++ *     10.11                            64
++ *     xnu-12377 (macOS 26), arm64     <= 64 (WQ_OPAQUE_SIZE + klist + flags)
++ *
++ * The original code used a 64 byte, 1-byte-aligned buffer. The embedded
++ * waitq contains a lock that is manipulated with atomic instructions, which
++ * fault on misaligned addresses on arm64. We therefore use a generously sized
++ * (256 byte), 16-byte-aligned, zero-initialised buffer. Over-sizing is
++ * harmless: the kernel never touches more than sizeof(struct selinfo) bytes.
+  */
+-
+ struct fuse_kludge_selinfo {
+-#ifdef __LP64__
+-    unsigned char dummy[64];
+-#else
+-    unsigned char dummy[24];
+-#endif
+-};
++    uint64_t dummy[32];
++} __attribute__((aligned(16)));
+ 
+ #endif /* M_OSXFUSE_ENABLE_DSELECT */
+ 
+-void fuse_kludge_init();
+-void fuse_kludge_exchange(vnode_t vp1, vnode_t vp2);
+-int fuse_kludge_vnode_isrecycled(vnode_t vp);
+-bool fuse_kludge_thread_should_abort(thread_t th);
++/*
++ * Returns true if the current thread is being torn down (the process is
++ * exiting or has a pending SIGKILL). Implemented with the public KPIs
++ * proc_exiting() and proc_issignal() instead of reading thread_t->sched_flags
++ * at a hard-coded offset.
++ */
++bool fuse_kludge_thread_should_abort(void);
+ 
+ #endif /* _FUSE_KLUDGES_H_ */
+diff -ruN -x I src/fuse_locking.c krakenfs/src/fuse_locking.c
+--- osxfuse/fuse_locking.c	2026-09-26 17:27:58
++++ krakenfs/src/fuse_locking.c	2026-09-26 17:27:58
+@@ -26,6 +26,7 @@
+ #include "fuse_locking.h"
+ 
+ #include "fuse_ipc.h"
++#include "fuse_kludges.h"
+ #include "fuse_node.h"
+ 
+ #if M_OSXFUSE_ENABLE_TSLOCKING
+@@ -74,18 +75,40 @@
+     }
+ 
+     if (cp->flag & FN_GETATTR && cp->getattr_thread != thread) {
++        /*
++         * A kernel thread started by fuse_notify_inval_inode() is refreshing
++         * the node's attributes. Wait for it to finish.
++         *
++         * KrakenFS: the original loop called msleep(PDROP) again after a
++         * signal without re-acquiring getattr_lock (unlocking a mutex that
++         * is not held -> panic) and spun while a signal was pending. Now:
++         *
++         * - every sleep has a timeout, so a lost wakeup cannot hang us;
++         * - after a non-fatal signal we sleep without PCATCH (no spinning);
++         * - a fatal signal makes us give up, unless the caller must get the
++         *   lock (FUSEFS_FORCE_LOCK, used to re-acquire a node lock in the
++         *   middle of a vnop).
++         */
++        struct timespec ts = { 0, 100 * 1000 * 1000 }; /* 100 ms */
++        int pri = PCATCH;
++
+         fuse_lck_mtx_lock(cp->getattr_lock);
+         fusefs_unlock(cp);
+ 
+-        while (true) {
+-            err = msleep(cp->getattr_thread, cp->getattr_lock, PDROP | PCATCH,
+-                         "fuse_getattr", NULL);
+-            if (err == 0) {
+-                goto restart;
+-            } else if (err == EINTR && fuse_kludge_thread_should_abort(thread)) {
++        err = msleep(cp->getattr_thread, cp->getattr_lock, PDROP | pri,
++                     "fuse_getattr", &ts);
++        if (err == EINTR || err == ERESTART) {
++            if (locktype != FUSEFS_FORCE_LOCK &&
++                fuse_kludge_thread_should_abort()) {
+                 goto out;
+             }
++            /* Non-fatal signal: wait a moment without PCATCH, then retry. */
++            fuse_lck_mtx_lock(cp->getattr_lock);
++            (void)msleep(cp->getattr_thread, cp->getattr_lock, PDROP,
++                         "fuse_getattr", &ts);
+         }
++        err = 0;
++        goto restart;
+     }
+ 
+ out:
+@@ -354,7 +377,7 @@
+ fusefs_lock_truncate(fusenode_t cp, lck_rw_type_t lck_rw_type)
+ {
+     if (cp->nodelockowner == current_thread()) {
+-        panic("osxfuse: fusefs_lock_truncate: cnode %p locked!", cp);
++        panic("krakenfs: fusefs_lock_truncate: cnode %p locked!", cp);
+     }
+ 
+     lck_rw_lock(cp->truncatelock, lck_rw_type);
+@@ -449,7 +472,7 @@
+ {
+     if (lock->thread == current_thread()) {
+         if (lock->maxcount > 0 && lock->count >= lock->maxcount) {
+-            panic("osxfuse: Attempted to lock max-locked recursive lock.");
++            panic("krakenfs: Attempted to lock max-locked recursive lock.");
+         }
+         lock->count++;
+     } else {
+@@ -490,7 +513,7 @@
+     assert(lock->thread == current_thread());
+ 
+     if(lock->count == 0)
+-        panic("osxfuse: Attempted to unlock non-locked recursive lock.");
++        panic("krakenfs: Attempted to unlock non-locked recursive lock.");
+ 
+     if (0 == (--lock->count)) {
+         lock->thread = 0;
+diff -ruN -x I src/fuse_main.c krakenfs/src/fuse_main.c
+--- osxfuse/fuse_main.c	2026-09-26 17:27:58
++++ krakenfs/src/fuse_main.c	2026-09-26 17:27:58
+@@ -7,7 +7,6 @@
+ 
+ #include "fuse.h"
+ 
+-#include "fuse_kludges.h"
+ #include "fuse_locking.h"
+ #include "fuse_sysctl.h"
+ 
+@@ -114,10 +113,6 @@
+ #endif /* M_OSXFUSE_ENABLE_HUGE_LOCK */
+ #endif /* M_OSXFUSE_ENABLE_INTERIM_FSNODE_LOCK */
+ 
+-    if (ret == KERN_SUCCESS) {
+-        fuse_kludge_init();
+-    }
+-
+     if (ret != KERN_SUCCESS) {
+         fini_stuff();
+     }
+@@ -154,7 +149,7 @@
+ 
+     fuse_sysctl_start();
+ 
+-    IOLog("osxfuse: starting (%s, %s)\n",
++    IOLog("krakenfs: starting (%s, %s)\n",
+           OSXFUSE_VERSION, OSXFUSE_TIMESTAMP);
+ 
+     return KERN_SUCCESS;
+@@ -174,22 +169,32 @@
+ {
+     int ret;
+ 
++    /*
++     * KrakenFS (independent review): unregister the sysctls first. The
++     * control.kill (writable by anybody) and control.print_vnodes handlers
++     * lock the per-device mutexes, which fuse_devices_stop() frees, and
++     * fini_stuff() frees the lock group; the original order left them
++     * registered until the very end (and forever if a later step failed).
++     * sysctl_unregister_oid() waits for handlers that are still running.
++     */
++    fuse_sysctl_stop();
++
+     ret = fuse_devices_stop();
+     if (ret != KERN_SUCCESS) {
++        fuse_sysctl_start();
+         return KERN_FAILURE;
+     }
+ 
+     ret = vfs_fsremove(fuse_vfs_table_ref);
+     if (ret != KERN_SUCCESS) {
++        /* Devices are gone already; keep the sysctls unregistered. */
+         return KERN_FAILURE;
+     }
+ 
+     HNodeTerm();
+     fini_stuff();
+ 
+-    fuse_sysctl_stop();
+-
+-    IOLog("osxfuse: stopping (%s, %s)\n",
++    IOLog("krakenfs: stopping (%s, %s)\n",
+           OSXFUSE_VERSION, OSXFUSE_TIMESTAMP);
+ 
+     return KERN_SUCCESS;
+diff -ruN -x I src/fuse_node.c krakenfs/src/fuse_node.c
+--- osxfuse/fuse_node.c	2026-09-26 17:27:58
++++ krakenfs/src/fuse_node.c	2026-09-26 17:27:58
+@@ -105,11 +105,14 @@
+ 
+             /* meta */
+ 
+-            /* XXX: truncation */
+-            fvdat->entry_valid.tv_sec  = (time_t)fuse_entry_out_get_entry_valid(feo);
++            /*
++             * KrakenFS: absolute uptime deadline (was a raw, truncated
++             * relative value that was never used).
++             */
++            fuse_valid_to_deadline(&fvdat->entry_valid,
++                                   fuse_entry_out_get_entry_valid(feo),
++                                   fuse_entry_out_get_entry_valid_nsec(feo));
+ 
+-            fvdat->entry_valid.tv_nsec = fuse_entry_out_get_entry_valid_nsec(feo);
+-
+             /* XXX: truncation */
+             fvdat->attr_valid.tv_sec   = 0;
+ 
+@@ -210,7 +213,7 @@
+ 
+     if (err == 0) {
+         if (vnode_vtype(vn) != vtyp) {
+-            IOLog("osxfuse: vnode changed type behind us (old=%d, new=%d)\n",
++            IOLog("krakenfs: vnode changed type behind us (old=%d, new=%d)\n",
+                   vnode_vtype(vn), vtyp);
+ #if M_OSXFUSE_ENABLE_BIG_LOCK
+             fuse_biglock_unlock(mntdata->biglock);
+@@ -222,7 +225,7 @@
+ #endif
+             err = EIO;
+         } else if (VTOFUD(vn)->generation != generation) {
+-            IOLog("osxfuse: vnode changed generation\n");
++            IOLog("krakenfs: vnode changed generation\n");
+ #if M_OSXFUSE_ENABLE_BIG_LOCK
+             fuse_biglock_unlock(mntdata->biglock);
+ #endif
+@@ -265,8 +268,29 @@
+         return err;
+     }
+ 
+-    if (!fuse_isnovncache_mp(mp) && (cnp->cn_flags & MAKEENTRY)) {
+-        fuse_vncache_enter(dvp, *vpp, cnp);
++    /*
++     * KrakenFS: honour the entry timeout of the reply.
++     *
++     * - The deadline is refreshed on every reply (it used to be set once,
++     *   when the node was created, and never looked at).
++     * - A zero timeout means "do not cache": the name is not entered into
++     *   the VFS name cache, so every lookup of it reaches the daemon.
++     * - A non-zero timeout is checked in fuse_vnop_lookup() when the name
++     *   cache is consulted from there. Note that xnu's name-cache fast path
++     *   (cache_lookup_path) can still resolve a cached name without calling
++     *   VNOP_LOOKUP until the entry is purged (rename, unlink,
++     *   FUSE_NOTIFY_INVAL_ENTRY, FUSE_NOTIFY_DELETE, vnode recycling).
++     */
++    {
++        uint64_t ev_sec = fuse_entry_out_get_entry_valid(feo);
++        uint32_t ev_nsec = fuse_entry_out_get_entry_valid_nsec(feo);
++
++        fuse_valid_to_deadline(&VTOFUD(*vpp)->entry_valid, ev_sec, ev_nsec);
++
++        if (!fuse_isnovncache_mp(mp) && (cnp->cn_flags & MAKEENTRY) &&
++            !fuse_valid_is_zero(ev_sec, ev_nsec)) {
++            fuse_vncache_enter(dvp, *vpp, cnp);
++        }
+     }
+ 
+ /* found: */
+@@ -280,7 +304,7 @@
+ fuse_vncache_enter(vnode_t dvp, vnode_t vp, struct componentname *cnp)
+ {
+ #if FUSE_TRACE_VNCACHE
+-    IOLog("osxfuse: cache enter dvp=%p, vp=%p, %s\n", dvp, vp, cnp->cn_nameptr);
++    IOLog("krakenfs: cache enter dvp=%p, vp=%p, %s\n", dvp, vp, cnp->cn_nameptr);
+ #endif
+ 
+ #if M_OSXFUSE_ENABLE_BIG_LOCK
+@@ -303,7 +327,7 @@
+ fuse_vncache_purge(vnode_t vp)
+ {
+ #if FUSE_TRACE_VNCACHE
+-    IOLog("osxfuse: cache purge vp=%p\n", vp);
++    IOLog("krakenfs: cache purge vp=%p\n", vp);
+ #endif
+ 
+ #if M_OSXFUSE_ENABLE_BIG_LOCK
+@@ -348,7 +372,7 @@
+ #endif
+ 
+ #if FUSE_TRACE_VNCACHE
+-    IOLog("osxfuse: cache lookup ret=%d, dvp=%p, *vpp=%p, %s\n",
++    IOLog("krakenfs: cache lookup ret=%d, dvp=%p, *vpp=%p, %s\n",
+           ret, dvp, *vpp, cnp->cn_nameptr);
+ #endif
+     return ret;
+diff -ruN -x I src/fuse_nodehash.c krakenfs/src/fuse_nodehash.c
+--- osxfuse/fuse_nodehash.c	2026-09-26 17:27:58
++++ krakenfs/src/fuse_nodehash.c	2026-09-26 17:27:58
+@@ -209,7 +209,13 @@
+                 }
+             }
+ #endif
+-        FREE(gHashTable, M_TEMP);
++        /*
++         * KrakenFS: hashinit() allocates with kalloc_type() in modern xnu;
++         * the table must be released with hashdestroy(). Releasing it with
++         * FREE()/_FREE() (as the original code did) frees into the wrong
++         * heap.
++         */
++        hashdestroy(gHashTable, M_TEMP, gHashTableMask);
+         gHashTable = NULL;
+     }
+ 
+@@ -801,6 +807,7 @@
+     hnode->forkVNodes[forkIndex] = vn;
+     junk = vnode_addfsref(vn);
+     assert(junk == 0);
++    (void)junk;
+ 
+     lck_mtx_unlock(gHashMutex);
+ }
+@@ -864,6 +871,7 @@
+     hnode->forkVNodes[forkIndex] = NULL;
+     junk = vnode_removefsref(vn);
+     assert(junk == 0);
++    (void)junk;
+     vnode_clearfsnode(vn);
+ 
+     /*
+@@ -941,7 +949,7 @@
+ 
+                 nodeIndex = 0;
+ 
+-                for (hashBucketIndex = 0; hashBucketIndex < gHashTableMask;
++                for (hashBucketIndex = 0; hashBucketIndex <= gHashTableMask;
+                      hashBucketIndex++) {
+ 
+                     HNode *thisNode;
+diff -ruN -x I src/fuse_notify.c krakenfs/src/fuse_notify.c
+--- osxfuse/fuse_notify.c	2026-09-26 17:27:58
++++ krakenfs/src/fuse_notify.c	2026-09-26 17:27:58
+@@ -63,7 +63,7 @@
+     off_t old_filesize;
+     off_t new_filesize;
+ 
+-    fuse_nodelock_lock(fvdat, FUSEFS_EXCLUSIVE_LOCK);
++    fuse_nodelock_lock(fvdat, FUSEFS_FORCE_LOCK); /* KrakenFS: must not fail (iocount/FN_GETATTR cleanup) */
+     fuse_biglock_lock(data->biglock);
+ 
+     context = vfs_context_create(NULL);
+@@ -150,7 +150,14 @@
+     fuse_biglock_unlock(data->biglock);
+     fuse_nodelock_unlock(VTOFUD(vp));
+ 
+-    wakeup(fvdat->getattr_thread);
++    /*
++     * KrakenFS: waiters sleep on the value of getattr_thread they saw, which
++     * is this thread. Once the node lock is dropped another
++     * FUSE_NOTIFY_INVAL_INODE may already have replaced getattr_thread, so
++     * wake up our own channel instead of re-reading the field (lost wakeup).
++     * Waiters also use a timeout now (see fusefs_lock()).
++     */
++    wakeup(current_thread());
+     fuse_lck_mtx_unlock(fvdat->getattr_lock);
+ 
+     return err;
+@@ -208,7 +215,7 @@
+     cn.cn_namelen = (int)namelen;
+     cn.cn_nameptr = name;
+ 
+-    fuse_nodelock_lock(fdvdat, FUSEFS_EXCLUSIVE_LOCK);
++    fuse_nodelock_lock(fdvdat, FUSEFS_FORCE_LOCK); /* KrakenFS: must not fail (iocount cleanup) */
+ 
+     err = fuse_vncache_lookup(dvp, &vp, &cn);
+     switch (err) {
+@@ -331,7 +338,7 @@
+     assert(vp != NULL);
+ 
+     fvdat = VTOFUD(vp);
+-    fuse_nodelock_lock(fvdat, FUSEFS_EXCLUSIVE_LOCK);
++    fuse_nodelock_lock(fvdat, FUSEFS_FORCE_LOCK); /* KrakenFS: must not fail (iocount/FN_GETATTR cleanup) */
+     fuse_biglock_lock(data->biglock);
+ 
+     fuse_invalidate_attr(vp);
+@@ -342,7 +349,7 @@
+         off_t end_off;
+ 
+         if (len > 0) {
+-            end_off = (off_t) min(off + len, ubc_getsize(vp));
++            end_off = (off_t) FUSE_MIN(off + len, ubc_getsize(vp));
+         } else {
+             end_off = ubc_getsize(vp);
+         }
+@@ -370,7 +377,7 @@
+ 
+         } else {
+             err = EIO;
+-            IOLog("osxfuse: could not start getattr thread\n");
++            IOLog("krakenfs: could not start getattr thread\n");
+         }
+     }
+ 
+@@ -405,7 +412,7 @@
+     if (fileid == fvdat->nodeid) {
+         vfs_context_t context = vfs_context_create(NULL);
+ 
+-        fuse_nodelock_lock(fvdat, FUSEFS_EXCLUSIVE_LOCK);
++        fuse_nodelock_lock(fvdat, FUSEFS_FORCE_LOCK); /* KrakenFS: must not fail (iocount/FN_GETATTR cleanup) */
+         fuse_internal_vnode_disappear(vp, context, REVOKE_SOFT);
+         fuse_nodelock_unlock(fvdat);
+ 
+diff -ruN -x I src/fuse_sysctl.c krakenfs/src/fuse_sysctl.c
+--- osxfuse/fuse_sysctl.c	2026-09-26 17:27:58
++++ krakenfs/src/fuse_sysctl.c	2026-09-26 17:27:58
+@@ -25,7 +25,13 @@
+ 
+ /* NB: none of these are bigger than unsigned 32-bit. */
+ 
+-int32_t  fuse_admin_group            = 0;                                  // rw
++/*
++ * KrakenFS: gid of the "admin" group (80). osxfuse's load_osxfuse set this
++ * sysctl to the admin group at load time; with the old default of 0 (wheel)
++ * the allow_other/allow_root mount options failed with EPERM for regular
++ * administrator accounts.
++ */
++int32_t  fuse_admin_group            = 80;                                 // rw
+ int32_t  fuse_allow_other            = FUSE_DEFAULT_ALLOW_OTHER;           // rw
+ uint32_t fuse_abi_major              = FUSE_KERNEL_VERSION;                // r
+ uint32_t fuse_abi_minor              = FUSE_KERNEL_MINOR_VERSION;          // r
+@@ -221,7 +227,7 @@
+                 kr = kernel_thread_start(osxfuse_thread_macfuse_mode, NULL,
+                                          &macfuse_mode_thread);
+                 if (kr != KERN_SUCCESS) {
+-                    IOLog("osxfuse: could not change status of MacFUSE mode\n");
++                    IOLog("krakenfs: could not change status of MacFUSE mode\n");
+                 } else {
+                     thread_deallocate(macfuse_mode_thread);
+                 }
+@@ -612,10 +618,24 @@
+ 
+ #endif /* OSXFUSE_ENABLE_MACFUSE_MODE */
+ 
++/*
++ * KrakenFS (independent review): fuse_stop() now unregisters the sysctls
++ * first and re-registers them if the unload is refused. Registering or
++ * unregistering an OID twice corrupts/dereferences the OID list (panic), so
++ * both calls are idempotent. Only called from kext start/stop (serialised).
++ */
++static bool fuse_sysctl_registered = false;
++
+ void
+ fuse_sysctl_start(void)
+ {
+     int i;
++
++    if (fuse_sysctl_registered) {
++        return;
++    }
++    fuse_sysctl_registered = true;
++
+ #if OSXFUSE_ENABLE_MACFUSE_MODE
+     osxfuse_lock_group  = lck_grp_alloc_init("osxfuse", NULL);
+     osxfuse_sysctl_lock = lck_mtx_alloc_init(osxfuse_lock_group, NULL);
+@@ -631,6 +651,11 @@
+ fuse_sysctl_stop(void)
+ {
+     int i;
++
++    if (!fuse_sysctl_registered) {
++        return;
++    }
++    fuse_sysctl_registered = false;
+ 
+     for (i = 0; fuse_sysctl_list[i]; i++) {
+        sysctl_unregister_oid(fuse_sysctl_list[i]);
+diff -ruN -x I src/fuse_vfsops.c krakenfs/src/fuse_vfsops.c
+--- osxfuse/fuse_vfsops.c	2026-09-26 17:27:58
++++ krakenfs/src/fuse_vfsops.c	2026-09-26 17:27:58
+@@ -24,6 +24,20 @@
+ 
+ static const struct timespec kZeroTime = { 0, 0 };
+ 
++/*
++ * KrakenFS: the mount arguments are shared with mount_krakenfs (user space)
++ * and the FUSE structures with the daemon; pin the layouts (arm64/arm64e).
++ */
++_Static_assert(sizeof(fuse_mount_args) == 3128, "fuse_mount_args layout");
++_Static_assert(sizeof(struct fuse_attr) == 104, "fuse_attr layout (macOS)");
++_Static_assert(sizeof(struct fuse_entry_out) == 144, "fuse_entry_out layout");
++_Static_assert(sizeof(struct fuse_attr_out) == 120, "fuse_attr_out layout");
++_Static_assert(sizeof(struct fuse_setattr_in) == 128, "fuse_setattr_in layout");
++_Static_assert(sizeof(struct fuse_init_out) == 24, "fuse_init_out layout");
++_Static_assert(sizeof(struct fuse_getxattr_in) == 16, "fuse_getxattr_in layout");
++_Static_assert(sizeof(struct fuse_setxattr_in) == 16, "fuse_setxattr_in layout");
++_Static_assert(sizeof(struct fuse_rename_in) == 8, "fuse_rename_in layout");
++
+ vfstable_t fuse_vfs_table_ref = NULL;
+ 
+ errno_t (**fuse_vnode_operations)(void *);
+@@ -198,6 +212,15 @@
+     }
+ 
+     /*
++     * KrakenFS: the strings come from user space; make sure they are
++     * terminated before strlen()/copystr() look at them.
++     */
++    fusefs_args.mntpath[sizeof(fusefs_args.mntpath) - 1] = '\0';
++    fusefs_args.fsname[sizeof(fusefs_args.fsname) - 1] = '\0';
++    fusefs_args.fstypename[sizeof(fusefs_args.fstypename) - 1] = '\0';
++    fusefs_args.volname[sizeof(fusefs_args.volname) - 1] = '\0';
++
++    /*
+      * Interesting flags that we can receive from mount or may want to
+      * otherwise forcibly set include:
+      *
+@@ -276,7 +299,7 @@
+                                      &is_member) == 0) && is_member) {
+             mntopts |= FSESS_ALLOW_ROOT;
+         } else {
+-            IOLog("osxfuse: caller not a member of osxfuse admin group (%d)\n",
++            IOLog("krakenfs: caller not a member of osxfuse admin group (%d)\n",
+                   fuse_admin_group);
+             return EPERM;
+         }
+@@ -420,7 +443,7 @@
+     drandom = fuse_device_get_random(fdev);
+     if (fusefs_args.random != drandom) {
+         fuse_device_unlock(fdev);
+-        IOLog("osxfuse: failing mount because of mismatched random\n");
++        IOLog("krakenfs: failing mount because of mismatched random\n");
+         return EINVAL;
+     }
+ 
+@@ -461,7 +484,7 @@
+     }
+ 
+     if (!data->daemoncred) {
+-        panic("osxfuse: daemon found but identity unknown");
++        panic("krakenfs: daemon found but identity unknown");
+     }
+ 
+     if (fuse_vfs_context_issuser(context) &&
+@@ -602,7 +625,9 @@
+ 
+     data = fuse_get_mpdata(mp);
+     if (!data) {
+-        panic("osxfuse: no mount private data in vfs_unmount");
++        /* KrakenFS: was a panic; nothing of ours to tear down. */
++        IOLog("krakenfs: no mount private data in vfs_unmount\n");
++        return 0;
+     }
+ 
+ #if M_OSXFUSE_ENABLE_BIG_LOCK
+@@ -639,12 +664,12 @@
+          * quite pure to do that though.
+          *
+          *    flags |= FORCECLOSE;
+-         *    IOLog("osxfuse: forcing unmount on a dead file system\n");
++         *    IOLog("krakenfs: forcing unmount on a dead file system\n");
+          */
+ 
+     } else if (!(data->dataflags & FSESS_INITED)) {
+         flags |= FORCECLOSE;
+-        IOLog("osxfuse: forcing unmount on not-yet-alive file system\n");
++        IOLog("krakenfs: forcing unmount on not-yet-alive file system\n");
+         fdata_set_dead(data, false);
+     }
+ 
+@@ -759,10 +784,14 @@
+     err = FSNodeGetOrCreateFileVNodeByID(&vp, FN_IS_ROOT, &feo_root, mp,
+                                          NULLVP /* dvp */, context,
+                                          NULL /* oflags */);
+-    VTOFUD(vp)->flag |= FN_NO_AUTO_NOTIFY;
++    /*
++     * KrakenFS (independent review): vp is NULLVP on failure; the original
++     * code set the flag through VTOFUD(NULL) before checking err.
++     */
+     *vpp = vp;
+ 
+     if (!err) {
++        VTOFUD(vp)->flag |= FN_NO_AUTO_NOTIFY;
+         data->rootvp = *vpp;
+     }
+ 
+@@ -1075,7 +1104,8 @@
+ 
+     data = fuse_get_mpdata(mp);
+     if (!data) {
+-        panic("osxfuse: no private data for mount point?");
++        /* KrakenFS: was a panic. */
++        return ENXIO;
+     }
+ 
+     if (!(data->dataflags & FSESS_INITED)) {
+diff -ruN -x I src/fuse_vnops.c krakenfs/src/fuse_vnops.c
+--- osxfuse/fuse_vnops.c	2026-09-26 17:27:58
++++ krakenfs/src/fuse_vnops.c	2026-09-26 17:27:58
+@@ -263,19 +263,34 @@
+     data = fuse_get_mpdata(vnode_mount(vp));
+ 
+     /*
+-     * We could assert that:
++     * KrakenFS: the "physical" block number handed to the cluster layer is
++     * the byte offset itself (a 1-byte "device block"); fuse_internal_strategy()
++     * uses buf_blkno() directly as the file offset.
+      *
+-     * (foffset % data->blocksize) == 0
+-     * (foffset < fvdat->filesize)
+-     * (size % data->blocksize) == 0)
++     * The original code returned foffset / blocksize and the strategy
++     * routine computed blkno * blocksize, which silently rounded the offset
++     * of every I/O that does not start on a blocksize boundary down to the
++     * previous boundary. With blocksize > PAGE_SIZE (16 KiB on arm64) this
++     * corrupted page-ins: e.g. all page-ins of a file smaller than
++     * blocksize were served from offset 0. The cluster layer calls
++     * VNOP_BLOCKMAP for every buffer it builds, so no other code relies on
++     * the unit of the physical block number.
+      */
++    (void)data;
+ 
+-    *bpnPtr = foffset / data->blocksize;
++    *bpnPtr = (daddr64_t)foffset;
+ 
+-    contiguousPhysicalBytes = \
+-        fvdat->filesize - (off_t)(*bpnPtr * data->blocksize);
++    /* The file is one contiguous extent up to EOF. */
++    contiguousPhysicalBytes = fvdat->filesize - foffset;
+ 
+-    /* contiguousPhysicalBytes cannot really be negative (could assert) */
++    if (contiguousPhysicalBytes <= 0) {
++        /*
++         * At or beyond EOF (not expected from the cluster layer, which clips
++         * I/O to EOF). Keep the original behaviour of letting the I/O
++         * proceed; fuse_internal_strategy() handles reads past EOF.
++         */
++        contiguousPhysicalBytes = (off_t)size;
++    }
+ 
+     if (contiguousPhysicalBytes > (off_t)size) {
+         contiguousPhysicalBytes = (off_t)size;
+@@ -337,7 +352,7 @@
+     fufh = &(fvdat->fufh[fufh_type]);
+ 
+     if (!FUFH_IS_VALID(fufh)) {
+-        IOLog("osxfuse: fufh invalid in close [type=%d oc=%d vtype=%d cf=%d]\n",
++        IOLog("krakenfs: fufh invalid in close [type=%d oc=%d vtype=%d cf=%d]\n",
+               fufh_type, fufh->open_count, vnode_vtype(vp), fflag);
+         return 0;
+     }
+@@ -437,7 +452,7 @@
+ 
+     mount_t mp = vnode_mount(dvp);
+     uint64_t parent_nodeid = VTOFUD(dvp)->nodeid;
+-    mode_t mode = MAKEIMODE(vap->va_type, vap->va_mode);
++    mode_t mode = (mode_t)MAKEIMODE(vap->va_type, vap->va_mode);
+ 
+     fuse_trace_printf_vnop_novp();
+ 
+@@ -1067,8 +1082,11 @@
+         return err;
+     }
+ 
++    /* KrakenFS: a_size may be NULL for in-kernel callers. */
+     if (uio) {
+-        *ap->a_size = fdi.iosize;
++        if (ap->a_size) {
++            *ap->a_size = fdi.iosize;
++        }
+         if ((user_ssize_t)fdi.iosize > uio_resid(uio)) {
+             err = ERANGE;
+         } else {
+@@ -1078,7 +1096,9 @@
+         struct fuse_abi_data fgxo;
+ 
+         fuse_abi_data_init(&fgxo, DATOI(data), fdi.answ);
+-        *ap->a_size = fuse_getxattr_out_get_size(&fgxo);
++        if (ap->a_size) {
++            *ap->a_size = fuse_getxattr_out_get_size(&fgxo);
++        }
+     }
+ 
+     fuse_ticket_release(fdi.tick);
+@@ -1254,7 +1274,12 @@
+     fuse_ioctl_in_set_fh(&fioi, fufh->fh_id);
+     fuse_ioctl_in_set_flags(&fioi, 0);
+     fuse_ioctl_in_set_cmd(&fioi, (uint32_t)cmd);
+-    fuse_ioctl_in_set_arg(&fioi, (uintptr_t)ap->a_data);
++    /*
++     * KrakenFS: a_data is a kernel address (the ioctl argument has already
++     * been copied in); do not leak it to user space. Restricted ioctls pass
++     * their argument in the in/out buffers.
++     */
++    fuse_ioctl_in_set_arg(&fioi, 0);
+ 
+     if (cmd & IOC_IN) {
+         fuse_ioctl_in_set_in_size(&fioi, param_len);
+@@ -1286,7 +1311,15 @@
+     err = -fuse_ioctl_out_get_result(&fioo);
+ 
+     if (!err && (ap->a_command & IOC_OUT)) {
+-        memcpy(ap->a_data, next, param_len);
++        /*
++         * KrakenFS: the reply must contain param_len bytes of output; the
++         * original code copied param_len bytes regardless of the reply size.
++         */
++        if (fdi.iosize < fuse_ioctl_out_sizeof(DATOI(data)) + (size_t)param_len) {
++            err = EIO;
++        } else {
++            memcpy(ap->a_data, next, param_len);
++        }
+     }
+ 
+     fuse_ticket_release(fdi.tick);
+@@ -1523,8 +1556,11 @@
+         return err;
+     }
+ 
++    /* KrakenFS: a_size may be NULL for in-kernel callers. */
+     if (uio) {
+-        *ap->a_size = fdi.iosize;
++        if (ap->a_size) {
++            *ap->a_size = fdi.iosize;
++        }
+         if ((user_ssize_t)fdi.iosize > uio_resid(uio)) {
+             err = ERANGE;
+         } else {
+@@ -1532,7 +1568,9 @@
+         }
+     } else {
+         fuse_abi_data_init(&fgxo, DATOI(data), fdi.answ);
+-        *ap->a_size = fuse_getxattr_out_get_size(&fgxo);
++        if (ap->a_size) {
++            *ap->a_size = fuse_getxattr_out_get_size(&fgxo);
++        }
+     }
+ 
+     fuse_ticket_release(fdi.tick);
+@@ -1635,7 +1673,12 @@
+              * Indeed, the file could have disappeared below us,
+              * and we do not want to return EEXIST in that case,
+              * so we let the underlying filesystem decide. */
+-            if (fuse_isnovncache(*vpp) || (nameiop == CREATE)) {
++            /*
++             * KrakenFS: also ignore (and purge) entries whose entry timeout
++             * from the last FUSE_LOOKUP reply has expired.
++             */
++            if (fuse_isnovncache(*vpp) || (nameiop == CREATE) ||
++                fuse_entry_expired(*vpp)) {
+                 fuse_vncache_purge(*vpp);
+ #if M_OSXFUSE_ENABLE_BIG_LOCK
+                 fuse_biglock_unlock(data->biglock);
+@@ -2041,10 +2084,18 @@
+         fuse_biglock_unlock(data->biglock);
+         fuse_nodelock_unlock(fvdat);
+ #endif
+-        err = fuse_filehandle_preflight_status(vp, fvdat->parentvp,
++        /*
++         * KrakenFS: pass NULLVP as the directory: vnode_authorize() only uses
++         * it for KAUTH_VNODE_DELETE, and parentvp is not referenced by us.
++         */
++        err = fuse_filehandle_preflight_status(vp, NULLVP,
+                                                context, fufh_type);
+ #if M_OSXFUSE_ENABLE_BIG_LOCK
+-        fuse_nodelock_lock(fvdat, FUSEFS_EXCLUSIVE_LOCK);
++        /*
++         * KrakenFS: must not fail (the wrapper unlocks the node lock and the
++         * biglock when we return), hence FUSEFS_FORCE_LOCK.
++         */
++        fuse_nodelock_lock(fvdat, FUSEFS_FORCE_LOCK);
+         fuse_biglock_lock(data->biglock);
+ #endif
+ 
+@@ -2081,13 +2132,13 @@
+          */
+         if (!retried && (err == EACCES) &&
+             ((fufh_type == FUFH_RDWR) || (fufh_type == FUFH_WRONLY))) {
+-            IOLog("osxfuse: filehandle_get retrying (type=%d, err=%d)\n",
++            IOLog("krakenfs: filehandle_get retrying (type=%d, err=%d)\n",
+                   fufh_type, err);
+             fufh_type = FUFH_RDONLY;
+             retried = 1;
+             goto retry;
+         } else {
+-            IOLog("osxfuse: filehandle_get failed in mmap (type=%d, err=%d)\n",
++            IOLog("krakenfs: filehandle_get failed in mmap (type=%d, err=%d)\n",
+                   fufh_type, err);
+         }
+         return EPERM;
+@@ -2237,6 +2288,7 @@
+ 
+     int error, isdir = 0;
+     uint32_t events = 0;
++    bool fresh_fh = false;
+ 
+     struct fuse_data *data = fuse_get_mpdata(vnode_mount(vp));
+ 
+@@ -2349,7 +2401,11 @@
+                 error = fuse_msleep(fvdat->creator, fvdat->createlock,
+                                     PDROP | PINOD | PCATCH, "fuse_open", NULL, NULL);
+ #if M_OSXFUSE_ENABLE_BIG_LOCK
+-                fuse_nodelock_lock(VTOFUD(vp), FUSEFS_EXCLUSIVE_LOCK);
++                /*
++                 * KrakenFS: must not fail (the wrapper unlocks the node lock
++                 * and the biglock when we return), hence FUSEFS_FORCE_LOCK.
++                 */
++                fuse_nodelock_lock(VTOFUD(vp), FUSEFS_FORCE_LOCK);
+                 fuse_biglock_lock(data->biglock);
+ #endif
+ 
+@@ -2383,7 +2439,7 @@
+ 
+     error = fuse_filehandle_get(vp, context, fufh_type, mode);
+     if (error) {
+-        IOLog("osxfuse: filehandle_get failed in open (type=%d, err=%d)\n",
++        IOLog("krakenfs: filehandle_get failed in open (type=%d, err=%d)\n",
+               fufh_type, error);
+         if (error == ENOENT) {
+             /* XXX: We could post a FUSE_VNODE_EVENT_DELETE here. */
+@@ -2391,6 +2447,7 @@
+         }
+         return error;
+     }
++    fresh_fh = true;
+ 
+ ok:
+     /*
+@@ -2420,6 +2477,27 @@
+         fvdat->flag |= FN_DIRECT_IO;
+         goto out;
+ 
++    } else if (fresh_fh && !isdir &&
++               !(fufh->fuse_open_flags & (FOPEN_KEEP_CACHE | FOPEN_PURGE_UBC))) {
++        /*
++         * KrakenFS: Linux FUSE semantics for FOPEN_KEEP_CACHE. The daemon
++         * answered a FUSE_OPEN without FOPEN_KEEP_CACHE, i.e. cached file
++         * data may be stale: write back dirty pages and drop the cached
++         * pages of this file. With FOPEN_KEEP_CACHE the unified buffer cache
++         * is kept across opens (osxfuse 3 always kept it unless the osxfuse
++         * specific FOPEN_PURGE_UBC flag was set). No vnode events are posted
++         * for this implicit purge (FSEvents/Spotlight would otherwise see a
++         * "modification" on every open).
++         */
++#if M_OSXFUSE_ENABLE_BIG_LOCK
++        fuse_biglock_unlock(data->biglock);
++#endif
++        (void)ubc_msync(vp, (off_t)0, ubc_getsize(vp), NULL,
++                        UBC_PUSHALL | UBC_INVALIDATE | UBC_SYNC);
++#if M_OSXFUSE_ENABLE_BIG_LOCK
++        fuse_biglock_lock(data->biglock);
++#endif
++
+     } else if (fufh->fuse_open_flags & FOPEN_PURGE_UBC) {
+ #if M_OSXFUSE_ENABLE_BIG_LOCK
+         fuse_biglock_unlock(data->biglock);
+@@ -2846,7 +2924,7 @@
+ 
+             fuse_read_in_set_fh(&fri, fufh->fh_id);
+             fuse_read_in_set_offset(&fri, uio_offset(uio));
+-            fuse_read_in_set_size(&fri, (uint32_t)min((size_t)uio_resid(uio), VTOVA(vp)->va_iosize));
++            fuse_read_in_set_size(&fri, (uint32_t)FUSE_MIN((size_t)uio_resid(uio), VTOVA(vp)->va_iosize));
+             fuse_read_in_set_flags(&fri, 0);
+ 
+             err = fdisp_wait_answ(&fdi);
+@@ -2857,7 +2935,7 @@
+ #if M_OSXFUSE_ENABLE_BIG_LOCK
+             fuse_biglock_unlock(data->biglock);
+ #endif
+-            err = uiomove(fdi.answ, (int)min(fuse_read_in_get_size(&fri), fdi.iosize), uio);
++            err = uiomove(fdi.answ, (int)FUSE_MIN(fuse_read_in_get_size(&fri), fdi.iosize), uio);
+ #if M_OSXFUSE_ENABLE_BIG_LOCK
+             fuse_biglock_lock(data->biglock);
+ #endif
+@@ -2940,7 +3018,7 @@
+     if (!FUFH_IS_VALID(fufh)) {
+         err = fuse_filehandle_get(vp, context, FUFH_RDONLY, 0 /* mode */);
+         if (err) {
+-            IOLog("osxfuse: filehandle_get failed in readdir (err=%d)\n", err);
++            IOLog("krakenfs: filehandle_get failed in readdir (err=%d)\n", err);
+             return err;
+         }
+         freefufh = 1;
+@@ -2966,7 +3044,7 @@
+     fuse_invalidate_attr(vp);
+ 
+     if (err != 0) {
+-        IOLog("osxfuse: fuse_vnop_readdir failed (err=%d)\n", err);
++        IOLog("krakenfs: fuse_vnop_readdir failed (err=%d)\n", err);
+     }
+     return err;
+ }
+@@ -3056,7 +3134,7 @@
+     fuse_trace_printf_vnop();
+ 
+     if (!fvdat) {
+-        panic("osxfuse: no vnode data during recycling");
++        panic("krakenfs: no vnode data during recycling");
+     }
+ 
+     /*
+@@ -3108,7 +3186,7 @@
+                     if (open_count != aux_count) {
+ #if M_OSXFUSE_ENABLE_UNSUPPORTED
+                         const char *vname = vnode_getname(vp);
+-                        IOLog("osxfuse: vnode reclaimed with valid fufh "
++                        IOLog("krakenfs: vnode reclaimed with valid fufh "
+                               "(%s type=%d, vtype=%d, open_count=%d, busy=%d, "
+                               "aux_count=%d)\n",
+                               (vname) ? vname : "?", type, vnode_vtype(vp),
+@@ -3117,7 +3195,7 @@
+                             vnode_putname(vname);
+                         }
+ #else
+-                        IOLog("osxfuse: vnode reclaimed with valid fufh "
++                        IOLog("krakenfs: vnode reclaimed with valid fufh "
+                               "(type=%d, vtype=%d, open_count=%d, busy=%d, "
+                               "aux_count=%d)\n",
+                               type, vnode_vtype(vp), open_count,
+@@ -3525,19 +3603,26 @@
+     sizechanged = fuse_internal_attr_vat2fsai(vnode_mount(vp), vp, vap,
+                                               &fsai, &newsize);
+ 
++    /*
++     * KrakenFS: the early exits below used to leak the ticket obtained by
++     * fdisp_make_vp() (it was never returned to the free list).
++     */
+     if (!fuse_setattr_in_get_valid(&fsai)) {
++        fuse_ticket_release(fdi.tick);
+         goto out;
+     }
+ 
+     vtyp = vnode_vtype(vp);
+ 
+     if (fuse_setattr_in_get_valid(&fsai) & FATTR_SIZE && vtyp == VDIR) {
++        fuse_ticket_release(fdi.tick);
+         err = EISDIR;
+         goto out;
+     }
+ 
+     if (vnode_vfsisrdonly(vp) &&
+         (fuse_setattr_in_get_valid(&fsai) & ~FATTR_SIZE || vtyp == VREG)) {
++        fuse_ticket_release(fdi.tick);
+         err = EROFS;
+         goto out;
+     }
+@@ -3704,7 +3789,7 @@
+                      namelen + 1 + attrsize);
+     err = fdisp_make_vp_canfail(&fdi, FUSE_SETXATTR, vp, ap->a_context);
+     if (err) {
+-        IOLog("osxfuse: setxattr failed for too large attribute (%lu)\n",
++        IOLog("krakenfs: setxattr failed for too large attribute (%lu)\n",
+               attrsize);
+         return ERANGE;
+     }
+@@ -3975,7 +4060,11 @@
+         fdisp_init(&fdi, 0);
+ 
+         while (uio_resid(uio) > 0) {
+-            chunksize = min((size_t)uio_resid(uio), VTOVA(vp)->va_iosize);
++            chunksize = FUSE_MIN((size_t)uio_resid(uio), VTOVA(vp)->va_iosize);
++            /* KrakenFS: honour the daemon's max_write (see strategy). */
++            if (data->max_write >= FUSE_MIN_MAX_WRITE) {
++                chunksize = FUSE_MIN(chunksize, (size_t)data->max_write);
++            }
+ 
+             fdi.iosize = fuse_write_in_sizeof(DATOI(data)) +
+                          chunksize;
+@@ -4245,7 +4334,7 @@
+     { &vnop_close_desc,           (fuse_vnode_op_t)fuse_vnop_close           },
+ //  { &vnop_copyfile_desc,        (fuse_vnode_op_t)fuse_vnop_copyfile        },
+     { &vnop_create_desc,          (fuse_vnode_op_t)fuse_vnop_create          },
+-    { &vnop_default_desc,         (fuse_vnode_op_t)vn_default_error          },
++    { &vnop_default_desc,         (fuse_vnode_op_t)(void (*)(void))vn_default_error },
+     { &vnop_exchange_desc,        (fuse_vnode_op_t)fuse_vnop_exchange        },
+     { &vnop_fsync_desc,           (fuse_vnode_op_t)fuse_vnop_fsync           },
+     { &vnop_getattr_desc,         (fuse_vnode_op_t)fuse_vnop_getattr         },

@@ -1,0 +1,43 @@
+[package]
+name = "kraken-core"
+version = "0.4.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.104"
+blake3 = "1.8.7"
+clap = { version = "4.6.6", features = ["derive"] }
+fastcdc = "5.0.0"
+libc = "0.2.189"
+lz4_flex = "0.14.0"
+quick_cache = "0.7.0"
+rayon = "1.12.0"
+redb = "4.2.0"
+reed-solomon-simd = "3.1.0"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+thiserror = "2.0.20"
+toml = "0.9.12"
+unicode-normalization = "0.1"
+xxhash-rust = { version = "0.8.18", features = ["xxh3"] }
+zstd = "0.14.0"
+# libjxl 0.12 built from source (cmake + ninja) and linked statically; C++ runtime from the system.
+jpegxl-sys = { version = "0.13.0", features = ["vendored"], optional = true }
+
+[features]
+default = ["jxl"]
+# JPEG → JPEG XL recompression of whole JPEG files (store/media.rs). Without it, a store holding
+# converted files reports them as unreadable instead of serving JPEG XL bytes.
+jxl = ["dep:jpegxl-sys"]
+
+[lib]
+name = "kraken_core"
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "kraken"
+path = "src/main.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

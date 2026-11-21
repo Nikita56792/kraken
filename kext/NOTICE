@@ -1,0 +1,41 @@
+KrakenFS kernel extension and mount_krakenfs
+============================================
+
+KrakenFS is a port of the open-source osxfuse 3.x kernel extension
+(https://github.com/osxfuse/kext, branch support/osxfuse-3, commit 416c143,
+osxfuse 3.8.3) and of mount_osxfuse (https://github.com/osxfuse/support) to
+arm64e / macOS 27, renamed so that it can coexist with macFUSE.
+
+All original copyright notices and licence headers in the source files are
+retained. The full licence texts of FUSE for macOS (osxfuse), MacFUSE and the
+components they derive from are in LICENSE.osxfuse.txt. In short:
+
+  osxfuse kernel extension and mount helper
+    Copyright (c) 2006-2008 Amit Singh/Google Inc.
+    Copyright (c) 2010 Tuxera Inc.
+    Copyright (c) 2011-2012 Anatol Pomozov
+    Copyright (c) 2011-2012 Erik Larsson
+    Copyright (c) 2011-2018 Benjamin Fleischer
+    BSD-style licence (see LICENSE.osxfuse.txt)
+
+  Portions derived from the FreeBSD FUSE kernel module
+    Copyright (C) 2005 Csaba Henk. BSD-style licence.
+
+  Portions derived from Apple sample code / HFS (fuse_nodehash.c,
+  fuse_locking.c)
+    Portions Copyright (c) 1999-2003 Apple Computer, Inc.
+    Apple Public Source License 2.0.
+
+  src/fuse_kernel.h (the FUSE protocol definition)
+    Copyright (C) 2001-2008 Miklos Szeredi. Distributed here under the
+    BSD licence option stated in the file.
+
+  Option table of mount_krakenfs (after mntopts.h)
+    Copyright (c) 1994 The Regents of the University of California.
+
+KrakenFS modifications (2026) are provided under the same BSD-style terms.
+They are listed in CHANGES.md; osxfuse-port.diff is the complete diff against
+the original osxfuse sources.
+
+"FUSE", "osxfuse", "FUSE for macOS" and "macFUSE" are names of their
+respective projects; KrakenFS is not affiliated with or endorsed by them.

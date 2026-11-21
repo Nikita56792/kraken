@@ -1,0 +1,11 @@
+/core/target/
+/nfs/target/
+/app/Kraken.app/
+/dist/
+/kext/build/
+/bench/coldcopy
+*.o
+*.a
+*.dylib
+*.dSYM/
+.DS_Store

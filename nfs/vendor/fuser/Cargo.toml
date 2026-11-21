@@ -1,0 +1,54 @@
+# kraken: fuser 0.18.0 from crates.io, vendored with three small patches (grep "kraken:"):
+#  * getxattr forwards the macOS `position` argument (`Filesystem::getxattr_at`; resource forks
+#    are read in chunks at increasing positions by the kernel's named-stream shadow files);
+#  * FUSE_RENAME forwards the macOS renamex flags of macFUSE ≥ 4 (`macfuse-4-compat`);
+#  * build.rs: on macOS, libfuse (macFUSE) is linked only when `libfuse`/`libfuse2` is enabled —
+#    the default build needs no macFUSE (kfs mounts through its own helper and `Session::from_fd`);
+#  * session loop: always-on per-opcode request counters (`stats.rs`, replies timed in
+#    `ChannelSender::send`) and, on a device opened O_NONBLOCK, spinning reads after a reply with
+#    one watching thread and standbys (`channel.rs` `Receiver`/`Watch`; `Config::spin_us`,
+#    `Config::spin_threads`).
+# Examples, tests and dev-dependencies of the upstream package are not vendored.
+
+[package]
+name = "fuser"
+description = "Filesystem in Userspace (FUSE) for Rust"
+license = "MIT"
+repository = "https://github.com/cberner/fuser"
+version = "0.18.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Christopher Berner <me@cberner.com>"]
+build = "build.rs"
+autoexamples = false
+autotests = false
+autobenches = false
+
+[dependencies]
+bitflags = "2.9"
+libc = "0.2.51"
+log = "0.4.6"
+memchr = "2.7.2"
+num_enum = "0.7.5"
+page_size = "0.6.0"
+parking_lot = "0.12"
+ref-cast = "1.0.25"
+serde = { version = "1.0.102", features = ["std", "derive"], optional = true }
+smallvec = "1.6.1"
+async-trait = { version = "0.1", optional = true }
+tokio = { version = "1.48.0", features = ["rt", "rt-multi-thread"], optional = true }
+zerocopy = { version = "0.8", features = ["derive"] }
+nix = { version = "0.31.0", features = ["fs", "user", "poll", "socket", "uio", "mount", "process", "ioctl"] }
+
+[build-dependencies]
+pkg-config = "0.3.14"
+
+[features]
+default = []
+experimental = ["async-trait", "tokio"]
+libfuse = []
+libfuse2 = ["libfuse"]
+libfuse3 = ["libfuse"]
+serializable = ["serde"]
+macfuse-4-compat = []
+macos-no-mount = []
