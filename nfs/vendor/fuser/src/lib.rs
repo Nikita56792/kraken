@@ -329,7 +329,14 @@ impl KernelConfig {
 
     /// Query kernel capabilities.
     pub fn capabilities(&self) -> InitFlags {
-        self.capabilities & !InitFlags::FUSE_INIT_EXT
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.capabilities & !InitFlags::FUSE_INIT_EXT
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.capabilities
+        }
     }
 
     /// Kernel ABI version.

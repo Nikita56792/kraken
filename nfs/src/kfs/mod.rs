@@ -19,7 +19,7 @@
 //! files are opened with FOPEN_KEEP_CACHE; `KRAKENFS_THREADS` workers (2 × cores, 8–64) serve
 //! the slow requests (adapter.rs); sequential reads of sealed files are prefetched
 //! (prefetch.rs; `KRAKENFS_PREFETCH_MB` 64, `KRAKENFS_PREFETCH_BUDGET_MB` 1024). Session threads
-//! (`KRAKENFS_SESSION_THREADS` 2) spin briefly after a reply (`KRAKENFS_SPIN_US` 50, 0 = off;
+//! (`KRAKENFS_SESSION_THREADS` 4) spin briefly after a reply (`KRAKENFS_SPIN_US` 50, 0 = off;
 //! mount.rs `spin_config`).
 //!
 //! Request counters (fuser `stats`, always on): per opcode count, errors, average / largest
@@ -27,7 +27,7 @@
 //! on the control socket (`{"cmd":"kfs_stats"}`, `"reset": true` zeroes them) and in the log
 //! when the volume stops.
 //!
-//! Lifecycle: SIGTERM / SIGINT unmount the mountpoint (unmount(2); after 5 s of EBUSY with
+//! Lifecycle: SIGTERM / SIGINT unmount the mountpoint (unmount(2); after 1.5 s of EBUSY with
 //! MNT_FORCE) — the kernel flushes its dirty pages through us and ends the session — then the
 //! workers drain, the maintenance stops and the store checkpoints (as in NFS mode), exit 0. An
 //! unmount from outside (Finder, `umount`) ends the process the same way. Everything `--auto`
@@ -147,8 +147,8 @@ impl Options {
             // taskgated, Spotlight — must be able to read the volume, with the kernel checking
             // file modes (default_permissions) as on APFS. Without it they were refused and
             // quarantined programs launched from the disk were killed ("Code Signature Invalid").
-            // The kext allows it for members of the admin group.
-            "allow_other".into(),
+            // The kext allows it only for root and members of the admin group; skip it for
+            // standard non-admin users so mount_krakenfs does not fail.
             // No `noappledouble`: osxfuse's option denies every access to `._*` AND `.DS_Store`
             // files, so ditto / cp -R / Free Up Space failed on any folder holding a .DS_Store
             // ("No such file or directory"). Extended attributes are native here, so macOS never
@@ -161,6 +161,9 @@ impl Options {
             "nosyncwrites".into(),
             format!("daemon_timeout={}", self.daemon_timeout),
         ];
+        if kraken_core::disk::can_use_allow_other() {
+            v.insert(5, "allow_other".into());
+        }
         if matches!(self.frontend, Frontend::Kfs) {
             // Extended attributes are native (the kext advertises VOL_CAP_INT_EXTENDED_ATTR, so
             // xnu marks the mount MNTK_EXTENDED_ATTRS): the kernel then skips its AppleDouble

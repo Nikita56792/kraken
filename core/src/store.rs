@@ -131,11 +131,96 @@ impl LayoutCache {
         self.big.lock().unwrap().clear();
     }
 }
-/// Entries of the name and inode caches (~100 bytes each).
-const META_CACHE_ENTRIES: usize = 1 << 18;
-/// redb's page cache. The metadata file is also in macOS's own file cache when used, so this
-/// only needs the hot B-tree pages.
-const DB_CACHE_BYTES: usize = 128 << 20;
+/// Entries of the name and inode caches (~100 bytes each), scaled with host RAM for
+/// multi-million small-file stores (cleared on idle / memory pressure via `release_memory`).
+fn meta_cache_entries() -> usize {
+    let ram = crate::profile::hardware().ram_bytes;
+    if ram >= 24 << 30 {
+        1 << 20
+    } else if ram >= 16 << 30 {
+        1 << 19
+    } else {
+        1 << 18
+    }
+}
+
+/// Owned key for `dentry_cache` and `neg_dentry_cache`, paired with `DentryRef` via
+/// `quick_cache::Equivalent` so cache lookups never allocate a `Vec<u8>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DentryKey(pub(crate) u64, pub(crate) Vec<u8>);
+
+impl std::hash::Hash for DentryKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+        self.1.as_slice().hash(state);
+    }
+}
+
+pub(crate) struct DentryRef<'a>(pub(crate) u64, pub(crate) &'a [u8]);
+
+impl std::hash::Hash for DentryRef<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+        self.1.hash(state);
+    }
+}
+
+impl quick_cache::Equivalent<DentryKey> for DentryRef<'_> {
+    fn equivalent(&self, key: &DentryKey) -> bool {
+        self.0 == key.0 && self.1 == key.1.as_slice()
+    }
+}
+
+/// Owned key for `xattr_cache`, paired with `XattrRef` for zero-allocation lookups.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct XattrKey(pub(crate) u64, pub(crate) String);
+
+impl std::hash::Hash for XattrKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+        self.1.as_str().hash(state);
+    }
+}
+
+pub(crate) struct XattrRef<'a>(pub(crate) u64, pub(crate) &'a str);
+
+impl std::hash::Hash for XattrRef<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+        self.1.hash(state);
+    }
+}
+
+impl quick_cache::Equivalent<XattrKey> for XattrRef<'_> {
+    fn equivalent(&self, key: &XattrKey) -> bool {
+        self.0 == key.0 && self.1 == key.1.as_str()
+    }
+}
+
+const XATTR_CACHE_ENTRIES: usize = 256 << 10;
+const XATTR_LIST_CACHE_ENTRIES: usize = 64 << 10;
+pub(crate) const XATTR_CACHE_MAX_VALUE: usize = 4096;
+const READAHEAD_MAX_ENTRIES: usize = 16_384;
+
+/// Result of `Store::compact_db`: bytes of `kraken.redb` before/after in-place B-tree compaction.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct CompactDbReport {
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub compacted: bool,
+}
+
+/// redb's page cache, scaled with host RAM so multi-million small-file B-trees stay resident.
+fn db_cache_bytes() -> usize {
+    let ram = crate::profile::hardware().ram_bytes;
+    if ram >= 24 << 30 {
+        512 << 20
+    } else if ram >= 16 << 30 {
+        256 << 20
+    } else {
+        128 << 20
+    }
+}
 
 /// Returns memory malloc keeps after frees (freed pages it holds for reuse) to macOS; the bytes
 /// released. Used after caches were emptied.
@@ -311,11 +396,11 @@ impl Store {
     /// ML job for RAM. Cheap to lose: everything in them can be re-read and re-decoded. Returns
     /// false if the chunk cache is disabled.
     pub fn watch_memory_pressure(&self) -> bool {
-        let Some(cache) = &self.cache else { return false };
-        // Everything else the store caches goes too (the layouts, names and inodes weigh as
-        // much as the chunks after a copy of many large files).
+        let Some(_) = &self.cache else { return false };
+        // `release_memory` clears the chunk cache along with layouts, names, inodes, media cache,
+        // staging-ring pages and pooled buffers (once, without keeping a strong cache ref alive).
         let inner = Arc::downgrade(&self.inner);
-        memory_pressure::watch(cache.clone(), Box::new(move || {
+        memory_pressure::watch(Box::new(move || {
             if let Some(s) = inner.upgrade() {
                 s.release_memory();
             }
@@ -435,17 +520,28 @@ pub struct StoreInner {
     /// (parent, name) → child: the dentry cache a filesystem front-end needs (metadata ops
     /// are the dominant cost across a user-space bridge). Kept exact under mutation, see
     /// `cache_put`.
-    dentry_cache: quick_cache::sync::Cache<(u64, Vec<u8>), u64>,
+    dentry_cache: quick_cache::sync::Cache<DentryKey, u64>,
+    /// (parent, fold_name(name)) → (): bounded negative dentry cache for ENOENT misses;
+    /// keyed by the folded name so case/normalization-insensitive creates always invalidate it.
+    neg_dentry_cache: quick_cache::sync::Cache<DentryKey, ()>,
     inode_cache: quick_cache::sync::Cache<u64, Inode>,
+    /// (inode, xattr name) → Some(small value <= 4 KiB) or None (ENOATTR); slashes repeated
+    /// macOS `getxattr` lookups (99%+ ENOATTR) without touching redb.
+    xattr_cache: quick_cache::sync::Cache<XattrKey, Option<Arc<[u8]>>>,
+    /// inode → full xattr list (when small / empty); answers both `listxattr` and `getxattr`.
+    xattr_list_cache: quick_cache::sync::Cache<u64, Arc<Vec<(String, Vec<u8>)>>>,
     /// inode → file layout (inline data or extent list) of SEALED files. Lets a filesystem
     /// front-end serve every read without touching the metadata DB.
     layout_cache: LayoutCache,
     /// `stats()` walks every inode and chunk (~2 ms for 10 000 files, 0.7 s for 2 million); libc
-    /// `opendir()` calls `fstatfs()` for every directory, so front-ends answer statfs from a
-    /// cached copy (`stats_cached`).
-    /// (last computed, dirty). Under a mutation storm libc `opendir()` → `fstatfs()` would
-    /// recompute per directory, so a dirty value younger than `STATS_TTL` is still served.
-    stats_cache: Mutex<(Option<(Instant, Stats)>, bool)>,
+    /// `opendir()` calls `fstatfs()` for every directory, so front-ends answer statfs from
+    /// `statfs_fast()` (O(1)) or a cached copy (`stats_cached`).
+    /// ((last computed, value, exact_disk_stats), dirty). Under a mutation storm a dirty value
+    /// younger than `STATS_TTL` is still served to `stats_fast()`. `exact_disk_stats` keeps
+    /// `stats_fast()` from poisoning `stats()`.
+    stats_cache: Mutex<(Option<(Instant, Stats, bool)>, bool)>,
+    /// Single-flight lock so concurrent `stats*()` callers never stampede into parallel 5-table scans.
+    stats_flight: Mutex<()>,
     /// Test hook: runs once in a scrub right after its snapshot (`test_after_scrub_snapshot`).
     scrub_hook: Mutex<Option<Box<dyn FnOnce(&StoreInner) + Send>>>,
     /// Cache consistency under mutation: a mutation bumps `epoch` and rewrites its cache entries
@@ -453,6 +549,9 @@ pub struct StoreInner {
     /// before its read transaction and inserts the result (holding the read lock) only if the
     /// epoch did not move — so a value read before a mutation can never overwrite its update.
     epoch: AtomicU64,
+    /// Bumped only when directory entries change (used to cache `audio_chunk_hints` across
+    /// idle recompression passes without scanning millions of dirents per segment).
+    ns_epoch: AtomicU64,
     cache_lock: RwLock<()>,
     next_ino: AtomicU64,
     next_ino_persisted: AtomicU64,
@@ -701,7 +800,7 @@ struct IngestCtx<'a> {
     policy: Option<(f64, u64)>,
 }
 
-const STATS_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+const STATS_TTL: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Reads exactly `left` bytes: what the file yields, then zeros (a hot file may be shorter than
 /// the inode's size — a sparse tail, or a size recorded ahead of data — and reads see zeros there).
@@ -777,6 +876,9 @@ impl StoreInner {
                 sup.insert("format", FORMAT_VERSION)?;
                 sup.insert("next_inode", ROOT_INO + 1)?;
                 sup.insert("next_segment", 1)?;
+                sup.insert("statfs_logical", 0)?;
+                sup.insert("statfs_inodes", 1)?;
+                sup.insert("statfs_seq", 0)?;
                 let pc = settings.parity_config();
                 sup.insert("parity_p", pc.p as u64)?;
                 sup.insert("parity_k", pc.k as u64)?;
@@ -789,6 +891,7 @@ impl StoreInner {
                 tx.open_table(CHUNKS)?;
                 tx.open_table(DIRENTS)?;
                 tx.open_table(FOLDED)?;
+                tx.open_table(FOLD_VARIANTS)?;
                 tx.open_table(EXTENTS)?;
                 tx.open_table(INLINE)?;
                 tx.open_table(XATTRS)?;
@@ -803,12 +906,12 @@ impl StoreInner {
     }
 
     fn open(root: &Path, settings: Settings) -> Result<Self> {
-        let (db, mode, backend) = journal::open_db(&root.join("kraken.redb"), false, DB_CACHE_BYTES)
+        let (db, mode, backend) = journal::open_db(&root.join("kraken.redb"), false, db_cache_bytes())
             .with_context(|| format!("open store at {}", root.display()))?;
         // Compression dictionaries (write-once, `<store>/dicts/<id>.zdict`) must be registered
         // before any read: a record or inline row using a missing one fails to decode loudly.
         load_dictionaries(root)?;
-        let (next_seg, next_ino, commit_seq, parity_cfg, fmt) = {
+        let (next_seg, next_ino, commit_seq, parity_cfg, fmt, statfs) = {
             let tx = db.begin_read()?;
             let sup = tx.open_table(SUPER)?;
             let fmt = sup.get("format")?.map(|v| v.value()).unwrap_or(0);
@@ -822,7 +925,27 @@ impl StoreInner {
                 k: sup.get("parity_k")?.map(|v| v.value() as u32).unwrap_or(defaults.k),
                 stripe: sup.get("parity_stripe")?.map(|v| v.value() as u32).unwrap_or(defaults.stripe),
             };
-            (sup.get("next_segment")?.map(|v| v.value()).unwrap_or(1) as u32, sup.get("next_inode")?.map(|v| v.value()).context("corrupt super")?, sup.get("commit_seq")?.map(|v| v.value()).unwrap_or(0), parity_cfg, fmt)
+            let commit_seq = sup.get("commit_seq")?.map(|v| v.value()).unwrap_or(0);
+            let sf_seq = sup.get("statfs_seq")?.map(|v| v.value());
+            let sf_logical = sup.get("statfs_logical")?.map(|v| v.value());
+            let sf_inodes = sup.get("statfs_inodes")?.map(|v| v.value());
+            let exact_inodes = tx.open_table(INODES)?.len()?;
+            let statfs = if sf_seq == Some(commit_seq) && sf_logical.is_some() && sf_inodes.is_some() {
+                journal::StatfsCounters::new(sf_logical.unwrap(), sf_inodes.unwrap(), false, false)
+            } else if exact_inodes <= 1 {
+                journal::StatfsCounters::new(0, exact_inodes, false, true)
+            } else {
+                // First open of an existing v6 store without persisted statfs counters (or stale
+                // after an older binary): seed O(1) from status.json best-effort + exact INODES.len()
+                // so statfs_fast() returns immediately on boot without a 22-25s cold table scan.
+                let fallback_logical = std::fs::read(root.join("status.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                    .and_then(|v| v.get("logical_bytes").and_then(|x| x.as_u64()))
+                    .unwrap_or(0);
+                journal::StatfsCounters::new(fallback_logical, exact_inodes, true, false)
+            };
+            (sup.get("next_segment")?.map(|v| v.value()).unwrap_or(1) as u32, sup.get("next_inode")?.map(|v| v.value()).context("corrupt super")?, commit_seq, parity_cfg, fmt, statfs)
         };
         if fmt < FORMAT_VERSION {
             // Before an in-place format upgrade, keep the metadata as the older version wrote it
@@ -861,7 +984,7 @@ impl StoreInner {
         space.refresh();
         let store = Self {
             root: root.to_path_buf(),
-            j: Arc::new(Journal::new(db, mode, backend, &root.join("kraken.log"), commit_seq, segs.clone())?),
+            j: Arc::new(Journal::new(db, mode, backend, &root.join("kraken.log"), commit_seq, segs.clone(), space.clone(), statfs)?),
             segs,
             cache,
             pools: Mutex::new(vec![((settings.threads, settings.qos as u32), pool.clone())]),
@@ -877,12 +1000,17 @@ impl StoreInner {
             seal_pass_lock: Mutex::new(()),
             readahead: Mutex::new(HashMap::new()),
             prefetch_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            dentry_cache: quick_cache::sync::Cache::new(META_CACHE_ENTRIES),
-            inode_cache: quick_cache::sync::Cache::new(META_CACHE_ENTRIES),
+            dentry_cache: quick_cache::sync::Cache::new(meta_cache_entries()),
+            neg_dentry_cache: quick_cache::sync::Cache::new(meta_cache_entries()),
+            inode_cache: quick_cache::sync::Cache::new(meta_cache_entries()),
+            xattr_cache: quick_cache::sync::Cache::new(XATTR_CACHE_ENTRIES),
+            xattr_list_cache: quick_cache::sync::Cache::new(XATTR_LIST_CACHE_ENTRIES),
             layout_cache: LayoutCache::new(),
             stats_cache: Mutex::new((None, false)),
+            stats_flight: Mutex::new(()),
             scrub_hook: Mutex::new(None),
             epoch: AtomicU64::new(0),
+            ns_epoch: AtomicU64::new(0),
             cache_lock: RwLock::new(()),
             next_ino: AtomicU64::new(next_ino),
             next_ino_persisted: AtomicU64::new(next_ino),
@@ -933,18 +1061,21 @@ impl StoreInner {
     /// then commits durably and truncates the log.
     fn replay_log(&self) -> Result<()> {
         let commit_seq = self.j.durable_snapshot();
-        let records = self.j.read_log(commit_seq)?;
+        let records = self.j.take_pending_replay(commit_seq)?;
         if records.is_empty() {
+            self.j.reset_empty_log();
             return Ok(());
         }
         let mut applied = 0;
         for (seq, op) in &records {
             if self.j.next_seq() != *seq {
+                self.j.statfs.needs_sync.store(true, SeqCst);
                 break;
             }
             match self.replay(op) {
                 Ok(()) => applied += 1,
                 Err(e) => {
+                    self.j.statfs.needs_sync.store(true, SeqCst);
                     eprintln!("kraken: log replay stopped at seq {seq} ({}): {e:#}", op.summary());
                     break;
                 }
@@ -978,13 +1109,13 @@ impl StoreInner {
             let cfg = self.j.cfg.lock().unwrap().clone();
             // `WriteMeta` records alone do not force a flush (see journal.rs): a bulk write would
             // otherwise F_FULLFSYNC every `interval` and stall by ~30 %.
-            if self.j.log_dirty_critical() {
+            if self.j.log_dirty_critical(cfg.periodic) {
                 if let Err(e) = self.j.sync_log(cfg.periodic, true) {
                     eprintln!("kraken: intent log flush failed in {}: {e:#}", self.root.display());
                 }
             }
             let due = if self.j.is_dirty_critical() { cfg.checkpoint } else { cfg.checkpoint.max(journal::LAZY_CHECKPOINT) };
-            if self.j.is_dirty() && (last_checkpoint.elapsed() >= due || self.j.log_len() > 64 << 20) {
+            if (self.j.is_dirty() || self.j.statfs.dirty_persist.load(Relaxed)) && (last_checkpoint.elapsed() >= due || self.j.log_len() > 64 << 20) {
                 if let Err(e) = self.j.sync(SyncMode::Full, true) {
                     eprintln!("kraken: metadata checkpoint failed in {}: {e:#}", self.root.display());
                 }
@@ -997,7 +1128,10 @@ impl StoreInner {
     /// Makes all metadata changes so far recoverable (fsync of the intent log, group-committed,
     /// `CommitConfig::forced` flush) and deletes hot files whose removal became durable.
     pub fn sync(&self) -> Result<()> {
-        let mode = self.j.cfg.lock().unwrap().forced;
+        let mut mode = self.j.cfg.lock().unwrap().forced;
+        if self.j.has_deferred_deletes() && mode == SyncMode::Plain {
+            mode = SyncMode::Barrier;
+        }
         self.j.sync_log(mode, false)?;
         self.run_deferred_deletes();
         Ok(())
@@ -1024,10 +1158,24 @@ impl StoreInner {
     /// `caches` runs after the commit under the epoch lock and must bring the dentry/inode/
     /// layout caches in line with what the transaction changed.
     fn durable_txn<R>(&self, f: impl FnOnce(&redb::WriteTransaction) -> Result<R>, caches: impl FnOnce()) -> Result<R> {
-        self.durable_txn_inner(f, caches).inspect_err(space::note_error)
+        self.durable_txn_with_delta(|tx| Ok((f(tx)?, 0, 0)), caches)
     }
 
-    fn durable_txn_inner<R>(&self, f: impl FnOnce(&redb::WriteTransaction) -> Result<R>, caches: impl FnOnce()) -> Result<R> {
+    /// Like `durable_txn`, applying `(delta_logical, delta_inodes)` to the live O(1) STATFS
+    /// counters atomically with `commit_seq`.
+    pub(crate) fn durable_txn_with_delta<R>(
+        &self,
+        f: impl FnOnce(&redb::WriteTransaction) -> Result<(R, i64, i64)>,
+        caches: impl FnOnce(),
+    ) -> Result<R> {
+        self.durable_txn_inner(f, caches).inspect_err(|e| self.space.note_error(e))
+    }
+
+    fn durable_txn_inner<R>(
+        &self,
+        f: impl FnOnce(&redb::WriteTransaction) -> Result<(R, i64, i64)>,
+        caches: impl FnOnce(),
+    ) -> Result<R> {
         let _committing = journal::Committing::new(&self.j.committing);
         // The commit persists every earlier non-durable mutation, logged `Append`s included:
         // their records first (W3; outside `wlock` when possible, see `Journal::sync`).
@@ -1036,9 +1184,24 @@ impl StoreInner {
         let covered = self.j.durable_snapshot();
         self.j.sync_appends(covered, SyncMode::Barrier)?;
         let tx = self.begin_write()?;
-        let r = f(&tx)?;
-        tx.open_table(SUPER)?.insert("commit_seq", covered)?;
+        let (r, dl, dn) = f(&tx)?;
+        let persist_statfs = !self.j.statfs.needs_sync.load(SeqCst);
+        {
+            let mut sup = tx.open_table(SUPER)?;
+            sup.insert("commit_seq", covered)?;
+            if persist_statfs {
+                let next_l = self.j.statfs.logical.load(SeqCst).saturating_add_signed(dl);
+                let next_n = self.j.statfs.inodes.load(SeqCst).saturating_add_signed(dn);
+                sup.insert("statfs_logical", next_l)?;
+                sup.insert("statfs_inodes", next_n)?;
+                sup.insert("statfs_seq", covered)?;
+            }
+        }
         tx.commit()?;
+        self.j.statfs.apply(dl, dn);
+        if persist_statfs {
+            self.j.statfs.dirty_persist.store(false, SeqCst);
+        }
         self.j.after_durable_commit(covered);
         self.bump_epoch_and(caches);
         self.invalidate_stats();
@@ -1051,6 +1214,64 @@ impl StoreInner {
         self.stats_cache.lock().unwrap().1 = true;
     }
 
+    /// O(1) space totals `(logical_bytes, inodes)` for STATFS without scanning any redb tables.
+    /// Maintained live on every mutation, persisted into SUPER on checkpoints, and seeded from
+    /// `<root>/status.json` + O(1) `INODES.len()` on first open of an older store.
+    pub fn statfs_fast(&self) -> (u64, u64) {
+        (self.j.statfs.logical.load(SeqCst), self.j.statfs.inodes.load(SeqCst))
+    }
+
+    /// Signals all background and long-running store operations (sealing, compaction,
+    /// recompression, scrub, parity verification, stats) to abort cooperatively and wakes
+    /// any parked sealer threads. Call before joining external maintenance threads ahead of
+    /// `Store::shutdown`.
+    pub fn request_shutdown(&self) {
+        self.j.shutdown.store(true, SeqCst);
+        self.signal_work();
+    }
+
+    /// Compacts `kraken.redb` in place to reclaim free B-tree pages. Checkpoints pending metadata
+    /// first, then holds both the exclusive `Db` write lock (blocking all read and write
+    /// transactions) and `wlock` for the full duration of compaction, retrying briefly only if a
+    /// read transaction was already open when compaction started. Because compaction blocks all
+    /// store I/O while rewriting B-tree pages, this method is intended for offline/quiesced stores
+    /// (as enforced by `kraken compact-db` / `kraken disk compact-db`).
+    pub fn compact_db(&self) -> Result<CompactDbReport> {
+        self.compact_db_inner().inspect_err(|e| self.space.note_error(e))
+    }
+
+    fn compact_db_inner(&self) -> Result<CompactDbReport> {
+        self.checkpoint()?;
+        let path = self.root.join("kraken.redb");
+        let bytes_before = std::fs::metadata(&path)?.len();
+        let _committing = journal::Committing::new(&self.j.committing);
+        for _ in 0..40 {
+            if self.j.shutdown.load(SeqCst) {
+                break;
+            }
+            let _w = self.j.wlock.lock().unwrap();
+            if self.j.is_dirty() {
+                drop(_w);
+                self.checkpoint()?;
+                continue;
+            }
+            match self.j.db.compact() {
+                Ok(compacted) => {
+                    drop(_w);
+                    let bytes_after = std::fs::metadata(&path)?.len();
+                    self.invalidate_stats();
+                    return Ok(CompactDbReport { bytes_before, bytes_after, compacted });
+                }
+                Err(redb::CompactionError::TransactionInProgress) => {
+                    drop(_w);
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(CompactDbReport { bytes_before, bytes_after: bytes_before, compacted: false })
+    }
+
     /// A durable metadata commit is in progress: it holds the mutation lock across a drive flush
     /// (milliseconds), so a mutation started now waits for it. Front-ends that run short
     /// mutations on threads that must stay responsive hand them off meanwhile.
@@ -1061,7 +1282,17 @@ impl StoreInner {
     /// The metadata database failed on I/O (e.g. the volume filled up) and refuses every
     /// transaction until it is reopened: the process must restart (space.rs).
     pub fn poisoned(&self) -> bool {
-        space::poisoned()
+        self.space.is_poisoned()
+    }
+
+    /// Alias for `poisoned()` (per-store poisoning state).
+    pub fn is_poisoned(&self) -> bool {
+        self.space.is_poisoned()
+    }
+
+    /// Records a database I/O error on this store's poisoning tracker (tests / hooks).
+    pub fn note_error(&self, e: &anyhow::Error) {
+        self.space.note_error(e);
     }
 
     /// Keeps a space reserve file in the store (the daemon; space.rs).
@@ -1186,13 +1417,14 @@ impl StoreInner {
 
         // 2. Directories and symlinks.
         let next_ino = self.next_ino.load(SeqCst);
-        self.durable_txn(|tx| {
+        self.durable_txn_with_delta(|tx| {
             ensure!(tx.open_table(DIRENTS)?.get((ROOT_INO, &entries[0].name[..]))?.is_none(), "/{name} already exists in the store");
             let mut inodes = tx.open_table(INODES)?;
             let mut dirents = tx.open_table(DIRENTS)?;
-                let mut folded = tx.open_table(FOLDED)?;
+            let mut folded = tx.open_table(FOLDED)?;
             let mut inline = tx.open_table(INLINE)?;
             let mut xattrs = tx.open_table(XATTRS)?;
+            let mut added_inodes = 0i64;
             for e in entries.iter().filter(|e| e.inode.kind != Kind::File) {
                 if e.inode.kind == Kind::Dir {
                     stats.dirs += 1;
@@ -1205,6 +1437,7 @@ impl StoreInner {
                 }
                 inodes.insert(e.ino, &e.inode.encode()[..])?;
                 dirents.insert((e.parent, &e.name[..]), e.ino)?;
+                added_inodes += 1;
 
                 folded_insert(tx, &mut folded, e.parent, &e.name[..])?;
                 for (k, v) in read_xattrs(&e.path) {
@@ -1215,8 +1448,12 @@ impl StoreInner {
             let cur = sup.get("next_inode")?.map(|v| v.value()).unwrap_or(0);
             sup.insert("next_inode", cur.max(next_ino))?;
             self.next_ino_persisted.fetch_max(next_ino, SeqCst);
-            Ok(())
-        }, || self.dentry_cache.remove(&(ROOT_INO, entries[0].name.clone())).map(|_| ()).unwrap_or(()))?;
+            Ok(((), 0, added_inodes))
+        }, || {
+            self.ns_epoch.fetch_add(1, SeqCst);
+            self.dentry_cache.remove(&DentryRef(ROOT_INO, &entries[0].name));
+            self.neg_dentry_cache.clear();
+        })?;
 
         // 3. File data in parallel batches; each batch commits after its segments are durable.
         let files: Vec<&Entry> = entries.iter().filter(|e| e.inode.kind == Kind::File && !e.link_only).collect();
@@ -1250,7 +1487,7 @@ impl StoreInner {
             // Records before the durable commit that references them (I4, segment.rs).
             self.j.sync_segments(SyncMode::Barrier)?;
 
-            self.durable_txn(|tx| {
+            self.durable_txn_with_delta(|tx| {
                 let mut chunks = tx.open_table(CHUNKS)?;
                 let mut extents = tx.open_table(EXTENTS)?;
                 let mut inline = tx.open_table(INLINE)?;
@@ -1258,6 +1495,8 @@ impl StoreInner {
                 let mut dirents = tx.open_table(DIRENTS)?;
                 let mut folded = tx.open_table(FOLDED)?;
                 let mut xattrs = tx.open_table(XATTRS)?;
+                let mut batch_files = 0i64;
+                let mut batch_logical = 0i64;
                 // All records written by this batch first: a file may reference a chunk that a
                 // later file in the batch claimed and wrote (and a failed file's chunks may be
                 // referenced by others).
@@ -1313,10 +1552,15 @@ impl StoreInner {
                     }
                     stats.files += 1;
                     stats.logical_bytes += e.inode.size;
+                    batch_files += 1;
+                    batch_logical += e.inode.size as i64;
                 }
                 tx.open_table(SUPER)?.insert("next_segment", self.segs.next_id() as u64)?;
-                Ok(())
-            }, || {})?;
+                Ok(((), batch_logical, batch_files))
+            }, || {
+                self.ns_epoch.fetch_add(1, SeqCst);
+                self.neg_dentry_cache.clear();
+            })?;
             stats.stored_bytes = stored.load(Relaxed);
             stats.unique_raw_bytes = new_raw.load(Relaxed);
             progress(&stats);
@@ -1340,7 +1584,11 @@ impl StoreInner {
                     folded_insert(tx, &mut folded, e.parent, &e.name[..])?;
                 }
                 Ok(())
-            }, || self.inode_cache.clear())?;
+            }, || {
+                self.ns_epoch.fetch_add(1, SeqCst);
+                self.inode_cache.clear();
+                self.neg_dentry_cache.clear();
+            })?;
         }
         Ok(stats)
     }
@@ -1358,9 +1606,11 @@ impl StoreInner {
     fn ingest_reader(&self, src: File, size: u64, cx: &IngestCtx, new_chunks: &mut Vec<(ChunkId, Loc)>) -> Result<Body> {
         let s = &self.settings;
         if size as usize <= s.inline_max {
-            let mut data = Vec::with_capacity(size as usize);
-            (&src).take(size + 1).read_to_end(&mut data)?;
-            ensure!(data.len() as u64 == size, "file changed during import");
+            // Match the chunked path: pad sparse tails with zeros and cap at `size` so concurrent
+            // hot-file writes are resolved cleanly by the sealer's generation check instead of
+            // failing with a hard error.
+            let mut data = vec![0u8; size as usize];
+            PadReader { inner: (&src).take(size), left: size }.read_exact(&mut data)?;
             // Inline rows store only [tag, level]: never an offset-dependent (flagged) codec.
             let (codec, enc) = codec::compress_smart(self.codec(), &data, None, codec::Hint::Auto);
             let (tag, level) = codec.tag();
@@ -1492,11 +1742,26 @@ impl StoreInner {
         Ok(Some(ino))
     }
 
-    /// One directory-entry lookup (dentry-cached); the primitive inode-based front-ends need.
+    /// One directory-entry lookup (positive and negative dentry-cached); the primitive
+    /// inode-based front-ends need.
     pub fn lookup_child(&self, parent: u64, name: &[u8]) -> Result<Option<u64>> {
-        let key = (parent, name.to_vec());
-        if let Some(child) = self.dentry_cache.get(&key) {
+        if let Some(child) = self.dentry_cache.get(&DentryRef(parent, name)) {
             return Ok(Some(child));
+        }
+        // Fast negative-cache probe keyed by folded name (zero heap allocation for ASCII names <= 256 B).
+        if name.is_ascii() && name.len() <= 256 {
+            let mut buf = [0u8; 256];
+            for (dst, &b) in buf.iter_mut().zip(name) {
+                *dst = b.to_ascii_lowercase();
+            }
+            if self.neg_dentry_cache.get(&DentryRef(parent, &buf[..name.len()])).is_some() {
+                return Ok(None);
+            }
+        } else {
+            let folded = fold_name(name);
+            if self.neg_dentry_cache.get(&DentryRef(parent, &folded)).is_some() {
+                return Ok(None);
+            }
         }
         let e = self.epoch.load(SeqCst);
         let tx = self.j.db.begin_read()?;
@@ -1504,14 +1769,19 @@ impl StoreInner {
         match dirents.get((parent, name))? {
             Some(v) => {
                 let child = v.value();
-                self.cache_put(e, || self.dentry_cache.insert(key, child));
+                self.cache_put(e, || self.dentry_cache.insert(DentryKey(parent, name.to_vec()), child));
                 Ok(Some(child))
             }
             None => {
-                // Another spelling of a stored name (case / Unicode normalization). Not cached:
-                // the dentry cache is invalidated by exact names only.
+                // Another spelling of a stored name (case / Unicode normalization). Positive
+                // folded hits are not cached under the alternate spelling (dentry_cache is exact),
+                // while true misses are cached under the folded key in `neg_dentry_cache`.
+                let folded_key = fold_name(name);
                 let folded = tx.open_table(FOLDED)?;
-                let Some(real) = folded.get((parent, &fold_name(name)[..]))? else { return Ok(None) };
+                let Some(real) = folded.get((parent, &folded_key[..]))? else {
+                    self.cache_put(e, || self.neg_dentry_cache.insert(DentryKey(parent, folded_key), ()));
+                    return Ok(None);
+                };
                 Ok(dirents.get((parent, real.value()))?.map(|v| v.value()))
             }
         }
@@ -1553,7 +1823,7 @@ impl StoreInner {
         }
         self.cache_put(e, || {
             for (name, child) in &out {
-                self.dentry_cache.insert((ino, name.clone()), *child);
+                self.dentry_cache.insert(DentryKey(ino, name.clone()), *child);
             }
         });
         Ok(out)
@@ -1566,14 +1836,49 @@ impl StoreInner {
     }
 
     pub fn xattrs(&self, ino: u64) -> Result<Vec<(String, Vec<u8>)>> {
+        if let Some(list) = self.xattr_list_cache.get(&ino) {
+            return Ok((*list).clone());
+        }
+        let e = self.epoch.load(SeqCst);
         let tx = self.j.db.begin_read()?;
         let t = tx.open_table(XATTRS)?;
         let mut out = vec![];
+        let mut total_bytes = 0usize;
         for r in t.range((ino, "")..(ino + 1, ""))? {
             let (k, v) = r?;
-            out.push((k.value().1.to_string(), v.value().to_vec()));
+            let val = v.value().to_vec();
+            total_bytes = total_bytes.saturating_add(val.len());
+            out.push((k.value().1.to_string(), val));
+        }
+        if out.len() <= 32 && total_bytes <= XATTR_CACHE_MAX_VALUE {
+            let cached = Arc::new(out.clone());
+            self.cache_put(e, || self.xattr_list_cache.insert(ino, cached));
         }
         Ok(out)
+    }
+
+    pub fn get_xattr(&self, ino: u64, name: &str) -> Result<Option<Vec<u8>>> {
+        if let Some(list) = self.xattr_list_cache.get(&ino) {
+            return Ok(list.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()));
+        }
+        if let Some(cached) = self.xattr_cache.get(&XattrRef(ino, name)) {
+            return Ok(cached.map(|v| v.to_vec()));
+        }
+        let e = self.epoch.load(SeqCst);
+        let tx = self.j.db.begin_read()?;
+        let t = tx.open_table(XATTRS)?;
+        let val = t.get((ino, name))?.map(|v| v.value().to_vec());
+        match &val {
+            Some(v) if v.len() <= XATTR_CACHE_MAX_VALUE => {
+                let arc: Arc<[u8]> = Arc::from(v.as_slice());
+                self.cache_put(e, || self.xattr_cache.insert(XattrKey(ino, name.to_string()), Some(arc)));
+            }
+            Some(_) => {}
+            None => {
+                self.cache_put(e, || self.xattr_cache.insert(XattrKey(ino, name.to_string()), None));
+            }
+        }
+        Ok(val)
     }
 
     // ------------------------------------------------------------------ data (read path)
@@ -1609,7 +1914,11 @@ impl StoreInner {
         }
         self.layout_cache.clear();
         self.dentry_cache.clear();
+        self.neg_dentry_cache.clear();
         self.inode_cache.clear();
+        self.xattr_cache.clear();
+        self.xattr_list_cache.clear();
+        self.readahead.lock().unwrap().clear();
         self.media.clear_cache();
         let ring = self.ring.read().unwrap().as_ref().map_or(0, |r| r.release_free_pages());
         let bufs = crate::segment::release_buffers();
@@ -1843,6 +2152,9 @@ impl StoreInner {
             let max_window = (cache.capacity() / 4).clamp(1 << 20, 256 << 20);
             let prefetch = {
                 let mut ra = self.readahead.lock().unwrap();
+                if ra.len() >= READAHEAD_MAX_ENTRIES && !ra.contains_key(&ino) {
+                    ra.clear();
+                }
                 let st = ra.entry(ino).or_insert((0, 0, 0)); // a read from offset 0 counts as sequential
                 let seq = st.0 == offset;
                 st.1 = if seq { (st.1 * 2).clamp((16 << 20).min(max_window), max_window) } else { 0 };
@@ -2187,16 +2499,25 @@ impl StoreInner {
     /// media (`(id, location, reason)`), for the file report of `scrub_repair`.
     #[allow(clippy::type_complexity)]
     fn scrub_chunks(&self) -> Result<(u64, u64, Vec<String>, Vec<(ChunkId, Loc, String)>)> {
+        if self.j.shutdown.load(Relaxed) {
+            bail!("shutdown requested");
+        }
         let tx = self.j.db.begin_read()?;
         let chunks = tx.open_table(CHUNKS)?;
         let extents = tx.open_table(EXTENTS)?;
         let mut refs: HashMap<ChunkId, u64> = HashMap::new();
-        for r in extents.iter()? {
+        for (idx, r) in extents.iter()?.enumerate() {
+            if idx & 4095 == 0 && self.j.shutdown.load(Relaxed) {
+                bail!("shutdown requested");
+            }
             let (_, v) = r?;
             *refs.entry(decode_extent(v.value()).0).or_default() += 1;
         }
         let mut list = vec![];
-        for r in chunks.iter()? {
+        for (idx, r) in chunks.iter()?.enumerate() {
+            if idx & 4095 == 0 && self.j.shutdown.load(Relaxed) {
+                bail!("shutdown requested");
+            }
             let (k, v) = r?;
             list.push((*k.value(), decode_chunk(v.value())));
         }
@@ -2207,21 +2528,42 @@ impl StoreInner {
         // against the current extents at the end.
         let vanished = Mutex::new(vec![]);
         let bytes = AtomicU64::new(0);
-        for id in refs.keys().filter(|id| chunks.get(*id).ok().flatten().is_none()) {
-            errors.lock().unwrap().push(format!("chunk {}: referenced by extents but missing from the chunk table", hex(&id[..8])));
+        for (idx, id) in refs.keys().enumerate() {
+            if idx & 4095 == 0 && self.j.shutdown.load(Relaxed) {
+                bail!("shutdown requested");
+            }
+            if chunks.get(id).ok().flatten().is_none() {
+                errors.lock().unwrap().push(format!("chunk {}: referenced by extents but missing from the chunk table", hex(&id[..8])));
+            }
+        }
+        // Read RETIRED from the same snapshot and drop `tx` before running the test hook and
+        // parallel chunk I/O (avoids false retired-segment errors on concurrent compaction and
+        // avoids pinning old redb pages across the whole scrub).
+        let retired: HashSet<u32> = match tx.open_table(RETIRED) {
+            Ok(t) => t.iter()?.map(|r| r.map(|(k, _)| k.value())).collect::<std::result::Result<_, _>>()?,
+            Err(redb::TableError::TableDoesNotExist(_)) => HashSet::new(),
+            Err(e) => return Err(e.into()),
+        };
+        drop(chunks);
+        drop(extents);
+        drop(tx);
+        for (idx, (id, (loc, _))) in list.iter().enumerate() {
+            if idx & 4095 == 0 && self.j.shutdown.load(Relaxed) {
+                bail!("shutdown requested");
+            }
+            if retired.contains(&loc.segment) {
+                errors.lock().unwrap().push(format!("chunk {}: located in retired segment {}", hex(&id[..8]), loc.segment));
+            }
         }
         let hook = self.scrub_hook.lock().unwrap().take();
         if let Some(f) = hook {
             f(self);
         }
-        let retired = self.retired_segments()?;
-        for (id, (loc, _)) in &list {
-            if retired.contains(&loc.segment) {
-                errors.lock().unwrap().push(format!("chunk {}: located in retired segment {}", hex(&id[..8]), loc.segment));
-            }
-        }
-        self.pool().install(|| {
-            list.par_iter().for_each(|(id, (loc, stored_refs))| {
+        self.pool().install(|| -> Result<()> {
+            list.par_iter().try_for_each(|(id, (loc, stored_refs))| -> Result<()> {
+                if self.j.shutdown.load(Relaxed) {
+                    bail!("shutdown requested");
+                }
                 let mut buf = vec![0u8; loc.raw_len as usize];
                 let mut loc = *loc;
                 let mut res = self.segs.read_chunk_strict(id, loc, &mut buf);
@@ -2241,7 +2583,7 @@ impl StoreInner {
                         }
                         Ok(None) => {
                             vanished.lock().unwrap().push(*id);
-                            return;
+                            return Ok(());
                         }
                         _ => break,
                     }
@@ -2267,13 +2609,20 @@ impl StoreInner {
                     }
                     errors.lock().unwrap().push(format!("chunk {}: {msg}", hex(&id[..8])));
                 }
+                Ok(())
             })
-        });
+        })?;
+        if self.j.shutdown.load(Relaxed) {
+            bail!("shutdown requested");
+        }
         let mut errors = errors.into_inner().unwrap();
         let vanished: HashSet<ChunkId> = vanished.into_inner().unwrap().into_iter().collect();
         if !vanished.is_empty() {
             let tx = self.j.db.begin_read()?;
-            for r in tx.open_table(EXTENTS)?.iter()? {
+            for (idx, r) in tx.open_table(EXTENTS)?.iter()?.enumerate() {
+                if idx & 4095 == 0 && self.j.shutdown.load(Relaxed) {
+                    bail!("shutdown requested");
+                }
                 let id = decode_extent(r?.1.value()).0;
                 if vanished.contains(&id) {
                     errors.push(format!("chunk {}: referenced by a file but missing from the chunk table", hex(&id[..8])));
@@ -2554,7 +2903,7 @@ impl StoreInner {
     /// Instant copy-on-write snapshot of the metadata DB (APFS clonefile). Keeping a few
     /// generations gives a fallback if the live DB is ever damaged.
     pub fn snapshot_metadata(&self) -> Result<PathBuf> {
-        self.sync()?;
+        self.checkpoint()?;
         let _w = self.j.wlock.lock().unwrap();
         let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
         let dst = self.root.join(format!("kraken.redb.snap-{ts}"));
@@ -2595,29 +2944,49 @@ impl StoreInner {
     }
 
     /// Space accounting for statfs: the last computed value whatever its age — a scan only when
-    /// there is none yet. The scan walks every inode: 0.7 s on average, up to 15 s from a cold
-    /// cache, for a disk of 2 million files, and applications ask for free space all the time
-    /// (Unity: 548 statfs that waited 381 s in all while it opened a project). The daemon's
-    /// status loop refreshes the value in the background every few seconds; the free space a
-    /// front-end reports is read live from the backing volume, only the totals lag.
+    /// there is none yet. When warm, `logical_bytes` and `inodes` are refreshed O(1) from
+    /// `statfs_fast()`. Callers that only need `(logical_bytes, inodes)` should call
+    /// `statfs_fast()` directly so cold startup never stalls on a 5-table scan.
     pub fn stats_cached(&self) -> Result<Stats> {
-        if let Some((_, s)) = &self.stats_cache.lock().unwrap().0 {
-            return Ok(s.clone());
+        if let Some((_, s, _)) = &self.stats_cache.lock().unwrap().0 {
+            let mut s = s.clone();
+            let (logical, inodes) = self.statfs_fast();
+            s.logical_bytes = logical;
+            s.inodes = inodes;
+            return Ok(s);
         }
         self.stats_fast()
     }
 
     fn stats_impl(&self, allow_stale: bool) -> Result<Stats> {
-        {
+        let want_exact = !allow_stale;
+        let check_cache = || -> Option<Stats> {
             let c = self.stats_cache.lock().unwrap();
-            if let Some((at, s)) = &c.0 {
-                if !c.1 || (allow_stale && at.elapsed() < STATS_TTL) {
-                    return Ok(s.clone());
+            if let Some((at, s, exact)) = &c.0 {
+                let fresh_enough = !c.1 || (allow_stale && at.elapsed() < STATS_TTL);
+                if fresh_enough && (!want_exact || *exact) {
+                    return Some(s.clone());
                 }
             }
+            None
+        };
+        if let Some(s) = check_cache() {
+            return Ok(s);
         }
-        let s = self.compute_stats(!allow_stale)?;
-        *self.stats_cache.lock().unwrap() = (Some((Instant::now(), s.clone())), false);
+        // Single-flight: concurrent callers share one scan instead of stampeding redb's cache.
+        let _flight = self.stats_flight.lock().unwrap();
+        if let Some(s) = check_cache() {
+            return Ok(s);
+        }
+        let e0 = self.epoch.load(SeqCst);
+        let s = self.compute_stats(want_exact)?;
+        let mut c = self.stats_cache.lock().unwrap();
+        let dirty = self.epoch.load(SeqCst) != e0;
+        let keep_existing = !want_exact && !dirty && !c.1 && c.0.as_ref().is_some_and(|(_, _, ex)| *ex);
+        if !keep_existing {
+            c.0 = Some((Instant::now(), s.clone(), want_exact));
+            c.1 = dirty;
+        }
         Ok(s)
     }
 
@@ -2630,81 +2999,132 @@ impl StoreInner {
     /// `disk`: also stat every hot file for its allocated size (slow with many hot files;
     /// `stats_fast` reports hot_disk_bytes = hot_bytes instead).
     fn compute_stats(&self, disk: bool) -> Result<Stats> {
-        let tx = self.j.db.begin_read()?;
+        if self.j.shutdown.load(Relaxed) {
+            bail!("shutdown requested");
+        }
+        // Snapshot the read transaction together with zeroed calibration deltas under `wlock`
+        // (~microseconds) so we can calibrate `j.statfs` accurately afterwards even if mutations
+        // run concurrently during the table scan.
+        let tx = {
+            let _w = self.j.wlock.lock().unwrap();
+            self.j.statfs.cal_logical.store(0, SeqCst);
+            self.j.statfs.cal_inodes.store(0, SeqCst);
+            self.j.db.begin_read()?
+        };
         let mut s = Stats::default();
-        for r in tx.open_table(INODES)?.iter()? {
-            let (k, v) = r?;
-            let i = Inode::decode(v.value())?;
-            s.inodes += 1;
-            if i.kind == Kind::File {
-                s.files += 1;
-                s.logical_bytes += i.size;
-                if i.hot {
-                    s.hot_files += 1;
-                    s.hot_bytes += i.size;
+        let mut hot_inos = Vec::new();
+        {
+            for (idx, r) in tx.open_table(INODES)?.iter()?.enumerate() {
+                if idx & 4095 == 0 && self.j.shutdown.load(Relaxed) {
+                    bail!("shutdown requested");
                 }
-                if i.cow {
-                    s.cow_files += 1;
-                }
-                if i.hot || i.cow {
-                    if !disk {
-                        s.hot_disk_bytes += if i.hot { i.size } else { 0 };
-                    } else if let Ok(md) = std::fs::metadata(self.hot_path(k.value())) {
-                        s.hot_disk_bytes += md.st_blocks() * 512;
+                let (k, v) = r?;
+                let i = Inode::decode(v.value())?;
+                s.inodes += 1;
+                if i.kind == Kind::File {
+                    s.files += 1;
+                    s.logical_bytes += i.size;
+                    if i.hot {
+                        s.hot_files += 1;
+                        s.hot_bytes += i.size;
+                    }
+                    if i.cow {
+                        s.cow_files += 1;
+                    }
+                    if i.hot || i.cow {
+                        if !disk {
+                            s.hot_disk_bytes += if i.hot { i.size } else { 0 };
+                        } else {
+                            hot_inos.push(k.value());
+                        }
                     }
                 }
             }
-        }
-        let inodes = tx.open_table(INODES)?;
-        for r in tx.open_table(DIRENTS)?.iter()? {
-            let (k, v) = r?;
-            if k.value().1.starts_with(b"._") {
-                if let Some(i) = inodes.get(v.value())? {
-                    s.appledouble_files += (Inode::decode(i.value())?.kind == Kind::File) as u64;
+            let inodes = tx.open_table(INODES)?;
+            for (idx, r) in tx.open_table(DIRENTS)?.iter()?.enumerate() {
+                if idx & 4095 == 0 && self.j.shutdown.load(Relaxed) {
+                    bail!("shutdown requested");
+                }
+                let (k, v) = r?;
+                if is_appledouble(k.value().1) {
+                    if let Some(i) = inodes.get(v.value())? {
+                        s.appledouble_files += (Inode::decode(i.value())?.kind == Kind::File) as u64;
+                    }
+                }
+            }
+            for (idx, r) in tx.open_table(OVERLAY)?.iter()?.enumerate() {
+                if idx & 4095 == 0 && self.j.shutdown.load(Relaxed) {
+                    bail!("shutdown requested");
+                }
+                let (_, v) = r?;
+                s.cow_bytes += v.value();
+            }
+            if !disk {
+                s.hot_disk_bytes += s.cow_bytes;
+            }
+            for (idx, r) in tx.open_table(HOT)?.iter()?.enumerate() {
+                if idx & 4095 == 0 && self.j.shutdown.load(Relaxed) {
+                    bail!("shutdown requested");
+                }
+                let (k, v) = r?;
+                let ino = k.value();
+                if v.value() & HOT_SEAL_DECLINED == 0 {
+                    continue;
+                }
+                // Written since the decision (live state; generation 0 = untouched since open):
+                // pending again until the next pass judges it.
+                let rewritten = self.hot[(ino % self.hot.len() as u64) as usize].lock().unwrap().get(&ino).is_some_and(|st| {
+                    let g = st.generation.load(SeqCst);
+                    g > 0 && g != st.declined_generation.load(SeqCst)
+                });
+                if let (false, Some(i)) = (rewritten, inodes.get(ino)?) {
+                    let i = Inode::decode(i.value())?;
+                    if i.hot && i.kind == Kind::File {
+                        s.hot_declined += 1;
+                        s.hot_declined_bytes += i.size;
+                    }
+                }
+            }
+            for (idx, r) in tx.open_table(CHUNKS)?.iter()?.enumerate() {
+                if idx & 4095 == 0 && self.j.shutdown.load(Relaxed) {
+                    bail!("shutdown requested");
+                }
+                let (_, v) = r?;
+                let (loc, refs) = decode_chunk(v.value());
+                s.unique_chunks += 1;
+                s.unique_raw_bytes += loc.raw_len as u64;
+                s.stored_chunk_bytes += loc.stored_len as u64;
+                s.referenced_chunk_bytes += loc.raw_len as u64 * refs;
+                if refs == 0 {
+                    s.garbage_chunks += 1;
+                    s.garbage_bytes += loc.stored_len as u64 + crate::segment::HEADER_LEN as u64;
+                }
+                if refs >= 64 {
+                    s.hot_chunks += 1;
+                    s.hot_chunk_bytes += loc.stored_len as u64 + crate::segment::HEADER_LEN as u64;
                 }
             }
         }
-        for r in tx.open_table(OVERLAY)?.iter()? {
-            let (_, v) = r?;
-            s.cow_bytes += v.value();
-        }
-        if !disk {
-            s.hot_disk_bytes += s.cow_bytes;
-        }
-        for r in tx.open_table(HOT)?.iter()? {
-            let (k, v) = r?;
-            let ino = k.value();
-            if v.value() & HOT_SEAL_DECLINED == 0 {
-                continue;
-            }
-            // Written since the decision (live state; generation 0 = untouched since open):
-            // pending again until the next pass judges it.
-            let rewritten = self.hot[(ino % self.hot.len() as u64) as usize].lock().unwrap().get(&ino).is_some_and(|st| {
-                let g = st.generation.load(SeqCst);
-                g > 0 && g != st.declined_generation.load(SeqCst)
-            });
-            if let (false, Some(i)) = (rewritten, inodes.get(ino)?) {
-                let i = Inode::decode(i.value())?;
-                if i.hot && i.kind == Kind::File {
-                    s.hot_declined += 1;
-                    s.hot_declined_bytes += i.size;
-                }
+        // Drop the redb ReadTransaction BEFORE filesystem metadata/directory syscalls so we
+        // never pin old redb pages or thrash its cache across slow stat/readdir calls.
+        drop(tx);
+        // Calibrate live O(1) STATFS counters from this exact snapshot + any concurrent deltas.
+        {
+            let _w = self.j.wlock.lock().unwrap();
+            let exact_l = s.logical_bytes.saturating_add_signed(self.j.statfs.cal_logical.load(SeqCst));
+            let exact_n = s.inodes.saturating_add_signed(self.j.statfs.cal_inodes.load(SeqCst));
+            let prev_l = self.j.statfs.logical.swap(exact_l, SeqCst);
+            let prev_n = self.j.statfs.inodes.swap(exact_n, SeqCst);
+            if self.j.statfs.needs_sync.swap(false, SeqCst) || prev_l != exact_l || prev_n != exact_n {
+                self.j.statfs.dirty_persist.store(true, SeqCst);
             }
         }
-        for r in tx.open_table(CHUNKS)?.iter()? {
-            let (_, v) = r?;
-            let (loc, refs) = decode_chunk(v.value());
-            s.unique_chunks += 1;
-            s.unique_raw_bytes += loc.raw_len as u64;
-            s.stored_chunk_bytes += loc.stored_len as u64;
-            s.referenced_chunk_bytes += loc.raw_len as u64 * refs;
-            if refs == 0 {
-                s.garbage_chunks += 1;
-                s.garbage_bytes += loc.stored_len as u64 + crate::segment::HEADER_LEN as u64;
+        for (idx, ino) in hot_inos.into_iter().enumerate() {
+            if idx & 4095 == 0 && self.j.shutdown.load(Relaxed) {
+                bail!("shutdown requested");
             }
-            if refs >= 64 {
-                s.hot_chunks += 1;
-                s.hot_chunk_bytes += loc.stored_len as u64 + crate::segment::HEADER_LEN as u64;
+            if let Ok(md) = std::fs::metadata(self.hot_path(ino)) {
+                s.hot_disk_bytes += md.st_blocks() * 512;
             }
         }
         s.segment_bytes = self.segs.disk_usage()?;
@@ -2915,9 +3335,6 @@ pub fn hex(b: &[u8]) -> String {
 }
 
 mod memory_pressure {
-    use super::ChunkCache;
-    use std::sync::Arc;
-
     #[repr(C)]
     struct DispatchSourceType(u8);
     type DispatchSource = *mut libc::c_void;
@@ -2937,8 +3354,7 @@ mod memory_pressure {
     }
 
     struct Ctx {
-        cache: Arc<ChunkCache>,
-        also: Box<dyn Fn() + Send + Sync>,
+        on_pressure: Box<dyn Fn() + Send + Sync>,
         source: DispatchSource,
     }
 
@@ -2946,12 +3362,11 @@ mod memory_pressure {
         let ctx = unsafe { &*(ctx as *const Ctx) };
         let level = unsafe { dispatch_source_get_data(ctx.source) };
         if level & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL) != 0 {
-            ctx.cache.clear();
-            (ctx.also)();
+            (ctx.on_pressure)();
         }
     }
 
-    pub fn watch(cache: Arc<ChunkCache>, also: Box<dyn Fn() + Send + Sync>) {
+    pub fn watch(on_pressure_cb: Box<dyn Fn() + Send + Sync>) {
         unsafe {
             let queue = dispatch_get_global_queue(libc::qos_class_t::QOS_CLASS_UTILITY as isize, 0);
             let source = dispatch_source_create(&_dispatch_source_type_memorypressure, 0, DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, queue);
@@ -2959,7 +3374,7 @@ mod memory_pressure {
                 return;
             }
             // Lives for the process lifetime, like the dispatch source itself.
-            let ctx = Box::into_raw(Box::new(Ctx { cache, also, source }));
+            let ctx = Box::into_raw(Box::new(Ctx { on_pressure: on_pressure_cb, source }));
             dispatch_set_context(source, ctx as *mut _);
             dispatch_source_set_event_handler_f(source, on_pressure);
             let _ = dispatch_get_context(source);

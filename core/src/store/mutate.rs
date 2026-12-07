@@ -130,6 +130,17 @@ struct Changes {
     tail_extends: Vec<(u64, u64)>,
     /// Hot files to delete once this transaction is durable.
     deletes: Vec<u64>,
+    /// Xattr cache updates: `Some(v)` inserts `v` (where `None` caches ENOATTR), `None` removes key.
+    xattrs: Vec<(u64, String, Option<Option<Arc<[u8]>>>)>,
+    /// Inodes whose `xattr_list_cache` entry must be invalidated.
+    xattr_lists: Vec<u64>,
+    /// Inodes removed by this transaction (evicted from `readahead` after commit).
+    dropped_inodes: Vec<u64>,
+    /// Signed deltas to the live O(1) STATFS counters.
+    delta_logical: i64,
+    delta_inodes: i64,
+    /// True if any dirent was added, removed, or swapped (bumps `ns_epoch`).
+    ns_changed: bool,
 }
 
 impl Changes {
@@ -139,9 +150,27 @@ impl Changes {
     fn drop_inode(&mut self, ino: u64) {
         self.inodes.push((ino, None));
         self.layouts.push(ino);
+        self.xattr_lists.push(ino);
+        self.dropped_inodes.push(ino);
     }
     fn dentry(&mut self, parent: u64, name: &[u8], child: Option<u64>) {
         self.dentries.push(((parent, name.to_vec()), child));
+        self.ns_changed = true;
+    }
+    fn xattr_set(&mut self, ino: u64, name: &str, value: &[u8]) {
+        self.xattr_lists.push(ino);
+        let entry = (value.len() <= XATTR_CACHE_MAX_VALUE).then(|| Some(Arc::from(value)));
+        self.xattrs.push((ino, name.to_string(), entry));
+    }
+    fn xattr_remove(&mut self, ino: u64, name: &str) {
+        self.xattr_lists.push(ino);
+        self.xattrs.push((ino, name.to_string(), Some(None)));
+    }
+    fn xattr_drop_names(&mut self, ino: u64, names: Vec<String>) {
+        self.xattr_lists.push(ino);
+        for name in names {
+            self.xattrs.push((ino, name, None));
+        }
     }
 }
 
@@ -272,12 +301,64 @@ impl<'t> T<'t> {
         Ok(self.hot()?.remove(ino)?.is_some())
     }
 
+    /// Removes all xattrs of `ino` and returns their names (for cache invalidation).
+    fn drop_xattrs(&mut self, ino: u64) -> Result<Vec<String>> {
+        let mut names = vec![];
+        self.xattrs()?.retain_in((ino, "")..(ino + 1, ""), |k, _| {
+            names.push(k.1.to_string());
+            false
+        })?;
+        Ok(names)
+    }
+
     /// Removes the inode entirely (its dirents must already be gone).
-    fn drop_inode(&mut self, ino: u64) -> Result<bool> {
+    fn drop_inode(&mut self, ino: u64, ch: &mut Changes) -> Result<bool> {
         let had_hot = self.drop_data(ino)?;
-        self.xattrs()?.retain_in((ino, "")..(ino + 1, ""), |_, _| false)?;
+        let names = self.drop_xattrs(ino)?;
+        ch.xattr_drop_names(ino, names);
         self.inodes()?.remove(ino)?;
         Ok(had_hot)
+    }
+
+    /// Removes any hidden AppleDouble `._*` companion files inside `dir`, failing with `NotEmpty`
+    /// if any non-AppleDouble entry or subdirectory exists. Shared by `rmdir` and `rename` over
+    /// a directory.
+    fn clear_hidden_appledouble(&mut self, dir: u64, now: i64, ch: &mut Changes) -> Result<()> {
+        if !self.has_children(dir)? {
+            return Ok(());
+        }
+        let mut left = vec![];
+        for r in self.dirents()?.range((dir, &[][..])..(dir + 1, &[][..]))? {
+            let (k, v) = r?;
+            left.push((k.value().1.to_vec(), v.value()));
+        }
+        if left.iter().any(|(n, _)| !is_appledouble(n)) {
+            return Err(FsError::NotEmpty.into());
+        }
+        for (n, child) in left {
+            let mut ci = self.inode(child)?;
+            if ci.kind == Kind::Dir {
+                return Err(FsError::NotEmpty.into());
+            }
+            self.remove_dirent(dir, &n)?;
+            ch.dentry(dir, &n, None);
+            if ci.nlink <= 1 {
+                if self.drop_inode(child, ch)? {
+                    ch.deletes.push(child);
+                }
+                ch.drop_inode(child);
+                ch.delta_inodes -= 1;
+                if ci.kind == Kind::File {
+                    ch.delta_logical -= ci.size as i64;
+                }
+            } else {
+                ci.nlink -= 1;
+                ci.ctime_ns = now;
+                self.put(child, &ci)?;
+                ch.inode(child, &ci);
+            }
+        }
+        Ok(())
     }
 
     fn addref(&mut self, id: &ChunkId) -> Result<()> {
@@ -430,6 +511,7 @@ fn punch_fill_before(f: &File, layout: &Layout, at: u64) {
 fn clip_overlay_file(f: &File, len: u64) -> Result<()> {
     if f.metadata()?.len() > len {
         f.set_len(len)?;
+        barrier_fsync(f);
     }
     Ok(())
 }
@@ -529,7 +611,7 @@ impl StoreInner {
     /// more than a small transaction's own work — see `write_meta_impl`).
     fn mutate_tx<R>(&self, op: Option<&Op>, f: impl FnOnce(&redb::WriteTransaction, &mut Changes) -> Result<R>) -> Result<R> {
         // A transaction that failed on I/O leaves redb refusing every later one (space.rs).
-        self.mutate_tx_inner(op, f).inspect_err(super::space::note_error)
+        self.mutate_tx_inner(op, f).inspect_err(|e| self.space.note_error(e))
     }
 
     fn mutate_tx_inner<R>(&self, op: Option<&Op>, f: impl FnOnce(&redb::WriteTransaction, &mut Changes) -> Result<R>) -> Result<R> {
@@ -558,11 +640,15 @@ impl StoreInner {
             let t2 = prof.then(std::time::Instant::now);
             tx.commit()?;
             let t3 = prof.then(std::time::Instant::now);
+            self.j.statfs.apply(ch.delta_logical, ch.delta_inodes);
             self.j.note_applied(seq, op)?;
             if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t0, t1, t2, t3) {
                 mutprof::add(t1 - t0, t2 - t1, t3 - t2, t3.elapsed());
             }
             self.bump_epoch_and(|| {
+                if ch.ns_changed {
+                    self.ns_epoch.fetch_add(1, SeqCst);
+                }
                 for (ino, i) in ch.inodes.drain(..) {
                     match i {
                         Some(i) => self.inode_cache.insert(ino, i),
@@ -571,9 +657,23 @@ impl StoreInner {
                 }
                 for (key, child) in ch.dentries.drain(..) {
                     match child {
-                        Some(c) => self.dentry_cache.insert(key, c),
-                        None => { self.dentry_cache.remove(&key); }
+                        Some(c) => {
+                            self.neg_dentry_cache.remove(&DentryRef(key.0, &fold_name(&key.1)));
+                            self.dentry_cache.insert(DentryKey(key.0, key.1), c);
+                        }
+                        None => {
+                            self.dentry_cache.remove(&DentryRef(key.0, &key.1));
+                        }
                     }
+                }
+                for (ino, name, entry) in ch.xattrs.drain(..) {
+                    match entry {
+                        Some(v) => self.xattr_cache.insert(XattrKey(ino, name), v),
+                        None => { self.xattr_cache.remove(&XattrRef(ino, &name)); }
+                    }
+                }
+                for ino in ch.xattr_lists.drain(..) {
+                    self.xattr_list_cache.remove(&ino);
                 }
                 for (ino, size, overlay) in ch.overlays.drain(..) {
                     if let Some(old) = self.layout_cache.get(&ino) {
@@ -604,6 +704,12 @@ impl StoreInner {
                     self.layout_cache.remove(&ino);
                 }
             });
+            if !ch.dropped_inodes.is_empty() {
+                let mut ra = self.readahead.lock().unwrap();
+                for ino in ch.dropped_inodes.drain(..) {
+                    ra.remove(&ino);
+                }
+            }
             self.invalidate_stats();
             for ino in ch.deletes.drain(..) {
                 self.forget_hot(ino);
@@ -738,6 +844,18 @@ impl StoreInner {
     /// taken; otherwise an existing regular file is returned as is (`O_CREAT` semantics).
     pub fn create_file(&self, parent: u64, name: &[u8], mode: u32, exclusive: bool) -> Result<(u64, Inode)> {
         check_name(name)?;
+        if !exclusive {
+            // Fast path: avoid allocating an inode or committing an empty Op::Create transaction
+            // when opening an already-existing file with O_CREAT.
+            if let Some(existing) = self.lookup_child(parent, name)? {
+                match self.stat(existing) {
+                    Ok(i) if i.kind == Kind::Dir => return Err(FsError::IsDir.into()),
+                    Ok(i) => return Ok((existing, i)),
+                    Err(e) if FsError::of(&e) == Some(FsError::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         self.space.check_meta()?;
         self.create_impl(parent, name, mode, exclusive, self.alloc_inos(1), now_ns())
     }
@@ -763,6 +881,7 @@ impl StoreInner {
             t.touch_dir(parent, now, ch)?;
             ch.inode(ino, &i);
             ch.dentry(parent, name, Some(ino));
+            ch.delta_inodes += 1;
             Ok((ino, i))
         })
         .inspect(|(i, _)| {
@@ -810,6 +929,7 @@ impl StoreInner {
             t.touch_dir(parent, now, ch)?;
             ch.inode(ino, &i);
             ch.dentry(parent, name, Some(ino));
+            ch.delta_inodes += 1;
             Ok((ino, i))
         })
     }
@@ -840,6 +960,7 @@ impl StoreInner {
             t.touch_dir(parent, now, ch)?;
             ch.inode(ino, &i);
             ch.dentry(parent, name, Some(ino));
+            ch.delta_inodes += 1;
             Ok((ino, i))
         })
     }
@@ -891,10 +1012,14 @@ impl StoreInner {
             t.remove_dirent(parent, name)?;
             ch.dentry(parent, name, None);
             if i.nlink <= 1 {
-                if t.drop_inode(ino)? {
+                if t.drop_inode(ino, ch)? {
                     ch.deletes.push(ino);
                 }
                 ch.drop_inode(ino);
+                ch.delta_inodes -= 1;
+                if i.kind == Kind::File {
+                    ch.delta_logical -= i.size as i64;
+                }
             } else {
                 i.nlink -= 1;
                 i.ctime_ns = now;
@@ -919,42 +1044,16 @@ impl StoreInner {
             if i.kind != Kind::Dir {
                 return Err(FsError::NotDir.into());
             }
-            if t.has_children(ino)? {
-                // Only AppleDouble companions left (hidden from listings, so `rm -r` cannot
-                // see them): they go with the directory, as the files they described did.
-                let mut left = vec![];
-                for r in t.dirents()?.range((ino, &[][..])..(ino + 1, &[][..]))? {
-                    let (k, v) = r?;
-                    left.push((k.value().1.to_vec(), v.value()));
-                }
-                if left.iter().any(|(n, _)| !is_appledouble(n)) {
-                    return Err(FsError::NotEmpty.into());
-                }
-                for (n, child) in left {
-                    let mut ci = t.inode(child)?;
-                    if ci.kind == Kind::Dir {
-                        return Err(FsError::NotEmpty.into());
-                    }
-                    t.remove_dirent(ino, &n)?;
-                    ch.dentry(ino, &n, None);
-                    if ci.nlink <= 1 {
-                        if t.drop_inode(child)? {
-                            ch.deletes.push(child);
-                        }
-                        ch.drop_inode(child);
-                    } else {
-                        ci.nlink -= 1;
-                        ci.ctime_ns = now;
-                        t.put(child, &ci)?;
-                        ch.inode(child, &ci);
-                    }
-                }
-            }
+            // Only AppleDouble companions left (hidden from listings, so `rm -r` cannot
+            // see them): they go with the directory, as the files they described did.
+            t.clear_hidden_appledouble(ino, now, ch)?;
             t.remove_dirent(parent, name)?;
-            t.xattrs()?.retain_in((ino, "")..(ino + 1, ""), |_, _| false)?;
+            let xnames = t.drop_xattrs(ino)?;
+            ch.xattr_drop_names(ino, xnames);
             t.inodes()?.remove(ino)?;
             ch.dentry(parent, name, None);
             ch.drop_inode(ino);
+            ch.delta_inodes -= 1;
             t.touch_dir(parent, now, ch)
         })
     }
@@ -1048,19 +1147,23 @@ impl StoreInner {
                     (true, false) => return Err(FsError::NotDir.into()),
                     (false, true) => return Err(FsError::IsDir.into()),
                     (true, true) => {
-                        if t.has_children(dst)? {
-                            return Err(FsError::NotEmpty.into());
-                        }
-                        t.xattrs()?.retain_in((dst, "")..(dst + 1, ""), |_, _| false)?;
+                        t.clear_hidden_appledouble(dst, now, ch)?;
+                        let xnames = t.drop_xattrs(dst)?;
+                        ch.xattr_drop_names(dst, xnames);
                         t.inodes()?.remove(dst)?;
                         ch.drop_inode(dst);
+                        ch.delta_inodes -= 1;
                     }
                     (false, false) => {
                         if di.nlink <= 1 {
-                            if t.drop_inode(dst)? {
+                            if t.drop_inode(dst, ch)? {
                                 ch.deletes.push(dst);
                             }
                             ch.drop_inode(dst);
+                            ch.delta_inodes -= 1;
+                            if di.kind == Kind::File {
+                                ch.delta_logical -= di.size as i64;
+                            }
                         } else {
                             di.nlink -= 1;
                             di.ctime_ns = now;
@@ -1228,6 +1331,10 @@ impl StoreInner {
             t.touch_dir(parent, now, ch)?;
             ch.inode(ino, &i);
             ch.dentry(parent, name, Some(ino));
+            ch.delta_inodes += 1;
+            if i.kind == Kind::File {
+                ch.delta_logical += i.size as i64;
+            }
             Ok((ino, i))
         })
     }
@@ -1248,6 +1355,7 @@ impl StoreInner {
             i.ctime_ns = now;
             t.put(ino, &i)?;
             ch.inode(ino, &i);
+            ch.xattr_set(ino, name, value);
             Ok(())
         })
     }
@@ -1266,6 +1374,7 @@ impl StoreInner {
             i.ctime_ns = now;
             t.put(ino, &i)?;
             ch.inode(ino, &i);
+            ch.xattr_remove(ino, name);
             Ok(())
         })
     }
@@ -1295,16 +1404,21 @@ impl StoreInner {
                 let same = t.xattrs()?.get((target, k.as_str()))?.is_some_and(|old| old.value() == &v[..]);
                 if !same {
                     t.xattrs()?.insert((target, k.as_str()), &v[..])?;
+                    ch.xattr_set(target, k, v);
                     added += 1;
                 }
             }
             t.remove_dirent(parent, name)?;
             ch.dentry(parent, name, None);
             if i.nlink <= 1 {
-                if t.drop_inode(ad)? {
+                if t.drop_inode(ad, ch)? {
                     ch.deletes.push(ad);
                 }
                 ch.drop_inode(ad);
+                ch.delta_inodes -= 1;
+                if i.kind == Kind::File {
+                    ch.delta_logical -= i.size as i64;
+                }
             } else {
                 i.nlink -= 1;
                 i.ctime_ns = now;
@@ -1348,7 +1462,7 @@ impl StoreInner {
     /// `ensure_hot` with the inode's stripe held by the caller. A copy-on-write file is always
     /// materialized whole (`keep` is ignored: its overlay bytes may not be destroyed before the
     /// transaction is recoverable).
-    fn ensure_hot_locked(&self, ino: u64, keep: u64) -> Result<Inode> {
+    pub(crate) fn ensure_hot_locked(&self, ino: u64, keep: u64) -> Result<Inode> {
         let i = self.stat(ino)?;
         if i.hot {
             return Ok(i);
@@ -1357,6 +1471,20 @@ impl StoreInner {
         ensure!(!i.media, "inode {ino} is stored as JPEG XL and must be restored before a write");
         let path = self.hot_path(ino);
         let copy = if i.cow { i.size } else { i.size.min(keep) };
+        if copy == 0 && !i.cow {
+            // Do not create an empty hot/<ino> file on disk (e.g. truncate(0) of a sealed file or
+            // materializing an empty sealed file): `create_file` does not create one until written,
+            // and `ring_attach` / `read_hot` / `seal_batch` / `recover_hot` handle absence cleanly.
+            if path.exists() {
+                self.j.sync_log(SyncMode::Barrier, false)?;
+                self.hot_fds.remove(&ino);
+                let _ = std::fs::remove_file(&path);
+            }
+            let r = self.make_hot_impl(ino, now_ns())?;
+            self.hot_state(ino);
+            self.backoff_rewrite(ino);
+            return Ok(r);
+        }
         let f = OpenOptions::new().read(true).write(true).create(true).truncate(!i.cow).mode(0o600).open(&path)?;
         if copy > 0 {
             let copied = self.retry_stale(|| {
@@ -1586,8 +1714,10 @@ impl StoreInner {
             t.overlay_insert(ino, off, len)?;
             let flags = t.hot()?.get(ino)?.map(|v| v.value()).unwrap_or(0);
             t.hot()?.insert(ino, flags | HOT_OVERLAY)?;
+            let old_size = cur.size;
             cur.cow = true;
             cur.size = cur.size.max(off + len);
+            ch.delta_logical += (cur.size - old_size) as i64;
             cur.mtime_ns = now;
             cur.ctime_ns = now;
             t.put(ino, &cur)?;
@@ -1676,7 +1806,11 @@ impl StoreInner {
             if !cur.hot && !(cur.cow && end <= cur.size) {
                 return Err(FsError::Invalid.into());
             }
+            let old_size = cur.size;
             cur.size = cur.size.max(end);
+            if cur.kind == Kind::File {
+                ch.delta_logical += (cur.size - old_size) as i64;
+            }
             cur.mtime_ns = now;
             cur.ctime_ns = now;
             inodes.insert(ino, &cur.encode()[..])?;
@@ -1697,7 +1831,8 @@ impl StoreInner {
     /// slow-path extension of this file clips overlay bytes past the committed size
     /// (`clip_overlay_file`), which would otherwise cut an append whose data landed first. The
     /// window in which the new range reads zeros is the same a copy-on-write extension has.
-    fn try_cow_append(&self, ino: u64, off: u64, end: u64) -> Result<Option<Inode>> {
+    fn try_cow_append(&self, ino: u64, off: u64, data: &[u8]) -> Result<Option<Inode>> {
+        let end = off + data.len() as u64;
         let i = self.stat(ino)?;
         if !i.cow || end <= i.size {
             return Ok(None);
@@ -1707,18 +1842,27 @@ impl StoreInner {
             Some(&(s, len)) if s + len == l.size && l.size == i.size && s <= off => {}
             _ => return Ok(None),
         }
-        match self.cow_append_impl(ino, off, end, now_ns(), true) {
-            Ok(i) => Ok(Some(i)),
-            Err(e) if FsError::of(&e) == Some(FsError::Invalid) => Ok(None),
-            Err(e) => Err(e),
-        }
+        // Hold the inode's stripe across both metadata extension and the hot write so a
+        // concurrent `cow_range`, `cow_truncate_locked`, or `ensure_hot_locked` cannot clip
+        // the overlay file underneath an acknowledged append.
+        // Lock order: seal_gate -> inode_gate -> stripe -> j.wlock -> cache_lock.
+        let _s = self.stripe(ino).lock().unwrap();
+        let i = match self.cow_append_impl(ino, off, end, now_ns(), true) {
+            Ok(i) => i,
+            Err(e) if FsError::of(&e) == Some(FsError::Invalid) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let f = self.hot_fd(ino)?;
+        f.write_all_at(data, off)?;
+        self.note_write(ino, off, end);
+        Ok(Some(i))
     }
 
-    /// The transaction of `try_cow_append` (also replayed from the log, `live == false`: the
-    /// leftover check below was made by the original and its outcome is in the record's
-    /// existence). Validated against the transaction's own view: copy-on-write, the last overlay
-    /// range ends at the size, the write starts at or after its start.
-    pub(crate) fn cow_append_impl(&self, ino: u64, off: u64, end: u64, now: i64, live: bool) -> Result<Inode> {
+    /// The transaction of `try_cow_append` (also replayed from the log or called by ring staging
+    /// with `materialize_hot == false`: the leftover check below is skipped when there is no APFS
+    /// overlay file to check). Validated against the transaction's own view: copy-on-write, the
+    /// last overlay range ends at the size, the write starts at or after its start.
+    pub(crate) fn cow_append_impl(&self, ino: u64, off: u64, end: u64, now: i64, materialize_hot: bool) -> Result<Inode> {
         let op = Op::CowAppend { ino, off, end, now };
         self.mutate_tx(Some(&op), |tx, ch| {
             let mut inodes = tx.open_table(INODES)?;
@@ -1738,16 +1882,25 @@ impl StoreInner {
             if !cur.cow || cur.hot || s + len != cur.size || off < s || end <= cur.size {
                 return Err(FsError::Invalid.into());
             }
-            if live && off > cur.size {
+            if materialize_hot && off > cur.size {
                 // A gap [size, off) reads as zeros only if the overlay file holds nothing past
-                // the size. Every append in flight committed its size before writing, so bytes
-                // there are leftovers of a truncate: the slow path clips them under the stripe.
-                if self.hot_fd(ino)?.metadata()?.len() > cur.size {
+                // the size. Check metadata without creating an empty hot/<ino> file if absent.
+                let hot_len = match self.hot_fds.get(&ino) {
+                    Some(f) => f.metadata()?.len(),
+                    None => match std::fs::metadata(self.hot_path(ino)) {
+                        Ok(md) => md.len(),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                        Err(e) => return Err(e.into()),
+                    },
+                };
+                if hot_len > cur.size {
                     return Err(FsError::Invalid.into());
                 }
             }
             overlay.insert((ino, s), end - s)?;
+            let old_size = cur.size;
             cur.size = end;
+            ch.delta_logical += (end - old_size) as i64;
             cur.mtime_ns = now;
             cur.ctime_ns = now;
             inodes.insert(ino, &cur.encode()[..])?;
@@ -1880,7 +2033,9 @@ impl StoreInner {
                     ch.layouts.push(ino);
                 }
                 if size != i.size {
+                    let old_size = i.size;
                     i.size = size;
+                    ch.delta_logical += size as i64 - old_size as i64;
                     i.mtime_ns = now;
                 }
             }
@@ -1926,6 +2081,7 @@ impl StoreInner {
             Op::Swap { a_dir, a_name, b_dir, b_name, now } => self.swap_impl(*a_dir, a_name, *b_dir, b_name, *now)?,
             Op::Clone { src, parent, name, ino, attr, now } => {
                 // (A replayed clone found its source as it was: sealed.)
+                self.next_ino.fetch_max(ino + 1, SeqCst);
                 self.clone_impl(*src, *parent, name, *ino, *attr, *now)?;
             }
             Op::SetXattr { ino, name, value, now } => self.set_xattr_impl(*ino, name, value, *now)?,
@@ -2008,10 +2164,7 @@ impl StoreInner {
     fn write_at_gated(&self, ino: u64, offset: u64, data: &[u8]) -> Result<Inode> {
         let end = offset + data.len() as u64;
         if !data.is_empty() {
-            if let Some(i) = self.try_cow_append(ino, offset, end)? {
-                let f = self.hot_fd(ino)?;
-                f.write_all_at(data, offset)?;
-                self.note_write(ino, offset, end);
+            if let Some(i) = self.try_cow_append(ino, offset, data)? {
                 return Ok(i);
             }
         }
@@ -2067,27 +2220,45 @@ impl StoreInner {
     fn setattr_gated(&self, ino: u64, a: SetAttr) -> Result<Inode> {
         let now = now_ns();
         if let Some(size) = a.size {
+            let _s = self.stripe(ino).lock().unwrap();
             let cur = self.stat(ino)?;
             if cur.kind != Kind::File {
                 return Err(FsError::IsDir.into());
             }
             if cur.hot {
-                let f = self.hot_fd(ino)?;
-                if size != cur.size {
+                if size == 0 {
+                    // Truncate an existing hot/<ino> in place without creating or unlinking it:
+                    // unlinking would orphan any active streaming `Source::File` handle (which
+                    // would then read EOF/zeros for subsequent writes to a new hot/<ino> inode).
+                    // `ring_attach` unlinks 0-byte hot files only once no stream exists, and
+                    // sealing deletes them on completion.
+                    if let Some(f) = self.hot_fds.get(&ino) {
+                        f.set_len(0)?;
+                    } else {
+                        match OpenOptions::new().write(true).open(self.hot_path(ino)) {
+                            Ok(f) => f.set_len(0)?,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                } else {
+                    // Always set_len even when size == cur.size: a concurrent write may have
+                    // extended the hot file past cur.size before its WriteMeta committed.
+                    let f = self.hot_fd(ino)?;
                     f.set_len(size)?;
                 }
                 self.note_write(ino, size.min(cur.size), size.max(cur.size));
+                return self.setattr_impl(ino, a, now);
             } else if size != cur.size {
-                let _s = self.stripe(ino).lock().unwrap();
-                let cur = self.stat(ino)?;
-                if cur.hot || (!cur.cow && size.min(cur.size) < COW_MIN) {
+                if !cur.cow && size.min(cur.size) < COW_MIN {
                     // Small sealed file: materialize the surviving prefix.
                     self.ensure_hot_locked(ino, size)?;
-                    let f = self.hot_fd(ino)?;
-                    if size != cur.size {
+                    if size > 0 {
+                        let f = self.hot_fd(ino)?;
                         f.set_len(size)?;
                     }
                     self.note_write(ino, size.min(cur.size), size.max(cur.size));
+                    return self.setattr_impl(ino, a, now);
                 } else {
                     // Large sealed or copy-on-write file: truncate at the extent level.
                     self.cow_truncate_locked(ino, &cur, size)?;
@@ -2103,6 +2274,7 @@ impl StoreInner {
                     return Ok(i);
                 }
             }
+            return self.setattr_impl(ino, a, now);
         }
         self.setattr_impl(ino, a, now)
     }
@@ -2134,6 +2306,9 @@ impl StoreInner {
         }
         let i = self.stat(ino)?;
         if i.hot || i.cow {
+            // Serialize per-inode fsync on the stripe so a concurrent fsync waits for the first
+            // one to finish, errors keep `dirty = true`, and writes during fsync are not lost.
+            let _s = self.stripe(ino).lock().unwrap();
             let f = match self.hot_fds.get(&ino) {
                 Some(f) => Some(f),
                 None => match File::open(self.hot_path(ino)) {
@@ -2148,11 +2323,26 @@ impl StoreInner {
                 let t0 = ioprof::start();
                 if full {
                     // Also after a plain fsync already cleared `dirty`: only this reaches the media.
-                    st.dirty.store(false, SeqCst);
-                    ensure!(unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } == 0, "F_FULLFSYNC: {}", std::io::Error::last_os_error());
+                    let g = st.generation.load(SeqCst);
+                    let rc = unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) };
+                    if rc != 0 {
+                        let err = std::io::Error::last_os_error();
+                        if matches!(err.raw_os_error(), Some(libc::ENOTSUP) | Some(libc::EINVAL)) {
+                            ensure!(unsafe { libc::fsync(fd) } == 0, "fsync: {}", std::io::Error::last_os_error());
+                        } else {
+                            bail!("F_FULLFSYNC: {err}");
+                        }
+                    }
+                    if st.generation.load(SeqCst) == g {
+                        st.dirty.store(false, SeqCst);
+                    }
                     ioprof::flush(ioprof::Site::HotFsync, SyncMode::Full, t0);
-                } else if st.dirty.swap(false, SeqCst) {
+                } else if st.dirty.load(SeqCst) {
+                    let g = st.generation.load(SeqCst);
                     ensure!(unsafe { libc::fsync(fd) } == 0, "fsync: {}", std::io::Error::last_os_error());
+                    if st.generation.load(SeqCst) == g {
+                        st.dirty.store(false, SeqCst);
+                    }
                     ioprof::flush(ioprof::Site::HotFsync, SyncMode::Plain, t0);
                 }
             }
@@ -2189,5 +2379,133 @@ pub mod mutprof {
         let n = N.swap(0, Relaxed).max(1) as f64;
         let v: Vec<f64> = PH.iter().map(|a| a.swap(0, Relaxed) as f64 / n / 1e3).collect();
         format!("begin {:.1} us, work {:.1} us, commit {:.1} us, log {:.1} us", v[0], v[1], v[2], v[3])
+    }
+}
+
+#[cfg(test)]
+mod wave1a_mutate_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn test_settings() -> Settings {
+        let mut s = crate::profile::Profile::Balanced.settings();
+        s.cache_bytes = 16 << 20;
+        s.threads = 2;
+        s
+    }
+
+    #[test]
+    fn statfs_fast_accuracy_across_mutations_and_reopen() {
+        let dir = std::env::temp_dir().join(format!("kraken-statfs-fast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = Store::create(&dir, test_settings()).unwrap();
+        assert_eq!(st.statfs_fast(), (0, 1));
+
+        let (d, _) = st.mkdir(ROOT_INO, b"dir", 0o755).unwrap();
+        assert_eq!(st.statfs_fast(), (0, 2));
+
+        let (_sym, _) = st.symlink(ROOT_INO, b"sym", b"/target/path", 0o777).unwrap();
+        assert_eq!(st.statfs_fast(), (0, 3), "symlinks count as inodes, not logical_bytes");
+
+        let (a, _) = st.create_file(ROOT_INO, b"a", 0o644, true).unwrap();
+        assert_eq!(st.statfs_fast(), (0, 4));
+        // Non-exclusive create on existing file: no new inode, no empty Op::Create.
+        let next_before = st.next_ino.load(SeqCst);
+        let (a2, _) = st.create_file(ROOT_INO, b"a", 0o644, false).unwrap();
+        assert_eq!(a2, a);
+        assert_eq!(st.next_ino.load(SeqCst), next_before, "non-exclusive create_file did not allocate an inode");
+        assert_eq!(st.statfs_fast(), (0, 4));
+
+        // Negative dentry + xattr caches stay consistent across mutations.
+        assert_eq!(st.lookup_child(ROOT_INO, b"Missing").unwrap(), None);
+        let (m, _) = st.create_file(ROOT_INO, b"missing", 0o644, true).unwrap();
+        assert_eq!(st.lookup_child(ROOT_INO, b"Missing").unwrap(), Some(m), "case-insensitive create invalidated negative dentry cache");
+        assert_eq!(st.get_xattr(m, "user.k").unwrap(), None);
+        st.set_xattr(m, "user.k", b"val").unwrap();
+        assert_eq!(st.get_xattr(m, "user.k").unwrap().as_deref(), Some(&b"val"[..]));
+        st.remove_xattr(m, "user.k").unwrap();
+        assert_eq!(st.get_xattr(m, "user.k").unwrap(), None);
+        st.unlink(ROOT_INO, b"missing").unwrap();
+        assert_eq!(st.statfs_fast(), (0, 4));
+
+        st.write_at(a, 0, &[1u8; 4096]).unwrap();
+        assert_eq!(st.statfs_fast(), (4096, 4));
+        st.write_at(a, 2048, &[2u8; 4096]).unwrap();
+        assert_eq!(st.statfs_fast(), (6144, 4));
+        st.truncate(a, 1000).unwrap();
+        assert_eq!(st.statfs_fast(), (1000, 4));
+        st.truncate(a, 5000).unwrap();
+        assert_eq!(st.statfs_fast(), (5000, 4));
+
+        // Hard link shares inode and logical bytes until last link is removed.
+        st.link(a, d, b"a_link").unwrap();
+        assert_eq!(st.statfs_fast(), (5000, 4));
+        st.unlink(ROOT_INO, b"a").unwrap();
+        assert_eq!(st.statfs_fast(), (5000, 4));
+        st.unlink(d, b"a_link").unwrap();
+        assert_eq!(st.statfs_fast(), (0, 3));
+
+        // Sealed file + clone_file.
+        let (b, _) = st.create_file(ROOT_INO, b"b", 0o644, true).unwrap();
+        st.write_at(b, 0, &[7u8; 2500]).unwrap();
+        st.seal_pass(&SealConfig { seal_after: Duration::ZERO, ..SealConfig::realtime() }).unwrap();
+        assert!(matches!(st.clone_file(b, ROOT_INO, b"c", CloneAttr::default()).unwrap(), CloneOutcome::Cloned(_, _)));
+        assert_eq!(st.statfs_fast(), (5000, 5));
+
+        let exact = st.stats().unwrap();
+        assert_eq!(st.statfs_fast(), (exact.logical_bytes, exact.inodes));
+
+        let rep = st.compact_db().unwrap();
+        assert!(rep.bytes_before > 0 && rep.bytes_after > 0);
+        st.checkpoint().unwrap();
+        drop(st);
+
+        // Reopen: statfs_fast() is immediately exact without scanning tables.
+        let st = Store::open(&dir, test_settings()).unwrap();
+        assert!(!st.j.statfs.needs_sync.load(SeqCst));
+        assert_eq!(st.statfs_fast(), (5000, 5));
+        let (problems, _, _, _) = st.fsck().unwrap();
+        assert!(problems.is_empty(), "fsck: {problems:?}");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_over_dir_with_hidden_appledouble() {
+        let dir = std::env::temp_dir().join(format!("kraken-rename-ad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = Store::create(&dir, test_settings()).unwrap();
+
+        let (src, _) = st.mkdir(ROOT_INO, b"src", 0o755).unwrap();
+        let (keep, _) = st.create_file(src, b"keep.txt", 0o644, true).unwrap();
+        st.write_at(keep, 0, b"payload").unwrap();
+
+        let (dst, _) = st.mkdir(ROOT_INO, b"dst", 0o755).unwrap();
+        let (ad, _) = st.create_file(dst, b"._ghost", 0o644, true).unwrap();
+        st.write_at(ad, 0, b"appledouble-bytes").unwrap();
+        st.set_xattr(ad, "user.ad", b"1").unwrap();
+
+        // Replacing a directory containing ONLY hidden AppleDouble `._*` entries must succeed.
+        st.rename(ROOT_INO, b"src", ROOT_INO, b"dst").unwrap();
+        assert_eq!(st.lookup_child(ROOT_INO, b"src").unwrap(), None);
+        assert_eq!(st.lookup_child(ROOT_INO, b"dst").unwrap(), Some(src));
+        assert_eq!(st.lookup_child(src, b"keep.txt").unwrap(), Some(keep));
+        assert!(st.stat(dst).is_err());
+        assert!(st.stat(ad).is_err());
+
+        // Replacing a directory containing a visible (non-AppleDouble) entry must still fail.
+        let (src2, _) = st.mkdir(ROOT_INO, b"src2", 0o755).unwrap();
+        let (dst2, _) = st.mkdir(ROOT_INO, b"dst2", 0o755).unwrap();
+        st.create_file(dst2, b"real.txt", 0o644, true).unwrap();
+        let err = st.rename(ROOT_INO, b"src2", ROOT_INO, b"dst2").unwrap_err();
+        assert_eq!(FsError::of(&err), Some(FsError::NotEmpty));
+        assert_eq!(st.lookup_child(ROOT_INO, b"src2").unwrap(), Some(src2));
+
+        let exact = st.stats().unwrap();
+        assert_eq!(st.statfs_fast(), (exact.logical_bytes, exact.inodes));
+        let (problems, _, _, _) = st.fsck().unwrap();
+        assert!(problems.is_empty(), "fsck: {problems:?}");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

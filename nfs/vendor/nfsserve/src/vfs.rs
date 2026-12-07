@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::sync::Once;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -46,15 +46,21 @@ impl ReadDirSimpleResult {
     }
 }
 
-static mut GENERATION_NUMBER: u64 = 0;
-static GENERATION_NUMBER_INIT: Once = Once::new();
+static GENERATION_NUMBER: AtomicU64 = AtomicU64::new(0);
 
 fn get_generation_number() -> u64 {
-    unsafe {
-        GENERATION_NUMBER_INIT.call_once(|| {
-            GENERATION_NUMBER = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
-        });
-        GENERATION_NUMBER
+    let cur = GENERATION_NUMBER.load(AtomicOrdering::Acquire);
+    if cur != 0 {
+        return cur;
+    }
+    let gen = (SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64)
+        .max(1);
+    match GENERATION_NUMBER.compare_exchange(0, gen, AtomicOrdering::AcqRel, AtomicOrdering::Acquire) {
+        Ok(_) => gen,
+        Err(existing) => existing,
     }
 }
 
@@ -166,6 +172,15 @@ pub trait NFSFileSystem: Sync {
     /// and must get the same file back.
     async fn create_exclusive(&self, dirid: fileid3, filename: &filename3, verf: u64) -> Result<fileid3, nfsstat3>;
 
+    /// kraken: GUARDED create — fails atomically with NFS3ERR_EXIST if the name already exists.
+    async fn create_guarded(&self, dirid: fileid3, filename: &filename3, attr: sattr3) -> Result<(fileid3, fattr3), nfsstat3> {
+        static GUARD_VERF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let verf = GUARD_VERF.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = self.create_exclusive(dirid, filename, verf).await?;
+        let fattr = self.setattr(id, attr).await?;
+        Ok((id, fattr))
+    }
+
     /// Makes a directory with the following attributes.
     /// If not supported dur to readonly file system
     /// this should return Err(nfsstat3::NFS3ERR_ROFS)
@@ -205,8 +220,8 @@ pub trait NFSFileSystem: Sync {
 
     /// Simple version of readdir.
     /// Only need to return filename and id
-    async fn readdir_simple(&self, dirid: fileid3, count: usize) -> Result<ReadDirSimpleResult, nfsstat3> {
-        Ok(ReadDirSimpleResult::from_readdir_result(&self.readdir(dirid, 0, count).await?))
+    async fn readdir_simple(&self, dirid: fileid3, start_after: fileid3, count: usize) -> Result<ReadDirSimpleResult, nfsstat3> {
+        Ok(ReadDirSimpleResult::from_readdir_result(&self.readdir(dirid, start_after, count).await?))
     }
 
     /// Makes a symlink with the following attributes.

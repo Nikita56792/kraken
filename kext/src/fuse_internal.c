@@ -259,8 +259,8 @@ fuse_internal_exchange(vnode_t       fvp,
         fuse_invalidate_attr(fvp);
         fuse_invalidate_attr(tvp);
 
-        cache_purge(fvp);
-        cache_purge(tvp);
+        fuse_vncache_purge(fvp);
+        fuse_vncache_purge(tvp);
 
         /* Swap sizes */
         off_t tmpfilesize = ffud->filesize;
@@ -831,9 +831,8 @@ fuse_internal_ioctl_avfi(vnode_t vp, __unused vfs_context_t context,
             fuse_biglock_lock(data->biglock);
         }
 #endif
-        if (!err) {
-            /* failed */
-            ret = EINVAL; /* don't really have a good error to return */
+        if (err) {
+            ret = err;
         }
     }
 
@@ -995,6 +994,21 @@ fuse_internal_readdir_processdata(vnode_t          vp,
         return -1;
     }
 
+    /*
+     * KrakenFS (build 12): drop biglock across uiomove() (and dirent packing
+     * of caller-private cookediov/buf). If the destination buffer is backed by
+     * an mmap of a file on this same mount, uiomove() page-faults into
+     * VNOP_PAGEIN -> fuse_biglock_lock(), which would panic with "max-locked
+     * recursive lock" while biglock is held.
+     */
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+    struct fuse_data *data = fuse_get_mpdata(vnode_mount(vp));
+    bool biglock_locked = (data != NULL && fuse_biglock_have_lock(data->biglock));
+    if (biglock_locked) {
+        fuse_biglock_unlock(data->biglock);
+    }
+#endif
+
     for (;;) {
 
         if (bufsize < FUSE_NAME_OFFSET) {
@@ -1102,6 +1116,12 @@ fuse_internal_readdir_processdata(vnode_t          vp,
         uio_setoffset(uio, fudge->off);
     }
 
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+    if (biglock_locked) {
+        fuse_biglock_lock(data->biglock);
+    }
+#endif
+
     if (!err && numdirent) {
         *numdirent = n;
     }
@@ -1175,15 +1195,33 @@ fuse_internal_remove_callback(vnode_t vp, void *cargs)
 {
     struct vnode_attr *vap;
     uint64_t target_nlink;
-
-    vap = VTOVA(vp);
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+    struct fuse_data *data = fuse_get_mpdata(vnode_mount(vp));
+    bool biglock_locked = false;
+#endif
 
     target_nlink = *(uint64_t *)cargs;
 
+    if (!vnode_isreg(vp)) {
+        return VNODE_RETURNED;
+    }
+
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+    if (data != NULL && !fuse_biglock_have_lock(data->biglock)) {
+        fuse_biglock_lock(data->biglock);
+        biglock_locked = true;
+    }
+#endif
+    vap = VTOVA(vp);
     /* somewhat lame "heuristics", but you got better ideas? */
-    if ((vap->va_nlink == target_nlink) && vnode_isreg(vp)) {
+    if (vap->va_nlink == target_nlink) {
         fuse_invalidate_attr(vp);
     }
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+    if (biglock_locked) {
+        fuse_biglock_unlock(data->biglock);
+    }
+#endif
 
     return VNODE_RETURNED;
 }
@@ -1335,7 +1373,13 @@ fuse_internal_rename(vnode_t               fdvp,
     fdgen = fuse_attr_gen_get(VTOFUD(fdvp));
     tdgen = fuse_attr_gen_get(VTOFUD(tdvp));
     fgen = fuse_attr_gen_get(VTOFUD(fvp));
-    fuse_dir_created(tdvp, tcnp->cn_nameptr, (size_t)tcnp->cn_namelen);
+    /*
+     * KrakenFS (build 12): on VFS_RENAME_SWAP both names already exist and stay
+     * present in their respective directories; do not inflate tdvp's count.
+     */
+    if (!(flags & VFS_RENAME_SWAP)) {
+        fuse_dir_created(tdvp, tcnp->cn_nameptr, (size_t)tcnp->cn_namelen);
+    }
 
     err = fdisp_wait_answ(&fdi);
     if (!err) {
@@ -1393,20 +1437,35 @@ fuse_internal_rename(vnode_t               fdvp,
         ffvdat->parentvp = tdvp;
         ffvdat->parent_nodeid = VTOI(tdvp);
 
-        vnode_update_identity(fvp, tdvp, tcnp->cn_nameptr, tcnp->cn_namelen,
-                              tcnp->cn_hash,
-                              VNODE_UPDATE_PARENT | VNODE_UPDATE_NAME);
-
         /* KrakenFS (build 10): a swap moved tvp to fvp's old place. */
         if ((flags & VFS_RENAME_SWAP) && tvp != NULLVP && tvp != fvp) {
             struct fuse_vnode_data *tfvdat = VTOFUD(tvp);
 
             tfvdat->parentvp = fdvp;
             tfvdat->parent_nodeid = VTOI(fdvp);
+        }
+
+        /*
+         * KrakenFS: drop biglock around vnode_update_identity() because it
+         * may drop the last reference on the old parent and trigger
+         * VNOP_INACTIVE (which acquires biglock), matching
+         * fuse_internal_exchange().
+         */
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+        fuse_biglock_unlock(data->biglock);
+#endif
+        vnode_update_identity(fvp, tdvp, tcnp->cn_nameptr, tcnp->cn_namelen,
+                              tcnp->cn_hash,
+                              VNODE_UPDATE_PARENT | VNODE_UPDATE_NAME);
+
+        if ((flags & VFS_RENAME_SWAP) && tvp != NULLVP && tvp != fvp) {
             vnode_update_identity(tvp, fdvp, fcnp->cn_nameptr, fcnp->cn_namelen,
                                   fcnp->cn_hash,
                                   VNODE_UPDATE_PARENT | VNODE_UPDATE_NAME);
         }
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+        fuse_biglock_lock(data->biglock);
+#endif
     }
 
     if (err) {
@@ -1439,8 +1498,20 @@ fuse_internal_revoke(vnode_t vp, int flags, vfs_context_t context, int how)
 {
     int ret = 0;
     struct fuse_vnode_data *fvdat = VTOFUD(vp);
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+    struct fuse_data *data = fuse_get_mpdata(vnode_mount(vp));
+    bool need_biglock = (data != NULL && !fuse_biglock_have_lock(data->biglock));
 
+    if (need_biglock) {
+        fuse_biglock_lock(data->biglock);
+    }
     fvdat->flag |= FN_REVOKED;
+    if (need_biglock) {
+        fuse_biglock_unlock(data->biglock);
+    }
+#else
+    fvdat->flag |= FN_REVOKED;
+#endif
 
     if (how == REVOKE_HARD) {
         ret = vn_revoke(vp, flags, context);
@@ -1927,6 +1998,7 @@ fuse_internal_strategy_async(vnode_t vp, buf_t bp, struct fuse_data *data,
     struct fuse_ticket    *tick;
     uint32_t count  = buf_count(bp);
     off_t    offset = (off_t)buf_blkno(bp); /* byte offset, see the read path */
+    uint64_t fh_id  = fufh->fh_id;
 
     fuse_async_reserve(data, fvdat, amax);
 
@@ -1941,7 +2013,7 @@ fuse_internal_strategy_async(vnode_t vp, buf_t bp, struct fuse_data *data,
     fdi.finh->len += (typeof(fdi.finh->len))count;
 
     fuse_abi_data_init(&fwi, DATOI(data), fdi.indata);
-    fuse_write_in_set_fh(&fwi, fufh->fh_id);
+    fuse_write_in_set_fh(&fwi, fh_id);
     fuse_write_in_set_offset(&fwi, offset);
     fuse_write_in_set_size(&fwi, count);
     fuse_write_in_set_write_flags(&fwi, 0);
@@ -2049,7 +2121,7 @@ fuse_internal_strategy(vnode_t vp, buf_t bp)
                 fusefs_unlock(fvdat);
             }
 #endif
-            (void)fuse_msleep(fvdat->creator, fvdat->createlock,
+            err = fuse_msleep(fvdat->creator, fvdat->createlock,
                               PDROP | PINOD | PCATCH, "fuse_internal_strategy",
                               NULL, data);
 #if M_OSXFUSE_ENABLE_BIG_LOCK
@@ -2058,6 +2130,9 @@ fuse_internal_strategy(vnode_t vp, buf_t bp)
             }
             fuse_biglock_lock(data->biglock);
 #endif
+            if (err) {
+                goto out;
+            }
         } else {
             fuse_lck_mtx_unlock(fvdat->createlock);
         }
@@ -2574,13 +2649,23 @@ fuse_internal_newentry_core(vnode_t                 dvp,
     }
 
     /*
-     * KrakenFS (build 11): a directory made by FUSE_MKDIR starts complete;
-     * fuse_vget_i() marks it before the new name reaches the name cache (after
-     * that another thread could create a name in it without our locks).
+     * KrakenFS (build 11/12): a directory made by FUSE_MKDIR starts complete,
+     * and brand-new nodes (MKDIR/MKNOD/SYMLINK — not LINK or CLONEFILE) have
+     * no xattrs. fuse_vget_i() initializes both before fuse_vncache_enter()
+     * drops biglock and exposes the vnode.
      */
-    err = fuse_vget_i(vpp,
-                      (fticket_opcode(fdip->tick) == FUSE_MKDIR) ? FN_KFS_NEWDIR : 0,
-                      &feo, cnp, dvp, mp, context);
+    {
+        enum fuse_opcode op = fticket_opcode(fdip->tick);
+        uint32_t vget_flags = 0;
+
+        if (op == FUSE_MKDIR) {
+            vget_flags |= FN_KFS_NEWDIR | FN_KFS_NEWNODE;
+        } else if (op == FUSE_MKNOD || op == FUSE_SYMLINK) {
+            vget_flags |= FN_KFS_NEWNODE;
+        }
+
+        err = fuse_vget_i(vpp, vget_flags, &feo, cnp, dvp, mp, context);
+    }
     if (err) {
         uint64_t nodeid = fuse_entry_out_get_nodeid(&feo);
         fuse_internal_forget_send(mp, context, nodeid, 1, fdip);

@@ -426,6 +426,13 @@ fuse_isxtimes_mp(mount_t mp)
 
 FUSE_INLINE
 int
+fuse_isnative_xattr_mp(mount_t mp)
+{
+    return (fuse_get_mpdata(mp)->dataflags & FSESS_NATIVE_XATTR);
+}
+
+FUSE_INLINE
+int
 fuse_issparse_mp(mount_t mp)
 {
     return (fuse_get_mpdata(mp)->dataflags & FSESS_SPARSE);
@@ -584,10 +591,11 @@ fuse_internal_attr_fat2vat(vnode_t               vp,
 
     /*
      * If we have asynchronous writes enabled, our local in-kernel size
-     * takes precedence over what the daemon thinks.
+     * takes precedence over what the daemon thinks (regular files only —
+     * KrakenFS build 12: never overwrite directory/symlink st_size with 0).
      */
     /* ATTR_FUDGE_CASE */
-    if (!vfs_issynchronous(mp)) {
+    if (!vfs_issynchronous(mp) && vnode_isreg(vp)) {
         fuse_attr_set_size(fat, fvdat->filesize);
     }
     VATTR_RETURN(vap, va_data_size, fuse_attr_get_size(fat));
@@ -681,13 +689,16 @@ fuse_internal_attr_loadvap(vnode_t vp, struct vnode_attr *out_vap,
 
     /*
      * If we have asynchronous writes enabled, our local in-kernel size
-     * takes precedence over what the daemon thinks.
+     * takes precedence over what the daemon thinks (regular files only —
+     * KrakenFS build 12).
      */
     /* ATTR_FUDGE_CASE */
     if (!vfs_issynchronous(mp)) {
         /* Bring in_vap up to date if need be. */
-        VATTR_RETURN(in_vap,  va_data_size, fvdat->filesize);
-    } else {
+        if (vnode_isreg(vp)) {
+            VATTR_RETURN(in_vap,  va_data_size, fvdat->filesize);
+        }
+    } else if (vnode_isreg(vp)) {
         /* The size might have changed remotely. */
         if (fvdat->filesize != (off_t)in_vap->va_data_size) {
             events |= FUSE_VNODE_EVENT_WRITE;
@@ -988,6 +999,11 @@ fuse_skip_apple_xattr_mp(mount_t mp, const char *name)
            (bcmp(name, COM_APPLE_, sizeof(COM_APPLE_) - 1) == 0);
 }
 
+/* vfsops helpers */
+
+extern errno_t
+fuse_vfsop_root(mount_t mp, vnode_t *vpp, vfs_context_t context);
+
 /* entity creation */
 
 FUSE_INLINE
@@ -1100,7 +1116,7 @@ fuse_internal_print_vnodes(mount_t mp);
 void
 fuse_preflight_log(vnode_t vp, fufh_type_t fufh_type, int err, char *message);
 
-#endif /* _FUSE_INTERNAL_H_ *//* KrakenFS: fsync_flags bit for fcntl(F_FULLFSYNC) (see fuse_internal_fsync_fh_flags). */
+/* KrakenFS: fsync_flags bit for fcntl(F_FULLFSYNC) (see fuse_internal_fsync_fh_flags). */
 #define KFS_FSYNC_FULL 0x80000000u
 
 __private_extern__
@@ -1114,5 +1130,7 @@ fuse_internal_fsync_fh_flags(vnode_t                 vp,
 __private_extern__
 int
 fuse_internal_fsync_vp_flags(vnode_t vp, vfs_context_t context, uint32_t extra);
+
+#endif /* _FUSE_INTERNAL_H_ */
 
 

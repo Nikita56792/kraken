@@ -46,16 +46,53 @@ impl Channel {
     /// Receives data up to the capacity of the given buffer (can block),
     /// retrying on errors that are safe to retry (ENOENT, EINTR, EAGAIN).
     ///
-    /// - ENOENT: Operation interrupted. According to FUSE, this is safe to retry.
-    /// - EINTR: Interrupted system call, retry.
-    /// - EAGAIN: Explicitly instructed to try again (kraken: on a non-blocking device, nothing
-    ///   queued yet: wait until it is readable — the INIT handshake reads this way).
-    pub(crate) fn receive_retrying(&self, buffer: &mut [u8]) -> nix::Result<usize> {
+    /// When `cancel` is `Some`, polls for readability with a 100 ms timeout before reading so
+    /// a cancelled handshake exits promptly and closes the device descriptor.
+    pub(crate) fn receive_retrying_cancel(
+        &self,
+        buffer: &mut [u8],
+        cancel: Option<&AtomicBool>,
+    ) -> nix::Result<usize> {
+        #[cfg(target_os = "macos")]
+        let mut kq: Option<OwnedFd> = None;
+        #[cfg(target_os = "macos")]
+        let mut kq_tried = false;
+        let mut poll_wait = |timeout: Duration| -> bool {
+            #[cfg(target_os = "macos")]
+            {
+                if !kq_tried {
+                    kq_tried = true;
+                    kq = kqueue_for(self.0.as_raw_fd(), true);
+                }
+                if let Some(ref kq) = kq {
+                    kqueue_wait(kq, timeout)
+                } else {
+                    select_readable(self.0.as_raw_fd(), timeout)
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            select_readable(self.0.as_raw_fd(), timeout)
+        };
         loop {
+            if let Some(c) = cancel {
+                if c.load(SeqCst) {
+                    return Err(Errno::ENODEV);
+                }
+                if !poll_wait(Duration::from_millis(100)) {
+                    continue;
+                }
+                if c.load(SeqCst) {
+                    return Err(Errno::ENODEV);
+                }
+            }
             match self.receive(buffer) {
                 Ok(size) => return Ok(size),
                 Err(Errno::ENOENT | Errno::EINTR) => continue,
-                Err(Errno::EAGAIN) => select_readable(self.0.as_raw_fd(), Duration::from_millis(100)),
+                Err(Errno::EAGAIN) => {
+                    if cancel.is_none() {
+                        let _ = poll_wait(Duration::from_millis(100));
+                    }
+                }
                 Err(err) => return Err(err),
             }
         }
@@ -165,6 +202,9 @@ pub(crate) struct Watch {
     base: Instant,
     lock: Mutex<()>,
     cv: Condvar,
+    /// Serializes poll+read on blocking descriptors (`!nonblocking`) so a single readable wakeup
+    /// cannot strand a sibling thread inside an uninterruptible blocking read(2) after `ended`.
+    blocking_read_lock: Mutex<()>,
 }
 
 impl Watch {
@@ -180,6 +220,7 @@ impl Watch {
             base: Instant::now(),
             lock: Mutex::new(()),
             cv: Condvar::new(),
+            blocking_read_lock: Mutex::new(()),
         }
     }
 
@@ -259,9 +300,33 @@ impl Receiver {
 
     fn receive_inner(&mut self, buf: &mut [u8], mut t_free: Option<Instant>) -> nix::Result<(usize, Instant)> {
         if !self.nonblocking {
-            let n = self.ch.receive_retrying(buf)?;
-            stats::blocking_read();
-            return Ok((n, Instant::now()));
+            let w = self.w.clone();
+            loop {
+                if w.ended.load(SeqCst) {
+                    return Err(Errno::ENODEV);
+                }
+                let _g = w.blocking_read_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if w.ended.load(SeqCst) {
+                    return Err(Errno::ENODEV);
+                }
+                if !self.poll_readable(Duration::from_millis(100)) {
+                    continue;
+                }
+                if w.ended.load(SeqCst) {
+                    return Err(Errno::ENODEV);
+                }
+                match self.ch.receive(buf) {
+                    Ok(n) => {
+                        stats::blocking_read();
+                        return Ok((n, Instant::now()));
+                    }
+                    Err(Errno::ENOENT | Errno::EINTR | Errno::EAGAIN) => continue,
+                    Err(e) => {
+                        w.end();
+                        return Err(e);
+                    }
+                }
+            }
         }
         // Watch, or stand by until needed.
         let mut try_watch = true;
@@ -276,7 +341,7 @@ impl Receiver {
                 self.w.watching.fetch_sub(1, SeqCst);
             }
             try_watch = self.standby();
-            if try_watch {
+            if try_watch && !self.w.ended.load(SeqCst) {
                 stats::promotion();
             }
             t_free = None; // no spin right after standing by
@@ -346,6 +411,9 @@ impl Receiver {
     /// Non-blocking reads with short pauses until a request arrives or `spin` has passed (None).
     fn spin(&mut self, buf: &mut [u8], t0: Instant, spin: Duration) -> Option<nix::Result<(usize, Instant)>> {
         loop {
+            if self.w.ended.load(SeqCst) {
+                return Some(Err(Errno::ENODEV));
+            }
             match nix::unistd::read(self.ch.as_fd(), buf) {
                 Ok(n) => {
                     let t = Instant::now();
@@ -375,12 +443,18 @@ impl Receiver {
     fn wait_and_read(&mut self, buf: &mut [u8], mut wait_first: bool, t_start: Option<Instant>) -> nix::Result<(usize, bool, Instant)> {
         let mut woke = false;
         loop {
+            if self.w.ended.load(SeqCst) {
+                return Err(Errno::ENODEV);
+            }
             if wait_first {
                 wait_first = false;
                 self.w.idle.fetch_add(1, SeqCst);
                 self.wait();
                 self.w.idle.fetch_sub(1, SeqCst);
                 woke = true;
+                if self.w.ended.load(SeqCst) {
+                    return Err(Errno::ENODEV);
+                }
             }
             match nix::unistd::read(self.ch.as_fd(), buf) {
                 Ok(n) => {
@@ -405,29 +479,38 @@ impl Receiver {
         }
     }
 
+    /// Polls the device for readability up to `timeout`. Returns true if ready (or fatal poll error).
+    fn poll_readable(&mut self, timeout: Duration) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            if self.kq.is_none() && !self.kq_failed {
+                self.kq = kqueue_for(self.fd, true);
+                self.kq_failed = self.kq.is_none();
+            }
+            match &self.kq {
+                Some(kq) => kqueue_wait(kq, timeout),
+                None => select_readable(self.fd, timeout),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        select_readable(self.fd, timeout)
+    }
+
     /// Sleeps until the device is readable (or dead: a read then fails with ENODEV), at most
     /// `WAIT_SLICE`.
     fn wait(&mut self) {
         stats::wait();
-        if self.kq.is_none() && !self.kq_failed {
-            self.kq = kqueue_for(self.fd);
-            self.kq_failed = self.kq.is_none();
-        }
-        match &self.kq {
-            Some(kq) => {
-                let ts = libc::timespec { tv_sec: WAIT_SLICE.as_secs() as libc::time_t, tv_nsec: 0 };
-                // SAFETY: an event buffer of one on our own kqueue; EINTR / timeout: read again.
-                let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
-                unsafe { libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &mut ev, 1, &ts) };
-            }
-            None => select_readable(self.fd, WAIT_SLICE),
-        }
+        let _ = self.poll_readable(WAIT_SLICE);
     }
 }
 
 /// A kqueue watching `fd` for readability. A character device without its own kqueue filter
 /// (the kext has d_select only) takes EVFILT_READ with NOTE_LOWAT 1 (xnu filt_specattach).
-fn kqueue_for(fd: i32) -> Option<OwnedFd> {
+#[cfg(target_os = "macos")]
+fn kqueue_for(fd: i32, warn: bool) -> Option<OwnedFd> {
+    if fd < 0 {
+        return None;
+    }
     // SAFETY: plain syscalls on descriptors we own.
     unsafe {
         let kq = libc::kqueue();
@@ -448,26 +531,86 @@ fn kqueue_for(fd: i32) -> Option<OwnedFd> {
         let r = libc::kevent(kq.as_raw_fd(), &ch, 1, &mut ev, 1, &ts);
         let (flags, data) = (ev.flags, ev.data);
         if r < 0 || (r == 1 && flags & libc::EV_ERROR != 0 && data != 0) {
-            log::warn!("kqueue on the FUSE device failed ({}): waiting with select(2)", if r < 0 { io::Error::last_os_error().to_string() } else { format!("errno {data}") });
+            if warn {
+                log::warn!("kqueue on the FUSE device failed ({}): waiting with select(2)", if r < 0 { io::Error::last_os_error().to_string() } else { format!("errno {data}") });
+            }
             return None;
         }
         Some(kq)
     }
 }
 
-/// select(2) for readability of `fd`, at most `timeout` (a descriptor beyond FD_SETSIZE: a short
-/// sleep instead).
-fn select_readable(fd: i32, timeout: Duration) {
-    if fd < 0 || fd as usize >= libc::FD_SETSIZE {
+#[cfg(target_os = "macos")]
+fn kqueue_wait(kq: &OwnedFd, timeout: Duration) -> bool {
+    let ts = libc::timespec {
+        tv_sec: timeout.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
+        tv_nsec: timeout.subsec_nanos() as libc::c_long,
+    };
+    // SAFETY: an event buffer of one on our own kqueue; EINTR / timeout: read again.
+    let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::kevent(kq.as_raw_fd(), std::ptr::null(), 0, &mut ev, 1, &ts) };
+    if r > 0 {
+        return true;
+    }
+    if r < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+        return true;
+    }
+    false
+}
+
+/// Wait for readability of `fd`, at most `timeout`.
+/// On macOS, character devices return `POLLNVAL` from `poll(2)`, so use `select(2)` when
+/// `fd < FD_SETSIZE` or `kqueue` otherwise (with a short sleep fallback if `kqueue` fails).
+#[cfg(target_os = "macos")]
+fn select_readable(fd: i32, timeout: Duration) -> bool {
+    if fd < 0 {
         std::thread::sleep(Duration::from_micros(200));
-        return;
+        return true;
     }
-    // SAFETY: an fd_set holding one descriptor below FD_SETSIZE.
-    unsafe {
-        let mut set: libc::fd_set = std::mem::zeroed();
-        libc::FD_ZERO(&mut set);
-        libc::FD_SET(fd, &mut set);
-        let mut tv = libc::timeval { tv_sec: timeout.as_secs() as libc::time_t, tv_usec: timeout.subsec_micros() as libc::suseconds_t };
-        libc::select(fd + 1, &mut set, std::ptr::null_mut(), std::ptr::null_mut(), &mut tv);
+    if (fd as usize) < (libc::FD_SETSIZE as usize) {
+        // SAFETY: `fd` is in bounds for `fd_set` (`0 <= fd < FD_SETSIZE`).
+        let r = unsafe {
+            let mut rfds: libc::fd_set = std::mem::zeroed();
+            libc::FD_ZERO(&mut rfds);
+            libc::FD_SET(fd, &mut rfds);
+            let mut tv = libc::timeval {
+                tv_sec: timeout.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
+                tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+            };
+            libc::select(fd + 1, &mut rfds, std::ptr::null_mut(), std::ptr::null_mut(), &mut tv)
+        };
+        if r > 0 {
+            return true;
+        }
+        if r < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return true;
+        }
+        return false;
     }
+    if let Some(kq) = kqueue_for(fd, false) {
+        kqueue_wait(&kq, timeout)
+    } else {
+        std::thread::sleep(timeout.min(Duration::from_millis(1)));
+        true
+    }
+}
+
+/// poll(2) for readability of `fd`, at most `timeout`.
+#[cfg(not(target_os = "macos"))]
+fn select_readable(fd: i32, timeout: Duration) -> bool {
+    if fd < 0 {
+        std::thread::sleep(Duration::from_micros(200));
+        return true;
+    }
+    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    let ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+    // SAFETY: a single valid pollfd entry on our own descriptor.
+    let r = unsafe { libc::poll(&mut pfd, 1, ms) };
+    if r > 0 {
+        return true;
+    }
+    if r < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+        return true;
+    }
+    false
 }

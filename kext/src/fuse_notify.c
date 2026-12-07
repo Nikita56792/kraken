@@ -106,6 +106,8 @@ fuse_notify_getattr(vnode_t vp)
     old_filesize = fvdat->filesize;
     new_filesize = fuse_attr_get_size(&fa);
 
+    fuse_ticket_release(fdi.tick);
+
     if (old_filesize != new_filesize) {
         fvdat->filesize = new_filesize;
 
@@ -189,7 +191,8 @@ fuse_notify_lookup(struct fuse_data *data, uint64_t parentid, uint64_t fileid,
     HNodeRef dhp;
     vnode_t dvp;
     struct componentname cn;
-    vnode_t vp;
+    vnode_t vp = NULLVP;
+    bool found = false;
 
     struct fuse_vnode_data *fdvdat;
 
@@ -215,15 +218,20 @@ fuse_notify_lookup(struct fuse_data *data, uint64_t parentid, uint64_t fileid,
     cn.cn_namelen = (int)namelen;
     cn.cn_nameptr = name;
 
+    /*
+     * KrakenFS (build 12): drop dvp's nodelock before calling file_callback(),
+     * because fuse_notify_delete_file_callback() locks vp's nodelock. Never
+     * nest two nodelocks outside fusefs_lockpair()/fusefs_lockfour().
+     */
     fuse_nodelock_lock(fdvdat, FUSEFS_FORCE_LOCK); /* KrakenFS: must not fail (iocount cleanup) */
-
     err = fuse_vncache_lookup(dvp, &vp, &cn);
+    fuse_nodelock_unlock(fdvdat);
+
     switch (err) {
         case -1:
             /* Positive match */
             err = 0;
-            (void)file_callback(vp, fileid);
-            vnode_put(vp);
+            found = true;
             break;
 
         case 0:
@@ -235,11 +243,16 @@ fuse_notify_lookup(struct fuse_data *data, uint64_t parentid, uint64_t fileid,
             goto out;
     }
 
-    (void)parent_callback(dvp, parentid);
+    if (found) {
+        (void)file_callback(vp, fileid);
+        vnode_put(vp);
+    }
 
-out:
+    fuse_nodelock_lock(fdvdat, FUSEFS_FORCE_LOCK); /* KrakenFS: must not fail (iocount cleanup) */
+    (void)parent_callback(dvp, parentid);
     fuse_nodelock_unlock(fdvdat);
 
+out:
     vnode_put(dvp);
     return err;
 }
@@ -248,7 +261,20 @@ static
 int
 fuse_notify_inval_entry_parent_callback(vnode_t dvp, uint64_t parentid)
 {
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+    struct fuse_data *data = fuse_get_mpdata(vnode_mount(dvp));
+    bool need_biglock = (data != NULL && !fuse_biglock_have_lock(data->biglock));
+
+    if (need_biglock) {
+        fuse_biglock_lock(data->biglock);
+    }
+#endif
     fuse_invalidate_attr(dvp);
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+    if (need_biglock) {
+        fuse_biglock_unlock(data->biglock);
+    }
+#endif
 
     FUSE_KNOTE(dvp, NOTE_ATTRIB);
     fuse_vnode_notify(dvp, FUSE_VNODE_EVENT_ATTRIB);
@@ -348,6 +374,8 @@ fuse_notify_inval_inode(struct fuse_data *data, struct fuse_iov *iov)
     fuse_biglock_lock(data->biglock);
 
     fuse_invalidate_attr(vp);
+    fvdat->prov_gen++;
+    fvdat->prov_state = 0;
 
     fuse_biglock_unlock(data->biglock);
 
@@ -401,7 +429,20 @@ static
 int
 fuse_notify_delete_parent_callback(vnode_t dvp, uint64_t parentid)
 {
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+    struct fuse_data *data = fuse_get_mpdata(vnode_mount(dvp));
+    bool need_biglock = (data != NULL && !fuse_biglock_have_lock(data->biglock));
+
+    if (need_biglock) {
+        fuse_biglock_lock(data->biglock);
+    }
+#endif
     fuse_invalidate_attr(dvp);
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+    if (need_biglock) {
+        fuse_biglock_unlock(data->biglock);
+    }
+#endif
 
     FUSE_KNOTE(dvp, NOTE_WRITE | NOTE_ATTRIB);
     fuse_vnode_notify(dvp, FUSE_VNODE_EVENT_WRITE | FUSE_VNODE_EVENT_ATTRIB);

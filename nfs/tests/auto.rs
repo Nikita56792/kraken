@@ -181,7 +181,7 @@ fn sighup_rereads_the_profile() {
     drop(Store::create(&store, settings()).unwrap());
     let cfg = e.root.join("disk.toml");
     let mnt = e.root.join("mnt");
-    let write_cfg = |p: &str| kraken_core::disk::DiskConfig { store: store.to_string_lossy().into_owned(), mountpoint: mnt.to_string_lossy().into_owned(), name: "T".into(), port: 11199, profile: p.into(), frontend: "auto".into(), jpeg_xl: false, kext_features: vec![] }.save(&cfg).unwrap();
+    let write_cfg = |p: &str| kraken_core::disk::DiskConfig { store: store.to_string_lossy().into_owned(), mountpoint: mnt.to_string_lossy().into_owned(), name: "T".into(), port: 11199, profile: p.into(), frontend: "auto".into(), jpeg_xl: false, fast_unpack: None, kext_features: vec![] }.save(&cfg).unwrap();
     write_cfg("balanced");
     let (pid, _) = start(&mut e, &store, &["--profile", "balanced", "--config", cfg.to_str().unwrap(), "--ignore-conditions"]);
     assert_eq!(status(&store).unwrap()["active_profile"], "balanced");
@@ -209,7 +209,7 @@ fn a_profile_the_engine_refuses_live_restarts_the_server_at_once() {
     drop(Store::create(&store, settings()).unwrap());
     let cfg = e.root.join("disk.toml");
     let mnt = e.root.join("mnt");
-    let write_cfg = |p: &str| kraken_core::disk::DiskConfig { store: store.to_string_lossy().into_owned(), mountpoint: mnt.to_string_lossy().into_owned(), name: "T".into(), port: 11199, profile: p.into(), frontend: "auto".into(), jpeg_xl: false, kext_features: vec![] }.save(&cfg).unwrap();
+    let write_cfg = |p: &str| kraken_core::disk::DiskConfig { store: store.to_string_lossy().into_owned(), mountpoint: mnt.to_string_lossy().into_owned(), name: "T".into(), port: 11199, profile: p.into(), frontend: "auto".into(), jpeg_xl: false, fast_unpack: None, kext_features: vec![] }.save(&cfg).unwrap();
     write_cfg("balanced");
     let port = free_port();
     let log = fs::File::create(e.root.join("server.log")).unwrap();
@@ -352,4 +352,127 @@ fn idle_recompression_runs_only_when_idle() {
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(events(&store, pid).iter().filter(|v| v["event"] == "recompress_done").count(), 1, "repeated without changes");
     assert!(stop(&mut e).success());
+}
+
+/// Control-socket `usage` queries work on cold cache, concurrent callers, `--sort stored`,
+/// `--refresh`, and streaming `--progress` without ever deadlocking.
+#[test]
+fn control_socket_usage_concurrent_and_progress() {
+    let mut e = env("usage");
+    let tree = e.root.join("tree");
+    fs::create_dir_all(tree.join("sub")).unwrap();
+    for i in 0..40 {
+        fs::write(tree.join("sub").join(format!("f{i}.txt")), format!("sample line {i}\n").repeat(200)).unwrap();
+    }
+    let store = e.root.join("store");
+    {
+        let st = Store::create(&store, settings()).unwrap();
+        st.import_tree(&tree, "data", |_| {}).unwrap();
+    }
+    let cfg_path = e.root.join("disk.toml");
+    kraken_core::disk::DiskConfig {
+        store: store.to_string_lossy().into_owned(),
+        mountpoint: e.root.join("mnt").to_string_lossy().into_owned(),
+        name: "T".into(),
+        port: 11218,
+        profile: "balanced".into(),
+        jpeg_xl: false,
+        fast_unpack: None,
+        frontend: "auto".into(),
+        kext_features: vec![],
+    }
+    .save(&cfg_path)
+    .unwrap();
+    let paths = kraken_core::disk::DiskPaths::new(&cfg_path).unwrap();
+    let (_, _) = start(&mut e, &store, &["--tick", "0.5", "--idle-secs", "3600", "--scrub-every", "604800", "--ignore-conditions"]);
+
+    // 4 concurrent cold requests (must coalesce via build_lock without self-deadlock).
+    let mut threads = vec![];
+    for i in 0..4 {
+        let p = paths.clone();
+        let sort = if i % 2 == 0 { Some("logical") } else { Some("stored") };
+        threads.push(std::thread::spawn(move || {
+            let cb = |_stage: &str, _pct: u8| {};
+            kraken_core::disk::usage_with_progress(&p, "/", 3, 24, sort, false, Some(&cb)).unwrap()
+        }));
+    }
+    for t in threads {
+        let v = t.join().unwrap();
+        assert_eq!(v["files"].as_u64(), Some(40), "{v}");
+    }
+    // Explicit refresh with progress streaming must also succeed promptly.
+    let v = kraken_core::disk::usage_with_progress(&paths, "/data", 2, 24, Some("stored"), true, Some(&|_s, _p| {})).unwrap();
+    assert_eq!(v["files"].as_u64(), Some(40), "{v}");
+    assert!(stop(&mut e).success());
+}
+
+/// Control-socket `fast_unpack`, `fast_evict`, and live `set_option("fast_unpack", ...)` work
+/// in NFS mode, publish `fast_unpack` in `status.json`, and clean `<store>/fast-cache` on stop.
+#[test]
+fn control_socket_fast_unpack_and_status() {
+    let mut e = env("fastunpack");
+    let store = e.root.join("store");
+    let ino = {
+        let st = Store::create(&store, settings()).unwrap();
+        let (ino, _) = st.create_file(kraken_core::meta::ROOT_INO, b"asset.bin", 0o644, false).unwrap();
+        let data: Vec<u8> = (0..(300 << 10)).map(|i| (i % 251) as u8).collect();
+        st.write_at(ino, 0, &data).unwrap();
+        let r = st.seal_pass(&SealConfig { seal_after: Duration::ZERO, ..SealConfig::realtime() }).unwrap();
+        assert!(r.failed.is_empty());
+        ino
+    };
+    let (_, _) = start(&mut e, &store, &["--tick", "0.5", "--idle-secs", "3600", "--scrub-every", "604800", "--ignore-conditions"]);
+    // Enabled by default in NFS mode and reported in status.json.
+    let s = status(&store).unwrap();
+    assert_eq!(s["fast_unpack"]["enabled"], true, "{s}");
+    assert_eq!(s["fast_unpack"]["cached_files"], 0);
+
+    // Explicit unpack via control socket.
+    let r = kraken_core::disk::send_control(&store, &serde_json::json!({"cmd": "fast_unpack", "ino": ino})).unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["unpacked"], true, "{r}");
+    assert_eq!(r["fast_unpack"]["cached_files"], 1, "{r}");
+    assert_eq!(r["fast_unpack"]["cached_bytes"], 300 << 10, "{r}");
+
+    // Explicit eviction via control socket.
+    let r = kraken_core::disk::send_control(&store, &serde_json::json!({"cmd": "fast_evict"})).unwrap();
+    assert_eq!(r["evicted_files"], 1, "{r}");
+    assert_eq!(r["fast_unpack"]["cached_files"], 0, "{r}");
+
+    // Disable live via set_option, then re-enable via auto (null).
+    let r = kraken_core::disk::send_control(&store, &serde_json::json!({"cmd": "set_option", "name": "fast_unpack", "value": false})).unwrap();
+    assert_eq!(r["fast_unpack"], false, "{r}");
+    assert!(kraken_core::disk::send_control(&store, &serde_json::json!({"cmd": "fast_unpack", "ino": ino})).is_err());
+    let r = kraken_core::disk::send_control(&store, &serde_json::json!({"cmd": "set_option", "name": "fast_unpack", "value": null})).unwrap();
+    assert_eq!(r["fast_unpack"], true, "{r}");
+    let r = kraken_core::disk::send_control(&store, &serde_json::json!({"cmd": "fast_unpack", "ino": ino})).unwrap();
+    assert_eq!(r["fast_unpack"]["cached_files"], 1, "{r}");
+    assert!(store.join("fast-cache").exists());
+
+    // Shutdown cleans fast-cache completely and finishes promptly.
+    let t0 = Instant::now();
+    assert!(stop(&mut e).success());
+    assert!(t0.elapsed() < Duration::from_secs(5), "shutdown took {:?}", t0.elapsed());
+    assert!(!store.join("fast-cache").exists(), "fast-cache must be cleaned on shutdown");
+}
+
+#[test]
+fn nfsserve_xdr_rejects_oversize_lengths() {
+    use nfsserve::xdr::XDR;
+    use std::io::Cursor;
+
+    let mut bytes = Vec::<u8>::new();
+    let err = bytes.deserialize(&mut Cursor::new(&u32::MAX.to_be_bytes())).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(bytes.is_empty());
+
+    let over_bytes = ((32u32 << 20) + 4).to_be_bytes();
+    let err = bytes.deserialize(&mut Cursor::new(&over_bytes)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    let mut words = Vec::<u32>::new();
+    let over_words = 8_388_609u32.to_be_bytes();
+    let err = words.deserialize(&mut Cursor::new(&over_words)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(words.is_empty());
 }

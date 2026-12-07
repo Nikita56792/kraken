@@ -90,25 +90,47 @@ pub fn link_name(name: &str, is_dir: bool, elsewhere: bool, n: u32) -> String {
 /// `p` absolute, with its folder resolved (symlinks, `..`) and its last component kept.
 fn normalize(p: &Path) -> Result<PathBuf> {
     let abs = std::path::absolute(p).with_context(|| format!("{}", p.display()))?;
+    // Collapse trailing `.` or `..` components cleanly: they always refer to a directory,
+    // never a symlink leaf, so canonicalizing resolves them without breaking symlink leaves.
     match (abs.parent(), abs.file_name()) {
         (Some(parent), Some(name)) => Ok(parent.canonicalize().with_context(|| format!("{}", parent.display()))?.join(name)),
-        _ => Ok(abs),
+        _ if abs == Path::new("/") => Ok(abs),
+        _ => abs.canonicalize().with_context(|| format!("{}", p.display())),
     }
+}
+
+fn is_volume_root(p: &Path) -> bool {
+    if p == Path::new("/") {
+        return true;
+    }
+    matches!(p.parent(), Some(parent) if parent == Path::new("/Volumes") || parent == Path::new("/private/Volumes"))
 }
 
 /// What a link to `chosen` (normalized) points at: an absolute symlink is followed to its target
 /// (again and again while that is an absolute symlink); a relative or dangling one is kept.
 fn follow(chosen: &Path) -> Result<PathBuf> {
     let mut cur = chosen.to_path_buf();
+    let mut visited = std::collections::HashSet::new();
     for _ in 0..40 {
-        if !std::fs::symlink_metadata(&cur).with_context(|| format!("{}", cur.display()))?.file_type().is_symlink() {
+        if !visited.insert(cur.clone()) {
+            bail!("{}: too many levels of symbolic links", chosen.display());
+        }
+        let md = match std::fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            Err(_) if cur != chosen => return Ok(cur),
+            Err(e) => return Err(e).with_context(|| format!("{}", cur.display())),
+        };
+        if !md.file_type().is_symlink() {
             return Ok(cur);
         }
         let to = std::fs::read_link(&cur)?;
         if !to.is_absolute() || std::fs::symlink_metadata(&to).is_err() {
             return Ok(cur);
         }
-        cur = normalize(&to)?;
+        match normalize(&to) {
+            Ok(next) => cur = next,
+            Err(_) => return Ok(cur),
+        }
     }
     bail!("{}: too many levels of symbolic links", chosen.display())
 }
@@ -119,7 +141,13 @@ fn follow(chosen: &Path) -> Result<PathBuf> {
 pub fn create(path: &Path, dir: Option<&Path>) -> Result<Made> {
     std::fs::symlink_metadata(path).with_context(|| format!("{}", path.display()))?;
     let chosen = normalize(path)?;
+    if is_volume_root(&chosen) {
+        bail!("{}: cannot link to a volume root", chosen.display());
+    }
     let target = follow(&chosen)?;
+    if is_volume_root(&target) {
+        bail!("{}: cannot link to a volume root", chosen.display());
+    }
     let base = if dir.is_some() { &target } else { &chosen };
     let Some(name) = base.file_name().map(|n| n.to_string_lossy().into_owned()) else {
         bail!("{}: cannot link to a volume root", chosen.display());
@@ -127,7 +155,7 @@ pub fn create(path: &Path, dir: Option<&Path>) -> Result<Made> {
     let is_dir = std::fs::metadata(&target).map(|m| m.is_dir()).unwrap_or(false);
     let folder = match dir {
         Some(d) => {
-            let d = std::path::absolute(d)?;
+            let d = d.canonicalize().with_context(|| format!("{}", d.display()))?;
             if !std::fs::metadata(&d).map(|m| m.is_dir()).unwrap_or(false) {
                 bail!("{}: not a folder", d.display());
             }

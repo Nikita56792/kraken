@@ -37,6 +37,8 @@ pub const XATTR_REPLACE: i32 = 0x4;
 pub const RESOURCE_FORK: &str = "com.apple.ResourceFork";
 /// XATTR_MAXNAMELEN
 const XATTR_NAME_MAX: usize = 127;
+/// Maximum xattr/resource-fork size (64 MiB): guards against unbounded allocation on bad offsets.
+pub const XATTR_MAX_SIZE: usize = 64 << 20;
 
 /// Engine error → errno (the NFS front-end's mapping, with errno instead of nfsstat3).
 pub fn errno(e: &anyhow::Error) -> i32 {
@@ -58,13 +60,24 @@ fn er<T>(r: anyhow::Result<T>) -> Res<T> {
 }
 
 pub fn to_time(ns: i64) -> SystemTime {
-    if ns >= 0 { UNIX_EPOCH + Duration::from_nanos(ns as u64) } else { UNIX_EPOCH - Duration::from_nanos(ns.unsigned_abs()) }
+    if ns >= 0 {
+        UNIX_EPOCH.checked_add(Duration::from_nanos(ns as u64)).unwrap_or(UNIX_EPOCH)
+    } else {
+        UNIX_EPOCH.checked_sub(Duration::from_nanos(ns.unsigned_abs())).unwrap_or(UNIX_EPOCH)
+    }
 }
 
 pub fn from_time(t: SystemTime) -> i64 {
     match t.duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_nanos() as i64,
-        Err(e) => -(e.duration().as_nanos() as i64),
+        Ok(d) => d.as_nanos().min(i64::MAX as u128) as i64,
+        Err(e) => {
+            let n = e.duration().as_nanos();
+            if n >= (i64::MAX as u128) + 1 {
+                i64::MIN
+            } else {
+                -(n as i64)
+            }
+        }
     }
 }
 
@@ -150,10 +163,16 @@ pub struct KfsCore {
     /// WRITEs to one file are applied one at a time (see the NFS front-end: parallel pwrites
     /// into one APFS file only contend on its vnode lock).
     write_locks: Vec<Mutex<()>>,
+    /// Per-inode serialization for xattr read-modify-write (XATTR_CREATE/REPLACE, resource fork chunks).
+    xattr_locks: Vec<Mutex<()>>,
+    /// Per-inode serialization for orphan link transitions (`unlink`, `rename_moved`, `release`).
+    orphan_locks: Vec<Mutex<()>>,
     /// Open directory handles → listing snapshots (see `dir_stream`).
     dirs: Mutex<HashMap<u64, DirSnaps>>,
     next_fh: AtomicU64,
     opens: Mutex<Opens>,
+    /// Fast-path count of currently orphaned inodes so `attr()` skips locking `opens` when 0.
+    orphan_count: AtomicU64,
     orphan_dir: Mutex<Option<u64>>,
 }
 
@@ -168,9 +187,12 @@ impl KfsCore {
             iosize: AtomicU32::new(blksize),
             on_unlink,
             write_locks: (0..64).map(|_| Mutex::new(())).collect(),
+            xattr_locks: (0..64).map(|_| Mutex::new(())).collect(),
+            orphan_locks: (0..64).map(|_| Mutex::new(())).collect(),
             dirs: Mutex::new(HashMap::new()),
             next_fh: AtomicU64::new(1),
             opens: Mutex::new(Opens::default()),
+            orphan_count: AtomicU64::new(0),
             orphan_dir: Mutex::new(None),
         };
         core.clean_orphans();
@@ -213,6 +235,11 @@ impl KfsCore {
     }
 
     pub fn attr(&self, ino: u64, i: &Inode) -> FileAttr {
+        let nlink = if self.orphan_count.load(Relaxed) > 0 && self.opens.lock().unwrap().orphaned.contains(&ino) {
+            i.nlink.saturating_sub(1)
+        } else {
+            i.nlink
+        };
         FileAttr {
             ino: INodeNo(ino),
             size: i.size,
@@ -223,7 +250,7 @@ impl KfsCore {
             crtime: to_time(i.btime_ns),
             kind: kind_of(i.kind),
             perm: (i.mode & 0o7777) as u16,
-            nlink: i.nlink,
+            nlink,
             uid: i.uid,
             gid: i.gid,
             rdev: 0,
@@ -317,7 +344,11 @@ impl KfsCore {
 
     fn new_snapshot(&self, fh: u64, list: Arc<Vec<DirEnt>>) -> u32 {
         let mut dirs = self.dirs.lock().unwrap();
-        let d = dirs.entry(fh).or_default();
+        // Only track snapshots for handles that are currently open (avoid leaking entries on
+        // unopened or already-released handles).
+        let Some(d) = dirs.get_mut(&fh) else {
+            return 0;
+        };
         // < 2^31: the cookie stays a positive off_t in the kernel.
         let generation = d.next_generation & 0x7fff_ffff;
         d.next_generation = d.next_generation.wrapping_add(1);
@@ -343,16 +374,16 @@ impl KfsCore {
     }
 
     pub fn statfs(&self) -> Res<StatFs> {
-        // Like the NFS front-end's FSSTAT: "used" = logical bytes the volume holds, "free" = real
-        // free space of the APFS volume that backs the store.
-        let s = er(self.store.stats_cached())?;
+        // Like the NFS front-end's FSSTAT: O(1) logical bytes + inodes via `statfs_fast()`,
+        // and real free space of the APFS volume that backs the store.
+        let (logical_bytes, inodes) = self.store.statfs_fast();
         let free = crate::free_space(&self.store.root);
         const BS: u64 = 4096;
         Ok(StatFs {
-            blocks: (s.logical_bytes + free) / BS,
+            blocks: logical_bytes.saturating_add(free) / BS,
             bfree: free / BS,
             bavail: free / BS,
-            files: s.inodes + free / BS,
+            files: inodes.saturating_add(free / BS),
             ffree: free / BS,
             // bsize becomes f_iosize (preferred transfer size), frsize f_bsize (block unit).
             bsize: self.iosize.load(Relaxed),
@@ -387,11 +418,20 @@ impl KfsCore {
     // ------------------------------------------------------------------ namespace (mutations)
 
     pub fn setattr(&self, ino: u64, c: Changes) -> Res<Inode> {
-        self.mutated();
         let a = SetAttr { size: c.size, mode: c.mode, uid: c.uid, gid: c.gid, mtime_ns: c.mtime_ns, atime_ns: c.atime_ns, flags: c.flags, btime_ns: c.crtime_ns };
-        if a == SetAttr::default() {
-            return er(self.store.stat(ino)); // chgtime / bkuptime / ctime only
+        if a == SetAttr::default()
+            || (a.atime_ns.is_some()
+                && a.size.is_none()
+                && a.mode.is_none()
+                && a.uid.is_none()
+                && a.gid.is_none()
+                && a.mtime_ns.is_none()
+                && a.flags.is_none()
+                && a.btime_ns.is_none())
+        {
+            return er(self.store.stat(ino)); // chgtime / bkuptime / ctime / atime-only
         }
+        self.mutated();
         // A size change is serialized with this file's WRITEs (the same per-inode lock), so a
         // page-out of pre-truncate data that the kernel sent just before cannot be applied after
         // the truncate and re-extend the file (the kext also pushes dirty pages first).
@@ -444,6 +484,10 @@ impl KfsCore {
         if si.kind != Kind::Dir {
             return self.clone_one(src, &si, parent, name, attr);
         }
+        // The volume root cannot be cloned into anywhere inside itself (would recurse infinitely).
+        if src == ROOT_INO {
+            return Err(libc::EINVAL);
+        }
         // Not into itself (the walk would meet the clone).
         let mut d = parent;
         while d != ROOT_INO && d != 0 {
@@ -475,7 +519,10 @@ impl KfsCore {
         if !may(di, 5) {
             return Err(libc::EACCES);
         }
-        for (_, c) in er(self.store.read_dir(dir))? {
+        for (n, c) in er(self.store.read_dir(dir))? {
+            if is_orphans(dir, &n) {
+                continue;
+            }
             let ci = er(self.store.stat(c))?;
             match ci.kind {
                 Kind::Dir => self.clone_readable(caller, c, &ci)?,
@@ -513,10 +560,11 @@ impl KfsCore {
         }
         let (ino, _) = er(self.store.create_file(parent, name, si.mode & 0o7777, true))?;
         let copied = (|| -> Res<Inode> {
-            let mut buf = vec![0u8; 8 << 20];
+            let buf_len = si.size.min(8 << 20).max(4096) as usize;
+            let mut buf = vec![0u8; buf_len];
             let mut off = 0u64;
             while off < si.size {
-                let n = er(self.store.read_at(src, off, &mut buf[..(si.size - off).min(8 << 20) as usize]))?;
+                let n = er(self.store.read_at(src, off, &mut buf[..(si.size - off).min(buf_len as u64) as usize]))?;
                 if n == 0 {
                     break;
                 }
@@ -571,16 +619,52 @@ impl KfsCore {
 
     /// Before `ino` loses a name: if it is an open file, give it a name in the orphan directory
     /// so that it (and its data) outlive the unlink until the last release — as on a local
-    /// disk. Idempotent per inode.
-    fn keep_if_open(&self, ino: u64) -> Res<()> {
-        let mut o = self.opens.lock().unwrap();
-        if o.count.get(&ino).copied().unwrap_or(0) == 0 || o.orphaned.contains(&ino) {
-            return Ok(());
+    /// disk. Returns `true` if this call created the orphan link (so the caller can roll it back
+    /// if the subsequent unlink/rename fails).
+    fn keep_if_open(&self, ino: u64) -> Res<bool> {
+        {
+            let o = self.opens.lock().unwrap();
+            if o.count.get(&ino).copied().unwrap_or(0) == 0 || o.orphaned.contains(&ino) {
+                return Ok(false);
+            }
         }
         let dir = self.orphan_dir()?;
-        er(self.store.link(ino, dir, ino.to_string().as_bytes()))?;
-        o.orphaned.insert(ino);
-        Ok(())
+        let name = ino.to_string();
+        let linked = match self.store.link(ino, dir, name.as_bytes()) {
+            Ok(_) => true,
+            Err(e) if FsError::of(&e) == Some(FsError::Exists) => false,
+            Err(e) => return Err(errno(&e)),
+        };
+        let mut o = self.opens.lock().unwrap();
+        if o.count.get(&ino).copied().unwrap_or(0) == 0 {
+            drop(o);
+            if linked {
+                let _ = self.store.unlink(dir, name.as_bytes());
+            }
+            return Ok(false);
+        }
+        if !o.orphaned.insert(ino) {
+            return Ok(false);
+        }
+        self.orphan_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(linked)
+    }
+
+    /// Rolls back an orphan link added by `keep_if_open` when the subsequent unlink/rename failed.
+    /// Caller must hold `self.orphan_locks[(ino % 64) as usize]`.
+    fn undo_orphan(&self, ino: u64) {
+        if !self.store.stat(ino).is_ok_and(|i| i.nlink > 1) {
+            // The orphan entry is the only remaining link of a still-open file: keep it
+            // orphaned so `release` cleans it up once closed.
+            return;
+        }
+        let remove = self.opens.lock().unwrap().orphaned.remove(&ino);
+        if remove {
+            self.orphan_count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(dir) = self.orphan_dir() {
+                let _ = self.store.unlink(dir, ino.to_string().as_bytes());
+            }
+        }
     }
 
     /// The name went away: its data changed as far as readers of other names are concerned.
@@ -595,15 +679,38 @@ impl KfsCore {
             return Err(libc::ENOENT);
         }
         self.mutated();
-        let ino = er(self.store.lookup_child(parent, name))?.ok_or(libc::ENOENT)?;
-        let i = er(self.store.stat(ino))?;
-        if i.kind == Kind::File {
-            self.keep_if_open(ino)?;
+        for _ in 0..16 {
+            let ino = er(self.store.lookup_child(parent, name))?.ok_or(libc::ENOENT)?;
+            let i = match er(self.store.stat(ino)) {
+                Ok(i) => i,
+                Err(libc::ENOENT) => continue,
+                Err(e) => return Err(e),
+            };
+            if i.kind != Kind::File {
+                er(self.store.unlink(parent, name))?;
+                self.forget_data(ino);
+                (self.on_unlink)();
+                return Ok(());
+            }
+            let _orphan_guard = self.orphan_locks[(ino % 64) as usize].lock().unwrap();
+            match er(self.store.lookup_child(parent, name))? {
+                Some(cur) if cur == ino => {}
+                Some(_) => continue,
+                None => return Err(libc::ENOENT),
+            }
+            let orphaned = self.keep_if_open(ino)?;
+            if let Err(e) = er(self.store.unlink(parent, name)) {
+                if orphaned {
+                    self.undo_orphan(ino);
+                }
+                return Err(e);
+            }
+            self.forget_data(ino);
+            drop(_orphan_guard);
+            (self.on_unlink)();
+            return Ok(());
         }
-        er(self.store.unlink(parent, name))?;
-        (self.on_unlink)();
-        self.forget_data(ino);
-        Ok(())
+        Err(libc::EAGAIN)
     }
 
     pub fn rmdir(&self, parent: u64, name: &[u8]) -> Res<()> {
@@ -644,19 +751,46 @@ impl KfsCore {
         if flags & RENAME_EXCL != 0 {
             return er(self.store.rename_excl_moved(parent, name, newparent, newname));
         }
-        let src = er(self.store.lookup_child(parent, name))?.ok_or(libc::ENOENT)?;
-        let dst = er(self.store.lookup_child(newparent, newname))?.filter(|d| *d != src);
-        if let Some(d) = dst {
-            if er(self.store.stat(d))?.kind == Kind::File {
-                self.keep_if_open(d)?;
+        for _ in 0..16 {
+            let src = er(self.store.lookup_child(parent, name))?.ok_or(libc::ENOENT)?;
+            let dst = er(self.store.lookup_child(newparent, newname))?.filter(|d| *d != src);
+            let mut _orphan_guard = None;
+            let mut orphaned = None;
+            if let Some(d) = dst {
+                match er(self.store.stat(d)) {
+                    Ok(di) if di.kind == Kind::File => {
+                        _orphan_guard = Some(self.orphan_locks[(d % 64) as usize].lock().unwrap());
+                        if er(self.store.lookup_child(newparent, newname))? != Some(d) {
+                            continue;
+                        }
+                        if self.keep_if_open(d)? {
+                            orphaned = Some(d);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(libc::ENOENT) => continue,
+                    Err(e) => return Err(e),
+                }
             }
+            let moved = match er(self.store.rename_moved(parent, name, newparent, newname)) {
+                Ok(m) => m,
+                Err(e) => {
+                    if let Some(d) = orphaned {
+                        self.undo_orphan(d);
+                    }
+                    return Err(e);
+                }
+            };
+            if let Some(d) = dst {
+                self.forget_data(d);
+            }
+            drop(_orphan_guard);
+            if dst.is_some() {
+                (self.on_unlink)();
+            }
+            return Ok(moved);
         }
-        let moved = er(self.store.rename_moved(parent, name, newparent, newname))?;
-        if let Some(d) = dst {
-            (self.on_unlink)();
-            self.forget_data(d);
-        }
-        Ok(moved)
+        Err(libc::EAGAIN)
     }
 
     // ------------------------------------------------------------------ files
@@ -668,6 +802,7 @@ impl KfsCore {
 
     pub fn open(&self, ino: u64) -> Res<u64> {
         self.activity.touch();
+        let _orphan_guard = self.orphan_locks[(ino % 64) as usize].lock().unwrap();
         if er(self.store.stat(ino))?.kind == Kind::Dir {
             return Err(libc::EISDIR);
         }
@@ -679,11 +814,79 @@ impl KfsCore {
         self.check_new_name(parent, name)?;
         self.mutated();
         let (ino, mut i) = er(self.store.create_file(parent, name, mode & 0o7777, flags & libc::O_EXCL != 0))?;
-        if flags & libc::O_TRUNC != 0 && i.size > 0 {
-            i = er(self.store.setattr(ino, SetAttr { size: Some(0), ..Default::default() }))?;
-            self.prefetch.invalidate(ino);
+        if flags & libc::O_TRUNC != 0 {
+            let _serial = self.write_locks[(ino % 64) as usize].lock().unwrap();
+            i = er(self.store.stat(ino))?;
+            if i.size > 0 {
+                i = er(self.store.setattr(ino, SetAttr { size: Some(0), ..Default::default() }))?;
+                self.prefetch.invalidate(ino);
+            }
         }
+        let _orphan_guard = self.orphan_locks[(ino % 64) as usize].lock().unwrap();
         Ok((ino, i, self.opened(ino)))
+    }
+
+    /// `create` propagating the caller's `(uid, gid)` when a new file is created by another user
+    /// or group under `allow_other` (existing files keep their owner).
+    pub fn create_for(&self, parent: u64, name: &[u8], mode: u32, flags: i32, uid: u32, gid: u32) -> Res<(u64, Inode, u64)> {
+        let (daemon_uid, daemon_gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        if uid == daemon_uid && gid == daemon_gid {
+            return self.create(parent, name, mode, flags);
+        }
+        self.check_new_name(parent, name)?;
+        self.mutated();
+        for _ in 0..16 {
+            match self.store.create_file(parent, name, mode & 0o7777, true) {
+                Ok((ino, mut i)) => {
+                    if i.uid != uid || i.gid != gid {
+                        match er(self.store.setattr(ino, SetAttr { uid: Some(uid), gid: Some(gid), ..Default::default() })) {
+                            Ok(updated) => i = updated,
+                            Err(e) => {
+                                if self.store.lookup_child(parent, name).ok().flatten() == Some(ino) {
+                                    let _ = self.store.unlink(parent, name);
+                                }
+                                return Err(e);
+                            }
+                        }
+                    }
+                    let _orphan_guard = self.orphan_locks[(ino % 64) as usize].lock().unwrap();
+                    return Ok((ino, i, self.opened(ino)));
+                }
+                Err(e) if FsError::of(&e) == Some(FsError::Exists) && flags & libc::O_EXCL == 0 => {
+                    let Some(ino) = er(self.store.lookup_child(parent, name))? else {
+                        continue;
+                    };
+                    let mut i = match er(self.store.stat(ino)) {
+                        Ok(i) => i,
+                        Err(libc::ENOENT) => continue,
+                        Err(err) => return Err(err),
+                    };
+                    if i.kind == Kind::Dir {
+                        return Err(libc::EISDIR);
+                    }
+                    if flags & libc::O_TRUNC != 0 {
+                        let _serial = self.write_locks[(ino % 64) as usize].lock().unwrap();
+                        i = match er(self.store.stat(ino)) {
+                            Ok(i) => i,
+                            Err(libc::ENOENT) => continue,
+                            Err(err) => return Err(err),
+                        };
+                        if i.size > 0 {
+                            i = er(self.store.setattr(ino, SetAttr { size: Some(0), ..Default::default() }))?;
+                            self.prefetch.invalidate(ino);
+                        }
+                    }
+                    let fh = match self.open(ino) {
+                        Ok(fh) => fh,
+                        Err(libc::ENOENT) => continue,
+                        Err(err) => return Err(err),
+                    };
+                    return Ok((ino, i, fh));
+                }
+                Err(e) => return Err(errno(&e)),
+            }
+        }
+        self.create(parent, name, mode, flags)
     }
 
     /// Last close of one open: a file opened for writing goes to the real-time ingest now; the
@@ -693,6 +896,7 @@ impl KfsCore {
             // (Also finishes a file staged in the ring at once.)
             self.store.notify_release(ino);
         }
+        let _orphan_guard = self.orphan_locks[(ino % 64) as usize].lock().unwrap();
         let orphan = {
             let mut o = self.opens.lock().unwrap();
             let last = match o.count.get_mut(&ino) {
@@ -709,10 +913,11 @@ impl KfsCore {
             last && o.orphaned.remove(&ino)
         };
         if orphan {
-            if let Ok(dir) = self.orphan_dir() {
-                if self.store.unlink(dir, ino.to_string().as_bytes()).is_ok() {
-                    (self.on_unlink)();
-                }
+            self.orphan_count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            let unlinked = self.orphan_dir().ok().is_some_and(|dir| self.store.unlink(dir, ino.to_string().as_bytes()).is_ok());
+            drop(_orphan_guard);
+            if unlinked {
+                (self.on_unlink)();
             }
             self.prefetch.invalidate(ino);
         }
@@ -722,11 +927,16 @@ impl KfsCore {
     /// supervisor (`kraken_core::disk::VOLNAME_PENDING`), which updates the config. The kext
     /// shows the new name as soon as this returns Ok.
     pub fn set_volname(&self, name: &[u8]) -> Res<()> {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let name = std::str::from_utf8(name).map_err(|_| libc::EINVAL)?;
         kraken_core::disk::validate_name(name).map_err(|_| libc::EINVAL)?;
         let path = self.store.root.join(kraken_core::disk::VOLNAME_PENDING);
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, name).and_then(|_| std::fs::rename(&tmp, &path)).map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
+        let seq = TMP_SEQ.fetch_add(1, Relaxed);
+        let tmp = self.store.root.join(format!("{}.{}.{seq}.tmp", kraken_core::disk::VOLNAME_PENDING, std::process::id()));
+        if let Err(e) = std::fs::write(&tmp, name).and_then(|_| std::fs::rename(&tmp, &path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.raw_os_error().unwrap_or(libc::EIO));
+        }
         eprintln!("kraken-nfs: volume renamed to {name:?} (Finder)");
         Ok(())
     }
@@ -809,6 +1019,31 @@ impl KfsCore {
         Ok(Data::Owned(buf))
     }
 
+    /// Runs a small, uncontended write inline on the session thread ONLY when the file is already
+    /// hot (non-COW) or ring-staged; returns `None` if the file is sealed/COW (offloading
+    /// decompression / `ensure_hot` / `cow_range` / `F_BARRIERFSYNC` to the worker pool), if the
+    /// per-inode write lock is held, a durable metadata commit is in progress, or the write is
+    /// large enough to risk stalling the session thread.
+    pub fn try_write_inline(&self, ino: u64, offset: u64, data: &[u8]) -> Option<Res<u32>> {
+        const INLINE_WRITE_MAX: usize = 128 << 10;
+        if data.len() > INLINE_WRITE_MAX || self.store.metadata_commit_in_progress() {
+            return None;
+        }
+        if !self.store.ring_attached(ino) {
+            let i = self.store.stat(ino).ok()?;
+            if !i.hot || i.cow || i.media {
+                return None;
+            }
+        }
+        let _serial = self.write_locks[(ino % 64) as usize].try_lock().ok()?;
+        self.stats.writes.fetch_add(1, Relaxed);
+        self.stats.write_bytes.fetch_add(data.len() as u64, Relaxed);
+        self.activity.touch();
+        let r = er(self.store.write_at(ino, offset, data));
+        self.prefetch.invalidate(ino);
+        Some(r.map(|_| data.len() as u32))
+    }
+
     pub fn write(&self, ino: u64, offset: u64, data: &[u8]) -> Res<u32> {
         self.stats.writes.fetch_add(1, Relaxed);
         self.stats.write_bytes.fetch_add(data.len() as u64, Relaxed);
@@ -833,7 +1068,7 @@ impl KfsCore {
     }
 
     fn xattr_value(&self, ino: u64, name: &str) -> Res<Option<Vec<u8>>> {
-        Ok(er(self.store.xattrs(ino))?.into_iter().find(|(n, _)| n == name).map(|(_, v)| v))
+        er(self.store.get_xattr(ino, name))
     }
 
     /// getxattr(2): `size` 0 probes the size; a too small buffer is ERANGE. `position` is an
@@ -871,7 +1106,12 @@ impl KfsCore {
         if position != 0 && name != RESOURCE_FORK {
             return Err(libc::EINVAL);
         }
+        let end = (position as usize).checked_add(value.len()).ok_or(libc::EFBIG)?;
+        if end > XATTR_MAX_SIZE {
+            return Err(libc::EFBIG);
+        }
         self.mutated();
+        let _serial = self.xattr_locks[(ino % 64) as usize].lock().unwrap();
         let old = if flags & (XATTR_CREATE | XATTR_REPLACE) != 0 || position != 0 { self.xattr_value(ino, name)? } else { None };
         if flags & XATTR_CREATE != 0 && old.is_some() {
             return Err(libc::EEXIST);
@@ -881,7 +1121,7 @@ impl KfsCore {
         }
         if position != 0 {
             let mut v = old.unwrap_or_default();
-            let (pos, end) = (position as usize, position as usize + value.len());
+            let pos = position as usize;
             if v.len() < end {
                 v.resize(end, 0);
             }
@@ -911,6 +1151,7 @@ impl KfsCore {
         self.stats.xattr_ops.fetch_add(1, Relaxed);
         let name = Self::xattr_name(name)?;
         self.mutated();
+        let _serial = self.xattr_locks[(ino % 64) as usize].lock().unwrap();
         er(self.store.remove_xattr(ino, name))
     }
 

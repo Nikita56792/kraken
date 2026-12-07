@@ -39,6 +39,25 @@ enum {
 #define FN_NO_AUTO_NOTIFY    0x00000020
 /* KrakenFS (build 11): fuse_vget_i() of the node a FUSE_MKDIR just made (never stored in flag). */
 #define FN_KFS_NEWDIR        0x00000040
+/* KrakenFS (build 12): fuse_vget_i() of a brand-new node with no xattrs (never stored in flag). */
+#define FN_KFS_NEWNODE       0x00000080
+
+/*
+ * KrakenFS (build 12): per-vnode negative cache bitmask for hot macOS xattrs
+ * that return ENOATTR on >99% of lookups (com.apple.macl, FinderInfo,
+ * quarantine, ResourceFork, decmpfs). Cleared on setxattr, removexattr,
+ * fuse_invalidate_attr(), and reclaim. Protected by the mount's biglock.
+ */
+#define KFS_XATTR_BIT_MACL          (1U << 0)
+#define KFS_XATTR_BIT_FINDERINFO    (1U << 1)
+#define KFS_XATTR_BIT_QUARANTINE    (1U << 2)
+#define KFS_XATTR_BIT_RESOURCEFORK  (1U << 3)
+#define KFS_XATTR_BIT_DECMPFS       (1U << 4)
+#define KFS_XATTR_ALL_HOT           (KFS_XATTR_BIT_MACL | \
+                                     KFS_XATTR_BIT_FINDERINFO | \
+                                     KFS_XATTR_BIT_QUARANTINE | \
+                                     KFS_XATTR_BIT_RESOURCEFORK | \
+                                     KFS_XATTR_BIT_DECMPFS)
 
 #define C_NEED_RVNODE_PUT    0x000000001
 #define C_NEED_DVNODE_PUT    0x000000002
@@ -153,6 +172,12 @@ struct fuse_vnode_data {
     UInt32            prov_len;
     char              prov_val[32];
 
+    /* KrakenFS (build 12): per-vnode negative cache for hot macOS xattrs (bounded by attr_valid). */
+    uint16_t          absent_xattrs;
+    uint16_t          absent_xattrs_pad;
+    uint32_t          xattr_gen;
+    struct timespec   xattr_valid;
+
     /** locking **/
 
     lck_mtx_t *createlock;
@@ -251,6 +276,9 @@ fuse_invalidate_attr(vnode_t vp)
         bzero(&fvd->attr_valid, sizeof(struct timespec));
         bzero(&fvd->attr_valid_id, sizeof(struct timespec));
         fvd->c_flag &= ~C_XTIMES_VALID;
+        fvd->absent_xattrs = 0;
+        fvd->xattr_gen++;
+        bzero(&fvd->xattr_valid, sizeof(struct timespec));
         fuse_attr_gen_bump(fvd); /* KrakenFS (build 11) */
     }
 }

@@ -39,7 +39,7 @@ pub struct ScanItem {
 }
 
 fn home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+    crate::service::home_dir().unwrap_or_default()
 }
 
 fn kids(p: &Path) -> Vec<PathBuf> {
@@ -89,7 +89,12 @@ pub fn candidates(disk_mountpoint: Option<&Path>, roots: &[PathBuf]) -> (Vec<Pat
             add(&h.join(sub), &mut out);
         }
     }
-    let skip: Vec<PathBuf> = [disk_mountpoint.map(Path::to_path_buf), Some(h.join("Library/Kraken")), Some(h.join(".Trash"))].into_iter().flatten().collect();
+    let skip: Vec<PathBuf> = [
+        disk_mountpoint.map(Path::to_path_buf),
+        Some(h.join("Library/Kraken")),
+        Some(h.join("Library/Application Support/Kraken")),
+        Some(h.join(".Trash")),
+    ].into_iter().flatten().collect();
     out.retain(|p| {
         let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         n != ".DS_Store" && n != ".localized" && !VOLUME_SYSTEM.contains(&n.as_str()) && !n.starts_with("._") && !skip.iter().any(|s| p.starts_with(s)) && std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink()) && local(p)
@@ -101,35 +106,86 @@ pub fn candidates(disk_mountpoint: Option<&Path>, roots: &[PathBuf]) -> (Vec<Pat
 
 /// Size of a tree: logical bytes, bytes allocated on the SSD now (less for sparse images like
 /// Docker.raw, clones, files kept only in iCloud), file count. Symlinks are not followed, other
-/// volumes mounted inside are not entered, unreadable parts are skipped.
+/// volumes mounted inside are not entered, hard links are deduplicated by `(dev, ino)`,
+/// unreadable parts are skipped.
 pub fn measure(p: &Path) -> (u64, u64, u64) {
-    use std::os::unix::fs::MetadataExt;
-    match std::fs::symlink_metadata(p) {
-        Ok(md) => tree_size(p, md.dev()),
-        Err(_) => (0, 0, 0),
-    }
+    let (bytes, on_ssd, files, _) = walk_measure(p, false);
+    (bytes, on_ssd, files)
 }
 
-fn tree_size(p: &Path, dev: u64) -> (u64, u64, u64) {
+fn walk_measure(p: &Path, collect_files: bool) -> (u64, u64, u64, Vec<(PathBuf, u64)>) {
     use std::os::unix::fs::MetadataExt;
-    let Ok(md) = std::fs::symlink_metadata(p) else { return (0, 0, 0) };
+    let Ok(md) = std::fs::symlink_metadata(p) else { return (0, 0, 0, vec![]) };
+    let seen = std::sync::Mutex::new(HashSet::<(u64, u64)>::new());
+    let (bytes, on_ssd, files, mut entries) = tree_size(p, md.dev(), &seen, collect_files);
+    if collect_files {
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    (bytes, on_ssd, files, entries)
+}
+
+fn tree_size(
+    p: &Path,
+    dev: u64,
+    seen: &std::sync::Mutex<HashSet<(u64, u64)>>,
+    collect_files: bool,
+) -> (u64, u64, u64, Vec<(PathBuf, u64)>) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(md) = std::fs::symlink_metadata(p) else { return (0, 0, 0, vec![]) };
     if md.dev() != dev {
-        return (0, 0, 0);
+        return (0, 0, 0, vec![]);
     }
     if md.is_file() {
-        return (md.len(), md.blocks() * 512, 1);
+        if md.nlink() > 1 && !seen.lock().unwrap().insert((md.dev(), md.ino())) {
+            return (0, 0, 0, vec![]);
+        }
+        let on_ssd = md.blocks() * 512;
+        let is_dataless = dataless(&md);
+        if is_dataless && on_ssd == 0 {
+            return (0, 0, 1, vec![]);
+        }
+        let entries = if collect_files && md.len() > 0 && !is_dataless {
+            vec![(p.to_path_buf(), md.len())]
+        } else {
+            vec![]
+        };
+        return (md.len(), on_ssd, 1, entries);
     }
     if !md.is_dir() {
-        return (0, 0, 0);
+        return (0, 0, 0, vec![]);
     }
-    kids(p).par_iter().map(|c| tree_size(c, dev)).reduce(|| (0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2))
+    kids(p)
+        .par_iter()
+        .map(|c| tree_size(c, dev, seen, collect_files))
+        .reduce(
+            || (0, 0, 0, vec![]),
+            |mut a, mut b| {
+                a.0 += b.0;
+                a.1 += b.1;
+                a.2 += b.2;
+                if collect_files {
+                    if a.3.len() < b.3.len() {
+                        std::mem::swap(&mut a.3, &mut b.3);
+                    }
+                    a.3.append(&mut b.3);
+                }
+                a
+            },
+        )
 }
 
-/// On a local volume (not NFS — every Kraken Disk —, SMB, …).
+/// On a local volume (not NFS, SMB, or krakenfs — never scan a Kraken Disk itself).
 fn local(p: &Path) -> bool {
     let Ok(c) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) else { return false };
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    unsafe { libc::statfs(c.as_ptr(), &mut st) == 0 && st.f_flags & libc::MNT_LOCAL as u32 != 0 }
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return false;
+    }
+    if st.f_flags & libc::MNT_LOCAL as u32 == 0 {
+        return false;
+    }
+    let fstype = unsafe { std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()) }.to_string_lossy();
+    fstype != crate::disk::KFS_FSTYPE
 }
 
 /// A file whose data is only in the cloud (iCloud Drive "optimised storage"): reading it would
@@ -139,32 +195,13 @@ fn dataless(md: &std::fs::Metadata) -> bool {
     md.st_flags() & 0x4000_0000 != 0
 }
 
-fn walk_sorted(p: &Path, dev: u64, out: &mut Vec<(PathBuf, u64)>) {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(md) = std::fs::symlink_metadata(p) else { return };
-    if md.dev() != dev {
-        return;
-    }
-    if md.is_file() {
-        if md.len() > 0 && !dataless(&md) {
-            out.push((p.to_path_buf(), md.len()));
-        }
-    } else if md.is_dir() {
-        let mut k = kids(p);
-        k.sort();
-        for c in k {
-            walk_sorted(&c, dev, out);
-        }
-    }
-}
-
 /// Estimated compression ratio and incompressible share of a tree (see the module doc).
 pub fn estimate(p: &Path, points: usize) -> (f64, f64) {
-    use std::os::unix::fs::MetadataExt;
-    let mut files = vec![];
-    if let Ok(md) = std::fs::symlink_metadata(p) {
-        walk_sorted(p, md.dev(), &mut files);
-    }
+    let (_, _, _, files) = walk_measure(p, true);
+    estimate_entries(&files, points)
+}
+
+fn estimate_entries(files: &[(PathBuf, u64)], points: usize) -> (f64, f64) {
     let total: u64 = files.iter().map(|f| f.1).sum();
     if total == 0 {
         return (1.0, 0.0);
@@ -187,7 +224,8 @@ pub fn estimate(p: &Path, points: usize) -> (f64, f64) {
         .filter_map(|&(fi, off)| {
             let (path, size) = &files[fi];
             let (start, len) = if *size <= BLOCK { (0, *size) } else { ((off / 4096 * 4096).min(size - BLOCK), BLOCK) };
-            let mut f = std::fs::File::open(path).ok()?;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path).ok()?;
             f.seek(SeekFrom::Start(start)).ok()?;
             let mut buf = vec![0u8; len as usize];
             f.read_exact(&mut buf).ok()?;
@@ -198,18 +236,21 @@ pub fn estimate(p: &Path, points: usize) -> (f64, f64) {
     if sampled == 0 {
         return (1.0, 0.0);
     }
-    let chunks: Vec<&[u8]> = samples
-        .iter()
-        .flat_map(|s| {
-            if s.len() <= 4096 {
+    let hashed_chunks: Vec<([u8; 32], &[u8])> = samples
+        .par_iter()
+        .flat_map_iter(|s| {
+            let parts: Vec<&[u8]> = if s.len() <= 4096 {
                 vec![&s[..]]
             } else {
-                fastcdc::v2020::FastCDC::new(s, 16 << 10, 64 << 10, 256 << 10).map(|c| &s[c.offset..c.offset + c.length]).collect::<Vec<_>>()
-            }
+                fastcdc::v2020::FastCDC::new(s, 16 << 10, 64 << 10, 256 << 10)
+                    .map(|c| &s[c.offset..c.offset + c.length])
+                    .collect()
+            };
+            parts.into_iter().map(|c| (*blake3::hash(c).as_bytes(), c))
         })
         .collect();
-    let mut seen = HashSet::new();
-    let unique: Vec<&[u8]> = chunks.into_iter().filter(|c| seen.insert(*blake3::hash(c).as_bytes())).collect();
+    let mut seen = HashSet::with_capacity(hashed_chunks.len());
+    let unique: Vec<&[u8]> = hashed_chunks.into_iter().filter(|(h, _)| seen.insert(*h)).map(|(_, c)| c).collect();
     let (stored, raw): (u64, u64) = unique
         .par_iter()
         .map(|c| {
@@ -223,6 +264,14 @@ pub fn estimate(p: &Path, points: usize) -> (f64, f64) {
 fn writable(p: &Path) -> bool {
     let Ok(c) = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()) else { return false };
     unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+}
+
+fn writable_or_owned(p: &Path) -> bool {
+    if writable(p) {
+        return true;
+    }
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(p).is_ok_and(|md| md.uid() == unsafe { libc::geteuid() })
 }
 
 /// Whether moving `p` onto the disk (and linking it back) is safe, and why.
@@ -241,13 +290,23 @@ pub fn verdict(p: &Path, ratio: f64) -> (&'static str, String) {
     if lower.ends_with(".photoslibrary") || lower.ends_with(".musiclibrary") || lower.ends_with(".tvlibrary") {
         return ("not-movable", "Photos / Music library: must stay on a local APFS volume".into());
     }
-    if p.parent().is_some_and(|d| !writable(d)) || !writable(p) {
+    if p.parent().is_some_and(|d| !writable_or_owned(d)) || !writable_or_owned(p) {
         return ("not-movable", "installed by an administrator: moving it needs admin rights".into());
+    }
+    let item_flags = std::fs::symlink_metadata(p).ok().map(|md| {
+        use std::os::macos::fs::MetadataExt;
+        md.st_flags()
+    }).unwrap_or(0);
+    if item_flags & (libc::SF_IMMUTABLE | libc::SF_APPEND) != 0 {
+        return ("not-movable", "locked by the system (immutable flag)".into());
     }
     if ratio < 1.12 {
         return ("no-gain", "already compressed (video, audio, archives, game packs): nothing to gain".into());
     }
-    let is_app = n.ends_with(".app");
+    if item_flags & (libc::UF_IMMUTABLE | libc::UF_APPEND) != 0 {
+        return ("caution", "locked in Finder (Get Info ▸ Locked)".into());
+    }
+    let is_app = lower.ends_with(".app");
     if p.starts_with("/Applications") || under("Applications") {
         if p.join("Contents/_MASReceipt").exists() {
             return ("caution", "App Store app: updates expect it in /Applications".into());
@@ -289,17 +348,17 @@ pub fn scan_roots(min_bytes: u64, disk_mountpoint: Option<&Path>, roots: &[PathB
     let items: Vec<ScanItem> = cands
         .par_iter()
         .filter_map(|p| {
-            let (bytes, on_ssd, files) = measure(p);
+            let (bytes, on_ssd, files, entries) = walk_measure(p, true);
             let tick = || on_progress(done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, total, p);
             if on_ssd < min_bytes {
                 tick();
                 return None;
             }
             let points = ((on_ssd / 200_000_000) as usize).clamp(96, 320);
-            let (ratio, raw_share) = estimate(p, points);
+            let (ratio, raw_share) = estimate_entries(&entries, points);
             let (verdict, reason) = verdict(p, ratio);
             let md = std::fs::symlink_metadata(p).ok();
-            let kind = if p.extension().is_some_and(|e| e == "app") { "app" } else if md.is_some_and(|m| m.is_file()) { "file" } else { "folder" };
+            let kind = if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")) { "app" } else if md.is_some_and(|m| m.is_file()) { "file" } else { "folder" };
             let item = ScanItem {
                 path: p.to_string_lossy().into_owned(),
                 kind,

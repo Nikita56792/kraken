@@ -35,7 +35,7 @@ use std::io::{BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::{Acquire, Release, SeqCst}};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -305,7 +305,10 @@ pub fn evict_from_page_cache(path: &Path) -> Result<()> {
 #[derive(Default)]
 struct ParityQueue {
     todo: VecDeque<u32>,
-    running: usize,
+    /// Segment id currently being built by `parity_worker`, if any.
+    active: Option<u32>,
+    /// Segments retired by compaction: skipped if queued and cleaned up if retired mid-build.
+    retired: std::collections::HashSet<u32>,
     errors: Vec<String>,
 }
 
@@ -317,9 +320,13 @@ struct ParityWork {
 
 pub struct Segments {
     dir: PathBuf,
-    /// Cached read handles by segment id, and the ids retired by compaction (never cached again:
-    /// a handle opened just before the unlink serves its one read and is dropped).
-    readers: RwLock<(Vec<Option<Arc<File>>>, std::collections::HashSet<u32>)>,
+    /// Cached read handles (plus immutable length once sealed) by segment id, and the ids retired
+    /// by compaction (never cached again: a handle opened just before the unlink serves its one
+    /// read and is dropped).
+    readers: RwLock<(Vec<Option<(Arc<File>, Option<u64>)>>, std::collections::HashSet<u32>)>,
+    /// Lowest segment id that may still be open/mutable; every segment id `< open_id` is sealed
+    /// and its file length is immutable (cached in `readers` to skip per-`read_span` fstat).
+    open_id: AtomicU32,
     writer: Mutex<Option<Writer>>,
     next_id: Mutex<u32>,
     direct_io: bool,
@@ -349,7 +356,10 @@ fn parity_worker(dir: PathBuf, par_dir: PathBuf, cfg: Arc<Mutex<ParityConfig>>, 
                     return;
                 }
                 if let Some(sid) = q.todo.pop_front() {
-                    q.running += 1;
+                    if q.retired.contains(&sid) {
+                        continue;
+                    }
+                    q.active = Some(sid);
                     break sid;
                 }
                 q = w.cv.wait(q).unwrap();
@@ -358,10 +368,16 @@ fn parity_worker(dir: PathBuf, par_dir: PathBuf, cfg: Arc<Mutex<ParityConfig>>, 
         let cfg = *cfg.lock().unwrap();
         let r = if cfg.enabled() { parity::build_for(&seg_path(&dir, sid), &par_dir, sid, cfg).map(|_| ()) } else { Ok(()) };
         let mut q = w.q.lock().unwrap();
-        q.running -= 1;
-        if let Err(e) = r {
+        let retired = q.retired.contains(&sid);
+        if retired {
+            // Segment was retired while its sidecar was being built: remove any newly renamed
+            // `.par` or temp file so an orphan sidecar never remains.
+            let _ = std::fs::remove_file(parity::parity_path(&par_dir, sid));
+            let _ = std::fs::remove_file(par_dir.join(format!("{sid:08}.par.tmp")));
+        } else if let Err(e) = r {
             q.errors.push(format!("segment {sid}: {e:#}"));
         }
+        q.active = None;
         w.cv.notify_all();
     }
 }
@@ -378,6 +394,7 @@ impl Segments {
         Ok(Self {
             dir: dir.to_path_buf(),
             readers: RwLock::new((Vec::new(), std::collections::HashSet::new())),
+            open_id: AtomicU32::new(next_id),
             writer: Mutex::new(None),
             next_id: Mutex::new(next_id),
             direct_io,
@@ -440,7 +457,12 @@ impl Segments {
         }
         let (_, cfg) = w.as_ref().unwrap();
         *cfg.lock().unwrap() = self.parity();
-        self.work.q.lock().unwrap().todo.push_back(sid);
+        {
+            let mut q = self.work.q.lock().unwrap();
+            if !q.retired.contains(&sid) {
+                q.todo.push_back(sid);
+            }
+        }
         self.work.cv.notify_all();
     }
 
@@ -451,11 +473,11 @@ impl Segments {
             // Lock order everywhere: worker → queue.
             let finished = self.worker.lock().unwrap().as_ref().is_some_and(|(h, _)| h.is_finished());
             let mut q = self.work.q.lock().unwrap();
-            if q.todo.is_empty() && q.running == 0 {
+            if q.todo.is_empty() && q.active.is_none() {
                 return std::mem::take(&mut q.errors);
             }
             if finished || std::time::Instant::now() > deadline {
-                let pending = q.todo.len() + q.running;
+                let pending = q.todo.len() + usize::from(q.active.is_some());
                 q.errors.push(format!("parity worker did not finish ({pending} segment(s) still queued)"));
                 return std::mem::take(&mut q.errors);
             }
@@ -484,6 +506,7 @@ impl Segments {
                         *guard = Some(old);
                         return Err(e);
                     }
+                    self.open_id.store(*self.next_id.lock().unwrap(), Release);
                     self.on_sealed(old.id);
                 }
                 let mut next = self.next_id.lock().unwrap();
@@ -523,7 +546,18 @@ impl Segments {
                 let mut rec = Vec::with_capacity(rec_len);
                 rec.extend_from_slice(&header);
                 rec.extend_from_slice(payload);
-                w.file.get_mut().write_all(&rec)?;
+                if let Err(e) = w.file.get_mut().write_all(&rec) {
+                    // On partial write failure, roll back to `offset` (or sync `w.len` to the
+                    // real file offset) so subsequent appends never record shifted locations.
+                    use std::io::Seek;
+                    let f = w.file.get_mut();
+                    if f.set_len(offset).is_ok() && f.seek(std::io::SeekFrom::Start(offset)).is_ok() {
+                        w.len = offset;
+                    } else if let Ok(pos) = f.stream_position() {
+                        w.len = pos;
+                    }
+                    return Err(e.into());
+                }
             }
             w.len += rec_len as u64;
             locs.push(Loc { segment: w.id, offset, stored_len: payload.len() as u32, raw_len: *raw_len as u32 });
@@ -552,9 +586,24 @@ impl Segments {
         Ok(())
     }
 
-    fn reader(&self, sid: u32) -> Result<Arc<File>> {
-        if let Some(Some(f)) = self.readers.read().unwrap().0.get(sid as usize) {
-            return Ok(f.clone());
+    fn reader(&self, sid: u32) -> Result<(Arc<File>, Option<u64>)> {
+        {
+            let r = self.readers.read().unwrap();
+            if let Some(Some((f, len))) = r.0.get(sid as usize) {
+                if len.is_some() || sid >= self.open_id.load(Acquire) {
+                    return Ok((f.clone(), *len));
+                }
+                let f = f.clone();
+                drop(r);
+                let sealed_len = f.metadata()?.len();
+                let mut r = self.readers.write().unwrap();
+                if !r.1.contains(&sid) {
+                    if let Some(Some((_, slot_len))) = r.0.get_mut(sid as usize) {
+                        *slot_len = Some(sealed_len);
+                    }
+                }
+                return Ok((f, Some(sealed_len)));
+            }
         }
         let f = File::open(seg_path(&self.dir, sid)).with_context(|| format!("open segment {sid}"))?;
         if self.direct_io {
@@ -562,15 +611,16 @@ impl Segments {
             // kernel too would double-spend RAM (and hides the real I/O cost in benchmarks).
             unsafe { libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1) };
         }
+        let sealed_len = if sid < self.open_id.load(Acquire) { Some(f.metadata()?.len()) } else { None };
         let f = Arc::new(f);
         let mut r = self.readers.write().unwrap();
         if !r.1.contains(&sid) {
             if r.0.len() <= sid as usize {
                 r.0.resize(sid as usize + 1, None);
             }
-            r.0[sid as usize] = Some(f.clone());
+            r.0[sid as usize] = Some((f.clone(), sealed_len));
         }
-        Ok(f)
+        Ok((f, sealed_len))
     }
 
     /// Closes the open segment (flush + F_BARRIERFSYNC, see the module doc): every later append
@@ -579,7 +629,11 @@ impl Segments {
     pub fn rotate(&self) -> Result<u32> {
         let mut guard = self.writer.lock().unwrap();
         if let Some(mut old) = guard.take() {
-            old.sync(SyncMode::Barrier, Site::SegRotate)?;
+            if let Err(e) = old.sync(SyncMode::Barrier, Site::SegRotate) {
+                *guard = Some(old);
+                return Err(e);
+            }
+            self.open_id.store(*self.next_id.lock().unwrap(), Release);
             self.on_sealed(old.id);
         }
         Ok(*self.next_id.lock().unwrap())
@@ -624,7 +678,18 @@ impl Segments {
                 *slot = None;
             }
         }
+        // Coordinate with `parity_worker`: cancel if queued, mark retired, and wait if the worker
+        // is currently building this segment's sidecar so it can never leave an orphan `.par`.
+        {
+            let mut q = self.work.q.lock().unwrap();
+            q.retired.insert(sid);
+            q.todo.retain(|&id| id != sid);
+            while q.active == Some(sid) && !self.work.stop.load(SeqCst) {
+                q = self.work.cv.wait(q).unwrap();
+            }
+        }
         let _ = std::fs::remove_file(parity::parity_path(&self.parity_dir, sid));
+        let _ = std::fs::remove_file(self.parity_dir.join(format!("{sid:08}.par.tmp")));
         match std::fs::remove_file(seg_path(&self.dir, sid)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
@@ -710,10 +775,13 @@ impl Segments {
     /// F_NOCACHE, it is true direct I/O and does not refill the kernel page cache.
     pub fn read_span(&self, segment: u32, offset: u64, len: u64) -> Result<Span> {
         const ALIGN: u64 = 16384;
-        let f = self.reader(segment)?;
+        let (f, cached_len) = self.reader(segment)?;
         let start = offset / ALIGN * ALIGN;
         let end = (offset + len).div_ceil(ALIGN) * ALIGN;
-        let file_len = f.metadata()?.len();
+        let file_len = match cached_len {
+            Some(l) => l,
+            None => f.metadata()?.len(),
+        };
         let buf = AlignedBuf::new((end - start) as usize);
         let want = (end.min(file_len.max(offset + len)) - start) as usize;
         let mut got = 0usize;

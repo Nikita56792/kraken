@@ -69,9 +69,6 @@ impl ParityConfig {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(self.p <= MAX_P, "parity must be 0..={MAX_P} stripes per group (got {})", self.p);
-        if self.p == 0 {
-            return Ok(());
-        }
         ensure!(self.k >= 1, "parity group must hold at least one data stripe");
         // reed-solomon-simd works over GF(2^16): at most 65536 shards, 64-byte granularity.
         ensure!(self.k as u64 + self.p as u64 <= 65536, "parity group too large ({} + {})", self.k, self.p);
@@ -161,6 +158,7 @@ impl ParityHeader {
             built_ns: i64::from_le_bytes(h[48..56].try_into()?),
         };
         me.config().validate().context("parity header describes an impossible geometry")?;
+        ensure!(me.p >= 1, "parity header describes zero parity stripes");
         ensure!(me.n_stripes == me.segment_len.div_ceil(me.stripe as u64), "parity header stripe count does not match its segment length");
         Ok(me)
     }
@@ -205,11 +203,18 @@ struct RecordWalk {
     carry: Vec<u8>,
     corrupt: u64,
     stopped: bool,
+    zero_tail: bool,
 }
 
 impl RecordWalk {
     fn feed(&mut self, bytes: &[u8]) {
         if self.stopped {
+            if self.zero_tail && bytes.iter().any(|&b| b != 0) {
+                // Non-zero bytes after an all-zero header: damaged header inside the segment,
+                // not a harmless zero-padded tail.
+                self.corrupt += 1;
+                self.zero_tail = false;
+            }
             return;
         }
         let buf: std::borrow::Cow<[u8]> = if self.carry.is_empty() { bytes.into() } else {
@@ -221,6 +226,11 @@ impl RecordWalk {
         while pos + REC_HDR <= buf.len() {
             let Ok(h) = RecordHeader::decode(&buf[pos..pos + REC_HDR]) else {
                 self.stopped = true;
+                if buf[pos..].iter().all(|&b| b == 0) {
+                    self.zero_tail = true;
+                } else {
+                    self.corrupt += 1;
+                }
                 return;
             };
             let end = pos + REC_HDR + h.stored_len as usize;
@@ -249,8 +259,15 @@ impl RecordWalk {
 /// segment is sealed: parity for a growing segment would be stale the moment the next record
 /// lands.
 pub fn build_for(seg: &Path, par_dir: &Path, sid: u32, cfg: ParityConfig) -> Result<BuildInfo> {
+    build_for_inner(seg, par_dir, sid, cfg, None)
+}
+
+fn build_for_inner(seg: &Path, par_dir: &Path, sid: u32, cfg: ParityConfig, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<BuildInfo> {
     cfg.validate()?;
     ensure!(cfg.enabled(), "parity is disabled");
+    if cancel.is_some_and(|c| c.load(Relaxed)) {
+        bail!("shutdown requested");
+    }
     std::fs::create_dir_all(par_dir)?;
     let f = File::open(seg).with_context(|| format!("open segment {sid} for parity"))?;
     let seg_len = f.metadata()?.len();
@@ -267,6 +284,9 @@ pub fn build_for(seg: &Path, par_dir: &Path, sid: u32, cfg: ParityConfig) -> Res
         let k_act = (n_stripes - first).min(cfg.k as u64) as usize;
         shards.clear();
         for i in 0..k_act {
+            if cancel.is_some_and(|c| c.load(Relaxed)) {
+                bail!("shutdown requested");
+            }
             let off = (first + i as u64) * cfg.stripe as u64;
             let b = read_padded(&f, off, s, seg_len)?;
             walk.feed(&b[..seg_len.saturating_sub(off).min(s as u64) as usize]);
@@ -424,9 +444,21 @@ impl ParitySet {
     /// Indices of the stripes in `[from, to)` whose contents do not match their checksums.
     /// Stripes past the (possibly truncated) end of the segment always count as damaged.
     pub fn check_stripes(&self, seg: &File, seg_len: u64, from: u64, to: u64) -> Result<Vec<u64>> {
+        self.check_stripes_inner(seg, seg_len, from, to, None)
+    }
+
+    /// Like [`Self::check_stripes`], aborting cooperatively when `cancel` becomes true.
+    pub fn check_stripes_cancellable(&self, seg: &File, seg_len: u64, from: u64, to: u64, cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<u64>> {
+        self.check_stripes_inner(seg, seg_len, from, to, Some(cancel))
+    }
+
+    fn check_stripes_inner(&self, seg: &File, seg_len: u64, from: u64, to: u64, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<Vec<u64>> {
         let mut bad = vec![];
         let s = self.stripe();
         for i in from..to.min(self.h.n_stripes) {
+            if cancel.is_some_and(|c| c.load(Relaxed)) {
+                bail!("shutdown requested");
+            }
             let b = read_padded(seg, i * s, s as usize, seg_len)?;
             if xxh3_64(&b) != self.sums[i as usize] {
                 bad.push(i);
@@ -438,6 +470,11 @@ impl ParitySet {
     /// Every damaged data stripe of the segment (one sequential pass).
     pub fn check_all(&self, seg: &File, seg_len: u64) -> Result<Vec<u64>> {
         self.check_stripes(seg, seg_len, 0, self.h.n_stripes)
+    }
+
+    /// Like [`Self::check_all`], aborting cooperatively when `cancel` becomes true.
+    pub fn check_all_cancellable(&self, seg: &File, seg_len: u64, cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<u64>> {
+        self.check_stripes_cancellable(seg, seg_len, 0, self.h.n_stripes, cancel)
     }
 
     fn parity_stripe(&self, g: u64, j: usize) -> Result<Option<Vec<u8>>> {
@@ -729,6 +766,9 @@ impl StoreInner {
     /// repairing what is damaged. Much cheaper than `scrub` (one sequential read + xxh3, no
     /// decompression), and it also covers bytes no live chunk describes.
     pub fn parity_verify(&self, repair: bool) -> Result<MediaReport> {
+        if self.j.shutdown.load(Relaxed) {
+            bail!("shutdown requested");
+        }
         let cfg = self.parity_config();
         let mut rep = MediaReport::default();
         if !cfg.enabled() {
@@ -741,13 +781,19 @@ impl StoreInner {
         let mut by_seg: HashMap<u32, Vec<(ChunkId, Loc)>> = HashMap::new();
         {
             let tx = self.j.db.begin_read()?;
-            for r in tx.open_table(CHUNKS)?.iter()? {
+            for (idx, r) in tx.open_table(CHUNKS)?.iter()?.enumerate() {
+                if idx & 4095 == 0 && self.j.shutdown.load(Relaxed) {
+                    bail!("shutdown requested");
+                }
                 let (k, v) = r?;
                 let (loc, _) = decode_chunk(v.value());
                 by_seg.entry(loc.segment).or_default().push((*k.value(), loc));
             }
         }
         for (sid, len) in self.sealed_segments()? {
+            if self.j.shutdown.load(Relaxed) {
+                bail!("shutdown requested");
+            }
             rep.segments += 1;
             rep.segment_bytes += len;
             let ps = match load(&dir, sid, len) {
@@ -761,12 +807,13 @@ impl StoreInner {
                     // a repair pass rebuilds it from the segment — `build_for` refuses over
                     // records that fail their checksums, so damage is never baked in.
                     if repair {
-                        match build_for(&seg_path(&seg_dir, sid), &dir, sid, cfg) {
+                        match build_for_inner(&seg_path(&seg_dir, sid), &dir, sid, cfg, Some(&self.j.shutdown)) {
                             Ok(_) => {
                                 eprintln!("kraken: rebuilt the stale parity sidecar of segment {sid} ({why})");
                                 rep.rebuilt_parity += 1;
                                 continue;
                             }
+                            Err(e) if self.j.shutdown.load(Relaxed) => return Err(e),
                             Err(e) => rep.errors.push(format!("segment {sid}: stale parity sidecar ({why}) not rebuilt: {e:#}")),
                         }
                     }
@@ -777,24 +824,26 @@ impl StoreInner {
             rep.with_parity += 1;
             let seg_path = seg_path(&seg_dir, sid);
             let f = File::open(&seg_path).with_context(|| format!("open segment {sid}"))?;
-            let bad = ps.check_all(&f, len)?;
+            let bad = ps.check_all_cancellable(&f, len, &self.j.shutdown)?;
             if bad.is_empty() {
                 continue;
             }
             rep.damaged_stripes += bad.len() as u64;
             if !repair {
+                let p = ps.header().p as usize;
                 let groups: HashSet<u64> = bad.iter().map(|&i| ps.group_of(i)).collect();
                 for g in groups {
                     let n = bad.iter().filter(|&&i| ps.group_of(i) == g).count();
-                    if n > cfg.p as usize {
+                    if n > p {
                         rep.unrepairable_stripes += n as u64;
-                        rep.errors.push(format!("segment {sid} group {g}: {n} damaged stripes, more than the {} parity stripe(s) kept — beyond repair", cfg.p));
+                        rep.errors.push(format!("segment {sid} group {g}: {n} damaged stripes, more than the {p} parity stripe(s) kept — beyond repair"));
                     }
                 }
                 continue;
             }
             match self.repair_segment(&ps, &seg_path, &f, sid, len, &bad, by_seg.get(&sid).map(|v| &v[..]).unwrap_or(&[]), &mut rep) {
                 Ok(n) => rep.repaired_stripes += n,
+                Err(e) if self.j.shutdown.load(Relaxed) => return Err(e),
                 Err(e) => rep.errors.push(format!("segment {sid}: {e:#}")),
             }
         }
@@ -822,6 +871,9 @@ impl StoreInner {
         groups.sort_unstable();
         groups.dedup();
         for g in groups {
+            if self.j.shutdown.load(Relaxed) {
+                bail!("shutdown requested");
+            }
             match ps.repair_group(f, len, g) {
                 Ok(r) => patched.extend(r.restored),
                 Err(e) => {
@@ -892,7 +944,10 @@ impl StoreInner {
         let mut inos: HashMap<u64, Vec<usize>> = HashMap::new();
         {
             let tx = self.j.db.begin_read()?;
-            for r in tx.open_table(EXTENTS)?.iter()? {
+            for (idx, r) in tx.open_table(EXTENTS)?.iter()?.enumerate() {
+                if idx & 4095 == 0 && self.j.shutdown.load(Relaxed) {
+                    bail!("shutdown requested");
+                }
                 let (k, v) = r?;
                 if let Some(&i) = want.get(&decode_extent(v.value()).0) {
                     let e = inos.entry(k.value().0).or_default();

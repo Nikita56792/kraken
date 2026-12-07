@@ -3,5 +3,21 @@
 # cleanly (it has no unsaved state; the disk keeps running, it is served by its own agent).
 # $3 = target volume.
 [ "${3:-/}" = "/" ] || exit 0
-/usr/bin/pkill -TERM -f "^/Applications/Kraken.app/Contents/MacOS/Kraken( |$)" 2>/dev/null
+PATTERN="^/Applications/Kraken.app/Contents/MacOS/Kraken( |$)"
+/usr/bin/pkill -TERM -f "$PATTERN" 2>/dev/null || exit 0
+i=0
+while [ "$i" -lt 30 ]; do
+    /usr/bin/pgrep -f "$PATTERN" >/dev/null 2>&1 || exit 0
+    /bin/sleep 0.1
+    i=$((i + 1))
+done
+if /usr/bin/pgrep -f "$PATTERN" >/dev/null 2>&1; then
+    /usr/bin/pkill -KILL -f "$PATTERN" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 10 ]; do
+        /usr/bin/pgrep -f "$PATTERN" >/dev/null 2>&1 || exit 0
+        /bin/sleep 0.1
+        i=$((i + 1))
+    done
+fi
 exit 0

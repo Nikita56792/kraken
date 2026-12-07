@@ -29,6 +29,7 @@
 //! uncommitted writes itself after a restart (the write verifier changes).
 
 mod auto;
+mod fast;
 mod kfs;
 
 use async_trait::async_trait;
@@ -46,7 +47,7 @@ struct KrakenFs {
     /// Directory listings with attributes, built once per directory and reused while nothing
     /// in the store changed (the client pages through READDIRPLUS per directory; attr() for
     /// every entry on every page otherwise). Tagged with the store's mutation epoch.
-    dirs: quick_cache::sync::Cache<u64, Arc<(u64, Vec<(Vec<u8>, u64, fattr3)>)>>,
+    dirs: Arc<quick_cache::sync::Cache<u64, Arc<(u64, Vec<(Vec<u8>, u64, fattr3)>)>>>,
     uid: u32,
     gid: u32,
     /// WRITEs to one file are applied one at a time: the client sends up to 128 concurrent
@@ -58,6 +59,8 @@ struct KrakenFs {
     fh_gen: u64,
     /// Maintenance controller: told about unlinks (the compactor reclaims their space at once).
     ctl: Arc<auto::Ctl>,
+    /// Local unpack-on-use shadow cache for sealed high-speed files on NFS.
+    fast: Arc<fast::FastUnpack>,
 }
 
 #[derive(Default)]
@@ -89,8 +92,35 @@ impl Stats {
     }
 }
 
+struct ReadGuard {
+    stats: Arc<Stats>,
+    t0: std::time::Instant,
+}
+impl ReadGuard {
+    fn new(stats: Arc<Stats>) -> Self {
+        stats.enter();
+        Self { stats, t0: std::time::Instant::now() }
+    }
+}
+impl Drop for ReadGuard {
+    fn drop(&mut self) {
+        self.stats.leave(self.t0);
+    }
+}
+
+fn trace_ops() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("KRAKEN_TRACE_OPS").is_some())
+}
+
 fn ts(ns: i64) -> nfstime3 {
-    nfstime3 { seconds: (ns / 1_000_000_000) as u32, nseconds: (ns % 1_000_000_000) as u32 }
+    if ns < 0 {
+        return nfstime3 { seconds: 0, nseconds: 0 };
+    }
+    nfstime3 {
+        seconds: ns.div_euclid(1_000_000_000).min(u32::MAX as i64) as u32,
+        nseconds: ns.rem_euclid(1_000_000_000) as u32,
+    }
 }
 
 fn from_ts(t: &nfstime3) -> i64 {
@@ -112,10 +142,11 @@ fn nfs_err(e: &anyhow::Error) -> nfsstat3 {
         Some(FsError::Invalid) => nfsstat3::NFS3ERR_INVAL,
         Some(FsError::NameTooLong) => nfsstat3::NFS3ERR_NAMETOOLONG,
         Some(FsError::NoAttr) => nfsstat3::NFS3ERR_NOENT,
-        None => match e.downcast_ref::<std::io::Error>().and_then(|io| io.raw_os_error()) {
+        None => match e.chain().find_map(|c| c.downcast_ref::<std::io::Error>()).and_then(|io| io.raw_os_error()) {
             Some(libc::ENOSPC) => nfsstat3::NFS3ERR_NOSPC,
             Some(libc::EDQUOT) => nfsstat3::NFS3ERR_DQUOT,
             Some(libc::ENOENT) => nfsstat3::NFS3ERR_NOENT,
+            Some(libc::EFBIG) => nfsstat3::NFS3ERR_FBIG,
             _ => nfsstat3::NFS3ERR_IO,
         },
     }
@@ -213,9 +244,11 @@ impl NFSFileSystem for KrakenFs {
         if name == b".." { return self.store.parent_of(dirid).map_err(|e| nfs_err(&e)); }
         // Dentry-cached in the engine, and a miss is one B-tree probe in redb's page cache:
         // not worth a blocking-pool hand-off.
-        self.store.lookup_child(dirid, name)
+        let ino = self.store.lookup_child(dirid, name)
             .map_err(|e| nfs_err(&e))?
-            .ok_or(nfsstat3::NFS3ERR_NOENT)
+            .ok_or(nfsstat3::NFS3ERR_NOENT)?;
+        self.fast.note_name(ino, name);
+        Ok(ino)
     }
     async fn getattr(&self, id: fileid3) -> Result<fattr3, nfsstat3> {
         self.stats.attrs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -225,13 +258,20 @@ impl NFSFileSystem for KrakenFs {
         // AUTH_UNIX credentials are not decoded (the volume is exported to the local user who
         // runs the server), so the caller is taken to be the server's uid/gid.
         let i = self.store.stat(id).map_err(|_| nfsstat3::NFS3ERR_NOENT)?;
-        let bits = if self.uid == 0 || self.uid == i.uid { i.mode >> 6 } else if self.gid == i.gid { i.mode >> 3 } else { i.mode } & 7;
-        let (r, w, x) = (bits & 4 != 0, bits & 2 != 0, bits & 1 != 0);
-        let mut allowed = 0;
-        if r { allowed |= ACCESS3_READ; }
-        if w { allowed |= ACCESS3_MODIFY | ACCESS3_EXTEND | ACCESS3_DELETE; }
-        if x { allowed |= ACCESS3_EXECUTE | ACCESS3_LOOKUP; }
-        if self.uid == 0 { allowed |= ACCESS3_READ | ACCESS3_MODIFY | ACCESS3_EXTEND | ACCESS3_DELETE | ACCESS3_LOOKUP; }
+        let allowed = if self.uid == 0 {
+            let mut a = ACCESS3_READ | ACCESS3_MODIFY | ACCESS3_EXTEND | ACCESS3_DELETE | ACCESS3_LOOKUP;
+            if i.kind == Kind::Dir || i.mode & 0o111 != 0 {
+                a |= ACCESS3_EXECUTE;
+            }
+            a
+        } else {
+            let bits = (if self.uid == i.uid { i.mode >> 6 } else if self.gid == i.gid { i.mode >> 3 } else { i.mode }) & 7;
+            let mut a = 0;
+            if bits & 4 != 0 { a |= ACCESS3_READ; }
+            if bits & 2 != 0 { a |= ACCESS3_MODIFY | ACCESS3_EXTEND | ACCESS3_DELETE; }
+            if bits & 1 != 0 { a |= ACCESS3_EXECUTE | ACCESS3_LOOKUP; }
+            a
+        };
         Ok(requested & allowed)
     }
     async fn setattr(&self, id: fileid3, s: sattr3) -> Result<fattr3, nfsstat3> {
@@ -245,45 +285,71 @@ impl NFSFileSystem for KrakenFs {
             if a.mtime_ns.is_some() { k[3].fetch_add(1, Relaxed); }
             if a.atime_ns.is_some() { k[4].fetch_add(1, Relaxed); }
         }
-        if std::env::var("KRAKEN_TRACE_OPS").is_ok() { eprintln!("SETATTR {id} {a:?}"); }
+        if trace_ops() { eprintln!("SETATTR {id} {a:?}"); }
         // Access time only (a client mounted without noatime sends 100–285 of these per app
         // launch): answer with the current attributes — no journal record, no flush, no ctime bump.
         if a.atime_ns.is_some() && a.size.is_none() && a.mode.is_none() && a.uid.is_none() && a.gid.is_none() && a.mtime_ns.is_none() && a.flags.is_none() {
             return self.attr(id);
         }
+        let invalidate_fast = a.size.is_some() || a.mtime_ns.is_some();
+        let _serial = if a.size.is_some() { Some(self.write_locks[(id % 64) as usize].lock().await) } else { None };
+        if invalidate_fast {
+            self.fast.invalidate(id);
+        }
         let i = self.blocking(move |st| st.setattr(id, a)).await?;
+        if invalidate_fast {
+            self.fast.invalidate(id);
+        }
         Ok(self.fattr(id, &i))
     }
     async fn read(&self, id: fileid3, offset: u64, count: u32) -> Result<(Vec<u8>, bool), nfsstat3> {
         let store = self.store.clone();
-        let stats = self.stats.clone();
         self.activity.touch();
-        stats.enter();
-        let t0 = std::time::Instant::now();
+        let _guard = ReadGuard::new(self.stats.clone());
         // Inline files (≤ 4 KB, the majority of an app bundle) never touch disk: serve them on
         // the async thread instead of paying a blocking-pool hand-off.
         let layout = store.layout(id).map_err(|e| nfs_err(&e))?;
         if let Some(data) = &layout.inline {
             let off = (offset as usize).min(data.len());
             let end = (off + count as usize).min(data.len());
-            stats.leave(t0);
             return Ok((data[off..end].to_vec(), end >= data.len()));
         }
         // Measured: serving non-inline reads directly on the tokio workers (skipping this
         // hand-off) is ~6 % slower for a 16-thread small-file read of an app bundle — a worker
         // stuck in pread + zstd stalls the tasks queued behind it.
         let size = layout.size;
-        let r = tokio::task::spawn_blocking(move || {
+        let sealed = !layout.hot && layout.overlay.is_empty();
+        let fast = self.fast.clone();
+        tokio::task::spawn_blocking(move || {
+            if sealed && fast.is_enabled() {
+                if let Ok(inode) = store.stat(id) {
+                    if !inode.hot && !inode.cow && inode.kind == Kind::File {
+                        if let Some(hit) = fast.try_read(id, &inode, offset, count) {
+                            return Ok(hit);
+                        }
+                        fast.consider_unpack(id, &inode, &store);
+                    }
+                }
+            }
             let want = (count as u64).min(size.saturating_sub(offset)) as usize;
             let mut buf = vec![0u8; want]; // never allocate the full rsize for a small file
-            let n = if want > 0 { store.read_at(id, offset, &mut buf).map_err(|e| nfs_err(&e))? } else { 0 };
-            buf.truncate(n);
-            Ok((buf, offset + n as u64 >= size))
+            let mut filled = 0usize;
+            let mut hit_eof = false;
+            while filled < want {
+                match store.read_at(id, offset + filled as u64, &mut buf[filled..]).map_err(|e| nfs_err(&e))? {
+                    0 => {
+                        hit_eof = true;
+                        break;
+                    }
+                    n => filled += n,
+                }
+            }
+            buf.truncate(filled);
+            let cur_size = store.stat(id).map(|i| i.size).unwrap_or(size);
+            Ok((buf, hit_eof || offset.saturating_add(filled as u64) >= cur_size))
         })
         .await
-        .map_err(|_| nfsstat3::NFS3ERR_IO)?;
-        stats.leave(t0);
-        r
+        .map_err(|_| nfsstat3::NFS3ERR_IO)?
     }
     async fn write(&self, id: fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3> {
         self.write_stable(id, offset, data, 2).await.map(|(a, _)| a)
@@ -292,7 +358,7 @@ impl NFSFileSystem for KrakenFs {
         use std::sync::atomic::Ordering::Relaxed;
         self.stats.writes.fetch_add(1, Relaxed);
         self.stats.write_bytes.fetch_add(data.len() as u64, Relaxed);
-        if std::env::var("KRAKEN_TRACE_OPS").is_ok() { eprintln!("WRITE {id} off {offset} len {} stable {stable}", data.len()); }
+        if trace_ops() { eprintln!("WRITE {id} off {offset} len {} stable {stable}", data.len()); }
         let data = data.to_vec();
         let stable_req = stable != 0;
         if stable_req {
@@ -302,6 +368,7 @@ impl NFSFileSystem for KrakenFs {
         // every WRITE): 5.0–5.6 GB/s serialized vs 3.6–3.9 GB/s in parallel, APFS itself 6.7–6.8.
         // Parallel pwrites into one APFS file only contend on its vnode lock.
         let _serial = self.write_locks[(id % 64) as usize].lock().await;
+        self.fast.invalidate(id);
         let i = self.blocking(move |st| {
             let i = st.write_at(id, offset, &data)?;
             if stable_req {
@@ -310,11 +377,12 @@ impl NFSFileSystem for KrakenFs {
             }
             Ok(i)
         }).await?;
+        self.fast.invalidate(id);
         Ok((self.fattr(id, &i), if stable_req { 2 } else { 0 }))
     }
     async fn commit(&self, id: fileid3, _offset: u64, _count: u32) -> Result<fattr3, nfsstat3> {
         self.stats.commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if std::env::var("KRAKEN_TRACE_OPS").is_ok() { eprintln!("COMMIT {id}"); }
+        if trace_ops() { eprintln!("COMMIT {id}"); }
         self.blocking(move |st| {
             st.fsync(id)?;
             // The client closed / fsynced the file: ingest it now instead of after the quiescence.
@@ -325,33 +393,70 @@ impl NFSFileSystem for KrakenFs {
     }
     async fn create(&self, dirid: fileid3, filename: &filename3, attr: sattr3) -> Result<(fileid3, fattr3), nfsstat3> {
         let name = name_of(filename).to_vec();
-        if std::env::var("KRAKEN_TRACE_OPS").is_ok() { eprintln!("CREATE {dirid}/{} {attr:?}", String::from_utf8_lossy(&name)); }
+        if trace_ops() { eprintln!("CREATE {dirid}/{} {attr:?}", String::from_utf8_lossy(&name)); }
+        let mode = Self::mode_of(&attr, 0o644);
+        let a = self.sattr(&attr);
+        let (ino, mut i) = self.blocking(move |st| st.create_file(dirid, &name, mode, false)).await?;
+        // UNCHECKED create of an existing file may carry size 0: truncate it under the write lock.
+        if a.size.is_some() || a.mtime_ns.is_some() || a.uid.is_some() || a.gid.is_some() {
+            let invalidate_fast = a.size.is_some() || a.mtime_ns.is_some();
+            let _serial = if a.size.is_some() { Some(self.write_locks[(ino % 64) as usize].lock().await) } else { None };
+            if invalidate_fast {
+                self.fast.invalidate(ino);
+            }
+            i = self.blocking(move |st| st.setattr(ino, SetAttr { mode: None, ..a })).await?;
+            if invalidate_fast {
+                self.fast.invalidate(ino);
+            }
+        }
+        self.fast.note_name(ino, name_of(filename));
+        Ok((ino, self.fattr(ino, &i)))
+    }
+    async fn create_guarded(&self, dirid: fileid3, filename: &filename3, attr: sattr3) -> Result<(fileid3, fattr3), nfsstat3> {
+        let name = name_of(filename).to_vec();
+        if trace_ops() { eprintln!("CREATE(GUARDED) {dirid}/{} {attr:?}", String::from_utf8_lossy(&name)); }
         let mode = Self::mode_of(&attr, 0o644);
         let a = self.sattr(&attr);
         let (ino, i) = self.blocking(move |st| {
-            let (ino, mut i) = st.create_file(dirid, &name, mode, false)?;
-            // UNCHECKED create of an existing file may carry size 0: truncate it.
-            if a.size.is_some() || a.mtime_ns.is_some() || a.uid.is_some() || a.gid.is_some() {
+            let (ino, mut i) = st.create_file(dirid, &name, mode, true)?;
+            if a.size.is_some_and(|s| s > 0) || a.mtime_ns.is_some() || a.uid.is_some() || a.gid.is_some() {
                 i = st.setattr(ino, SetAttr { mode: None, ..a })?;
+            }
+            Ok((ino, i))
+        }).await?;
+        self.fast.note_name(ino, name_of(filename));
+        Ok((ino, self.fattr(ino, &i)))
+    }
+    async fn create_exclusive(&self, dirid: fileid3, filename: &filename3, verf: u64) -> Result<fileid3, nfsstat3> {
+        let name = name_of(filename).to_vec();
+        let ino = self.blocking(move |st| st.create_exclusive(dirid, &name, verf)).await.map(|(ino, _)| ino)?;
+        self.fast.note_name(ino, name_of(filename));
+        Ok(ino)
+    }
+    async fn mkdir(&self, dirid: fileid3, dirname: &filename3, attr: &sattr3) -> Result<(fileid3, fattr3), nfsstat3> {
+        let name = name_of(dirname).to_vec();
+        let mode = Self::mode_of(attr, 0o755);
+        let a = self.sattr(attr);
+        let (ino, i) = self.blocking(move |st| {
+            let (ino, mut i) = st.mkdir(dirid, &name, mode)?;
+            if a.uid.is_some() || a.gid.is_some() || a.mtime_ns.is_some() || a.atime_ns.is_some() {
+                i = st.setattr(ino, SetAttr { mode: None, size: None, ..a })?;
             }
             Ok((ino, i))
         }).await?;
         Ok((ino, self.fattr(ino, &i)))
     }
-    async fn create_exclusive(&self, dirid: fileid3, filename: &filename3, verf: u64) -> Result<fileid3, nfsstat3> {
-        let name = name_of(filename).to_vec();
-        self.blocking(move |st| st.create_exclusive(dirid, &name, verf)).await.map(|(ino, _)| ino)
-    }
-    async fn mkdir(&self, dirid: fileid3, dirname: &filename3, attr: &sattr3) -> Result<(fileid3, fattr3), nfsstat3> {
-        let name = name_of(dirname).to_vec();
-        let mode = Self::mode_of(attr, 0o755);
-        let (ino, i) = self.blocking(move |st| st.mkdir(dirid, &name, mode)).await?;
-        Ok((ino, self.fattr(ino, &i)))
-    }
     async fn remove(&self, dirid: fileid3, filename: &filename3) -> Result<(), nfsstat3> {
         let name = name_of(filename).to_vec();
-        if std::env::var("KRAKEN_TRACE_OPS").is_ok() { eprintln!("REMOVE {dirid}/{}", String::from_utf8_lossy(&name)); }
-        self.blocking(move |st| st.unlink(dirid, &name)).await?;
+        if trace_ops() { eprintln!("REMOVE {dirid}/{}", String::from_utf8_lossy(&name)); }
+        let victim = self.blocking(move |st| {
+            let victim = st.lookup_child(dirid, &name).ok().flatten();
+            st.unlink(dirid, &name)?;
+            Ok(victim)
+        }).await?;
+        if let Some(ino) = victim {
+            self.fast.invalidate(ino);
+        }
         self.ctl.note_unlink();
         Ok(())
     }
@@ -361,7 +466,19 @@ impl NFSFileSystem for KrakenFs {
     }
     async fn rename(&self, from_dirid: fileid3, from_filename: &filename3, to_dirid: fileid3, to_filename: &filename3) -> Result<(), nfsstat3> {
         let (from, to) = (name_of(from_filename).to_vec(), name_of(to_filename).to_vec());
-        self.blocking(move |st| st.rename(from_dirid, &from, to_dirid, &to)).await?;
+        let to_for_name = to.clone();
+        let (src, dst) = self.blocking(move |st| {
+            let src = st.lookup_child(from_dirid, &from).ok().flatten();
+            let dst = st.lookup_child(to_dirid, &to).ok().flatten().filter(|d| Some(*d) != src);
+            st.rename(from_dirid, &from, to_dirid, &to)?;
+            Ok((src, dst))
+        }).await?;
+        if let Some(ino) = dst {
+            self.fast.invalidate(ino);
+        }
+        if let Some(ino) = src {
+            self.fast.note_name(ino, &to_for_name);
+        }
         // May have replaced (freed) the target; the client's silly-rename of an open file is
         // followed by a REMOVE on close, which notes it again.
         self.ctl.note_unlink();
@@ -378,23 +495,50 @@ impl NFSFileSystem for KrakenFs {
         let list = match self.dirs.get(&dirid) {
             Some(l) if l.0 == epoch => l,
             _ => {
-                let raw = self.store.read_dir(dirid).map_err(|e| nfs_err(&e))?;
-                let mut list = Vec::with_capacity(raw.len());
-                // AppleDouble "._name" companions are not listed (see `meta::is_appledouble`):
-                // the client reaches them by name; programs that read whole directories must
-                // not see them, as they do not on APFS.
-                for (name, ino) in raw.into_iter().filter(|(n, _)| !kraken_core::meta::is_appledouble(n)) {
-                    if let Ok(attr) = self.attr(ino) {
-                        list.push((name, ino, attr));
+                let store = self.store.clone();
+                let fast = self.fast.clone();
+                let built = tokio::task::spawn_blocking(move || -> Result<Vec<(Vec<u8>, u64, fattr3)>, nfsstat3> {
+                    let raw = store.read_dir(dirid).map_err(|e| nfs_err(&e))?;
+                    let mut list = Vec::with_capacity(raw.len());
+                    // AppleDouble "._name" companions are not listed (see `meta::is_appledouble`):
+                    // the client reaches them by name; programs that read whole directories must
+                    // not see them, as they do not on APFS.
+                    for (name, ino) in raw.into_iter().filter(|(n, _)| !kraken_core::meta::is_appledouble(n)) {
+                        if let Ok(i) = store.stat(ino) {
+                            if i.kind == Kind::File {
+                                fast.note_name(ino, &name);
+                            }
+                            let attr = fattr3 {
+                                ftype: match i.kind { Kind::File => ftype3::NF3REG, Kind::Dir => ftype3::NF3DIR, Kind::Symlink => ftype3::NF3LNK },
+                                mode: i.mode & 0o7777,
+                                nlink: i.nlink,
+                                uid: i.uid,
+                                gid: i.gid,
+                                size: i.size,
+                                used: i.size,
+                                rdev: specdata3::default(),
+                                fsid: 0x4b52_414b,
+                                fileid: ino,
+                                atime: ts(i.atime_ns),
+                                mtime: ts(i.mtime_ns),
+                                ctime: ts(i.ctime_ns),
+                            };
+                            list.push((name, ino, attr));
+                        }
                     }
-                }
-                let list = Arc::new((epoch, list));
+                    Ok(list)
+                })
+                .await
+                .map_err(|_| nfsstat3::NFS3ERR_IO)??;
+                let list = Arc::new((epoch, built));
                 self.dirs.insert(dirid, list.clone());
                 list
             }
         };
         let list = &list.1;
-        let skip = if start_after == 0 { 0 } else { list.iter().position(|(_, ino, _)| *ino == start_after).map(|p| p + 1).unwrap_or(list.len()) };
+        // 1-based position cookie (0 = start from beginning, k = skip first k entries): hard links
+        // in the same directory never loop, and deleting an entry between pages never truncates.
+        let skip = start_after as usize;
         let mut out = ReadDirResult::default();
         for (name, ino, attr) in list.iter().skip(skip) {
             if out.entries.len() >= max_entries {
@@ -408,23 +552,25 @@ impl NFSFileSystem for KrakenFs {
     async fn symlink(&self, dirid: fileid3, linkname: &filename3, symlink: &nfspath3, attr: &sattr3) -> Result<(fileid3, fattr3), nfsstat3> {
         let (name, target) = (name_of(linkname).to_vec(), symlink.0.clone());
         let mode = Self::mode_of(attr, 0o777);
-        let (ino, i) = self.blocking(move |st| st.symlink(dirid, &name, &target, mode)).await?;
+        let a = self.sattr(attr);
+        let (ino, i) = self.blocking(move |st| {
+            let (ino, mut i) = st.symlink(dirid, &name, &target, mode)?;
+            if a.uid.is_some() || a.gid.is_some() || a.mtime_ns.is_some() || a.atime_ns.is_some() {
+                i = st.setattr(ino, SetAttr { mode: None, size: None, ..a })?;
+            }
+            Ok((ino, i))
+        }).await?;
         Ok((ino, self.fattr(ino, &i)))
     }
     async fn readlink(&self, id: fileid3) -> Result<nfspath3, nfsstat3> {
         self.store.readlink(id).map(|t| t.into()).map_err(|e| nfs_err(&e))
     }
     async fn fsstat(&self) -> Option<(u64, u64, u64)> {
-        // "used" = logical bytes the volume holds; "free" = real free space of the APFS volume
-        // that backs the store (segments and hot files land there).
-        let store = self.store.clone();
-        let (s, free) = tokio::task::spawn_blocking(move || {
-            let s = store.stats_cached();
-            let free = free_space(&store.root);
-            (s, free)
-        }).await.ok()?;
-        let s = s.ok()?;
-        Some((s.logical_bytes + free, free, s.inodes))
+        // O(1) logical bytes + inodes via `statfs_fast()`; "free" = real free space of the APFS
+        // volume that backs the store (segments and hot files land there).
+        let (logical_bytes, inodes) = self.store.statfs_fast();
+        let free = free_space(&self.store.root);
+        Some((logical_bytes.saturating_add(free), free, inodes))
     }
     async fn fsinfo(&self, root_fileid: fileid3) -> Result<fsinfo3, nfsstat3> {
         let attr = post_op_attr::attributes(self.attr(root_fileid)?);
@@ -456,12 +602,12 @@ const USAGE: &str = "usage: kraken-nfs <store> [--port N] [--profile max|balance
           --scrub-every SECS (604800; 0 = once per start), dictionaries once >= --dict-min-files N (2000) small files, deep
           recompression (--recompress-mb 256 per call); heavy work only after --idle-secs SECS (60) idle, on AC, thermal < serious,
           no memory pressure; conditions checked every --tick SECS (30); status.json every --status-every SECS (5).
-          --profile defaults to auto (max while in use — balanced in Low Power Mode; quiet 30 s: balanced, eco on battery;
+          --profile defaults to auto (max while in use — balanced in Low Power Mode; quiet 90 s: balanced, eco on battery;
           eco when thermal serious). --ignore-conditions: tests only.
   --frontend nfs (default) | kfs | macfuse: kfs mounts --mountpoint DIR through the KrakenFS kext (macfuse: through macFUSE,
           a build with --features macfuse) as volume --volname NAME (default: --export-name, else \"Kraken\"); no TCP port.
-          Env: KRAKENFS_IOSIZE (8388608), KRAKENFS_DAEMON_TIMEOUT (60), KRAKENFS_THREADS, KRAKENFS_TTL_SECS (3600),
-          KRAKENFS_PREFETCH_MB (64), KRAKENFS_PREFETCH_BUDGET_MB (1024), KRAKENFS_MOUNT_HELPER.";
+          Env: KRAKENFS_IOSIZE (8388608), KRAKENFS_DAEMON_TIMEOUT (600), KRAKENFS_THREADS, KRAKENFS_TTL_SECS (3600),
+          KRAKENFS_PREFETCH_MB (64), KRAKENFS_PREFETCH_BUDGET_MB (1024), KRAKENFS_MOUNT_HELPER, KRAKEN_FAST_UNPACK_MB (2048).";
 
 /// What both front-ends share: the store, its maintenance controller and how they were set up.
 struct Server {
@@ -478,7 +624,7 @@ struct Server {
 /// Opens the store and sets up real-time sealing, compaction and the maintenance controller
 /// (not started yet: `start_services`, once the front-end serves). `port` is reported in
 /// status.json (0 for the kernel front-ends).
-fn setup(args: &[String], port: u16) -> anyhow::Result<Server> {
+fn setup(args: &[String], port: u16, is_nfs: bool, mountpoint: Option<std::path::PathBuf>) -> anyhow::Result<Server> {
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let auto = args.iter().any(|a| a == "--auto");
     let profile = arg("--profile").unwrap_or_else(|| if auto { "auto" } else { "max" }.into());
@@ -515,17 +661,26 @@ fn setup(args: &[String], port: u16) -> anyhow::Result<Server> {
     // and the open replays the intent log, as after a kill -9 (core/src/store/space.rs).
     {
         let store = store.clone();
-        // Tests of this path: a `test-poison` file in the store poisons it once (it is removed).
+        // Tests of this path: with KRAKEN_TEST_POISON set, a `test-poison` file in the store
+        // poisons it once (it is removed).
+        let test_poison = std::env::var_os("KRAKEN_TEST_POISON").is_some();
         let marker = std::path::Path::new(&args[1]).join("test-poison");
         std::thread::Builder::new().name("kraken-poison-watch".into()).spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            if marker.exists() && std::fs::remove_file(&marker).is_ok() {
-                kraken_core::store::space::note_error(&anyhow::anyhow!("test-poison: Previous I/O error occurred. Please close and re-open the database."));
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if test_poison && marker.exists() && std::fs::remove_file(&marker).is_ok() {
+                store.note_error(&anyhow::anyhow!("test-poison: Previous I/O error occurred. Please close and re-open the database."));
             }
-            if store.poisoned() {
+            if store.is_poisoned() {
                 let freed = store.release_space_reserve();
-                eprintln!("kraken-nfs: the metadata database failed on I/O ({} MiB free on the store's volume{}): exiting so that it is reopened",
+                eprintln!("kraken-nfs: the metadata database failed on I/O ({} MiB free on the store's volume{}): shutting down cleanly so that it is reopened",
                     store.volume_free() >> 20, if freed { ", space reserve released" } else { "" });
+                // Signal ourselves SIGTERM so KFS unmounts cleanly (no VQ_DEAD) before exiting
+                // with EXIT_STORE_REOPEN; fall back to forced unmount + hard exit if shutdown stalls > 25 s.
+                unsafe { libc::raise(libc::SIGTERM); }
+                std::thread::sleep(std::time::Duration::from_secs(25));
+                if let Some(ref mnt) = mountpoint {
+                    let _ = kfs::unmount(mnt);
+                }
                 std::process::exit(kraken_core::disk::EXIT_STORE_REOPEN);
             }
         })?;
@@ -552,6 +707,7 @@ fn setup(args: &[String], port: u16) -> anyhow::Result<Server> {
     let ctl = auto::Ctl::new(store.clone(), auto::Options {
         auto,
         port,
+        is_nfs,
         config: arg("--config").map(std::path::PathBuf::from),
         seal: !no_seal,
         seal_after,
@@ -576,15 +732,19 @@ impl Server {
     /// usage` and the app's disk map, AppleDouble absorption). `nfs_clients`: the volume is served
     /// over NFS, whose macOS client keeps extended attributes in `._` files only.
     fn start_services(&self, nfs_clients: bool) {
-        self.ctl.start();
+        // Bind the control socket BEFORE starting `status_loop` so any caller observing
+        // `status.json` `state == "running"` is guaranteed to find the socket already listening.
         let sock = kraken_core::disk::control_socket_path(&self.store.root);
         let _ = std::fs::remove_file(&sock);
         match tokio::net::UnixListener::bind(&sock) {
             Ok(l) => {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
                 tokio::spawn(control_loop(l, self.store.clone(), self.ctl.clone(), nfs_clients));
             }
             Err(e) => eprintln!("kraken-nfs: control socket {}: {e}", sock.display()),
         }
+        self.ctl.start();
     }
 
     fn describe(&self) -> String {
@@ -611,7 +771,9 @@ async fn wait_for_stop(ctl: Arc<auto::Ctl>, sig: &mut Signals, done: impl std::f
     tokio::pin!(done);
     loop {
         tokio::select! {
-            _ = sig.term.recv() => return 0,
+            _ = sig.term.recv() => {
+                return if ctl.store.poisoned() { kraken_core::disk::EXIT_STORE_REOPEN } else { 0 };
+            }
             _ = sig.int.recv() => return 0,
             _ = &mut done => return 0,
             _ = sig.hup.recv() => {
@@ -660,7 +822,21 @@ async fn main() -> anyhow::Result<()> {
         return serve_kfs(&args, frontend).await;
     }
     let port: u16 = arg("--port").and_then(|p| p.parse().ok()).unwrap_or(11111);
-    let server = setup(&args, port)?;
+    // Install signal handlers before opening the store (matching serve_kfs) so a stop request
+    // while opening closes the store cleanly instead of terminating mid-open.
+    let mut sig = signals()?;
+    let server = setup(&args, port, true, None)?;
+    let stop_requested = tokio::select! {
+        biased;
+        _ = sig.term.recv() => true,
+        _ = sig.int.recv() => true,
+        _ = std::future::ready(()) => false,
+    };
+    if stop_requested {
+        eprintln!("kraken-nfs: stop requested while the store opened: closing it");
+        let code = if server.store.is_poisoned() { kraken_core::disk::EXIT_STORE_REOPEN } else { 0 };
+        shutdown(server.ctl.clone(), code, || {}).await;
+    }
     // The macOS NFS client keeps extended attributes in `._` files: absorbed at the next kext start.
     let _ = std::fs::remove_file(server.store.root.join(kraken_core::store::APPLEDOUBLE_CLEAN));
     let fh_gen = auto::handle_generation(&server.store.root)?;
@@ -693,13 +869,39 @@ async fn main() -> anyhow::Result<()> {
     // SIGTERM / SIGINT: stop cleanly (see `shutdown`). SIGHUP: re-read the profile from --config.
     {
         let ctl = server.ctl.clone();
-        let mut sig = signals()?;
         tokio::spawn(async move {
             let code = wait_for_stop(ctl.clone(), &mut sig, std::future::pending()).await;
             shutdown(ctl, code, || {}).await;
         });
     }
-    let fs = KrakenFs { store: server.store.clone(), stats, dirs: quick_cache::sync::Cache::new(1 << 16), uid: unsafe { libc::getuid() }, gid: unsafe { libc::getgid() }, write_locks: (0..64).map(|_| tokio::sync::Mutex::new(())).collect(), activity: server.activity.clone(), fh_gen, ctl: server.ctl.clone() };
+    let fast = fast::FastUnpack::new(&server.store.root, server.ctl.fast_unpack_initial());
+    server.ctl.set_fast_unpack(fast.clone());
+    {
+        let (a, b) = (fast.clone(), fast.clone());
+        server.ctl.add_memory_user(
+            Box::new(move || a.idle_for()),
+            Box::new(move || {
+                b.evict_all();
+            }),
+        );
+    }
+    let dirs = Arc::new(quick_cache::sync::Cache::new(1 << 16));
+    {
+        let d = dirs.clone();
+        server.ctl.add_memory_user(Box::new(|| std::time::Duration::MAX), Box::new(move || d.clear()));
+    }
+    let fs = KrakenFs {
+        store: server.store.clone(),
+        stats,
+        dirs,
+        uid: unsafe { libc::getuid() },
+        gid: unsafe { libc::getgid() },
+        write_locks: (0..64).map(|_| tokio::sync::Mutex::new(())).collect(),
+        activity: server.activity.clone(),
+        fh_gen,
+        ctl: server.ctl.clone(),
+        fast,
+    };
     let mut listener = NFSTcpListener::bind(&format!("127.0.0.1:{port}"), fs).await?;
     if let Some(name) = arg("--export-name") {
         listener.with_export_name(&name);
@@ -735,7 +937,7 @@ async fn serve_kfs(args: &[String], frontend: kfs::Frontend) -> anyhow::Result<(
     // would repair the metadata database first.
     let mut sig = signals()?;
     let t_open = std::time::Instant::now();
-    let server = setup(args, 0)?;
+    let server = setup(args, 0, false, Some(mountpoint.clone()))?;
     eprintln!("kraken-nfs: store opened in {:.1} s", t_open.elapsed().as_secs_f64());
     let stop_requested = tokio::select! {
         biased;
@@ -745,7 +947,8 @@ async fn serve_kfs(args: &[String], frontend: kfs::Frontend) -> anyhow::Result<(
     };
     if stop_requested {
         eprintln!("kraken-nfs: stop requested while the store opened: closing it");
-        shutdown(server.ctl.clone(), 0, || {}).await;
+        let code = if server.store.poisoned() { kraken_core::disk::EXIT_STORE_REOPEN } else { 0 };
+        shutdown(server.ctl.clone(), code, || {}).await;
     }
     // Extended attributes written while the disk was served over NFS or macFUSE live in `._`
     // companion files; the kernel front-end serves them natively, so fold them in before mounting
@@ -790,13 +993,21 @@ async fn serve_kfs(args: &[String], frontend: kfs::Frontend) -> anyhow::Result<(
         _ = sig.term.recv() => ((&mut mounting).await?, true),
         _ = sig.int.recv() => ((&mut mounting).await?, true),
     };
+    let stop_code = if server.store.poisoned() { kraken_core::disk::EXIT_STORE_REOPEN } else { 0 };
     let mounted = match mounted {
-        Ok(m) if stop_early => shutdown(server.ctl.clone(), 0, move || m.stop()).await,
+        Ok(m) if stop_early => shutdown(server.ctl.clone(), stop_code, move || m.stop()).await,
         Ok(m) => m,
         Err(e) => {
             eprintln!("kraken-nfs: {e:#}");
             // The store was opened: close it cleanly (checkpoint) before failing.
-            shutdown(server.ctl.clone(), if stop_early { 0 } else { 1 }, || {}).await;
+            let code = if server.store.poisoned() {
+                kraken_core::disk::EXIT_STORE_REOPEN
+            } else if stop_early {
+                0
+            } else {
+                1
+            };
+            shutdown(server.ctl.clone(), code, || {}).await;
         }
     };
     let mount_secs = t_mount.elapsed().as_secs_f64();
@@ -823,35 +1034,104 @@ async fn serve_kfs(args: &[String], frontend: kfs::Frontend) -> anyhow::Result<(
     shutdown(server.ctl.clone(), code, move || mounted.stop()).await
 }
 
-/// Answers space-map queries: one JSON request line, one JSON reply. The map is kept in memory
-
 /// Answers control requests: one JSON request line, one JSON reply. `usage`: space-map queries
 /// (the map is kept in memory and rebuilt when the store changed and the copy is older than
-/// 10 s — a copy in progress does not trigger a rebuild per query). `set_option`: live options
-/// (`{"cmd":"set_option","name":"jpeg_xl","value":true}`). `absorb_appledouble`: AppleDouble
-/// absorption; with `nfs_clients` (the volume is served over NFS, whose macOS client reads
-/// extended attributes from `._` files only) only as a dry run or with `"force": true`.
+/// 120 s — a copy in progress does not trigger a rebuild per query). `set_option`: live options
+/// (`{"cmd":"set_option","name":"jpeg_xl","value":true}` or `"fast_unpack"`). `fast_evict` /
+/// `fast_unpack`: manage the NFS local unpack cache. `absorb_appledouble`: AppleDouble absorption;
+/// with `nfs_clients` (the volume is served over NFS, whose macOS client reads extended attributes
+/// from `._` files only) only as a dry run or with `"force": true`.
 async fn control_loop(listener: tokio::net::UnixListener, store: Arc<Store>, ctl: Arc<auto::Ctl>, nfs_clients: bool) {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    const MAX_CTL_LINE: u64 = 64 << 10;
     let cache: Arc<std::sync::Mutex<Option<Arc<kraken_core::store::UsageMap>>>> = Arc::new(std::sync::Mutex::new(None));
+    let build_lock: Arc<std::sync::Mutex<()>> = Arc::new(std::sync::Mutex::new(()));
+    // Cap concurrent JPEG XL estimate tasks so repeated requests cannot spawn unbounded thread pools.
+    let jxl_sem = Arc::new(tokio::sync::Semaphore::new(2));
     {
         // The Disk Map's usage map (~100 bytes an object) goes with the other caches when idle.
         let c = cache.clone();
-        ctl.add_memory_user(Box::new(|| std::time::Duration::MAX), Box::new(move || *c.lock().unwrap() = None));
+        ctl.add_memory_user(
+            Box::new(|| std::time::Duration::MAX),
+            Box::new(move || *c.lock().unwrap_or_else(|e| e.into_inner()) = None),
+        );
     }
     loop {
         let Ok((conn, _)) = listener.accept().await else { continue };
-        let (store, cache, ctl) = (store.clone(), cache.clone(), ctl.clone());
+        let (store, cache, build_lock, jxl_sem, ctl) =
+            (store.clone(), cache.clone(), build_lock.clone(), jxl_sem.clone(), ctl.clone());
         tokio::spawn(async move {
             let (rd, mut wr) = conn.into_split();
             let mut line = String::new();
-            if BufReader::new(rd).read_line(&mut line).await.is_err() {
+            let read_res = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                BufReader::new(rd.take(MAX_CTL_LINE + 1)).read_line(&mut line),
+            )
+            .await;
+            let Ok(Ok(n)) = read_res else { return };
+            if n == 0 || line.len() as u64 > MAX_CTL_LINE {
+                let _ = wr.write_all(b"{\"error\":\"request too large or empty\"}\n").await;
+                let _ = wr.shutdown().await;
                 return;
             }
-            let reply = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
-                let v: serde_json::Value = serde_json::from_str(line.trim())?;
+            let parsed: serde_json::Value = match serde_json::from_str(line.trim()) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = serde_json::json!({"error": format!("invalid JSON: {e}")});
+                    let _ = wr.write_all(format!("{msg}\n").as_bytes()).await;
+                    let _ = wr.shutdown().await;
+                    return;
+                }
+            };
+            let stream_progress = parsed["cmd"] == "usage" && parsed["progress"].as_bool().unwrap_or(false);
+            let jxl_permit = if parsed["cmd"] == kraken_core::disk::JXL_ESTIMATE_CMD {
+                match jxl_sem.acquire_owned().await {
+                    Ok(p) => Some(p),
+                    Err(_) => return,
+                }
+            } else {
+                None
+            };
+            // Per-request progress slot so clients hitting cache or waiting never observe another
+            // build's stale progress frames.
+            let req_progress: Arc<std::sync::Mutex<Option<(String, u8)>>> = Arc::new(std::sync::Mutex::new(None));
+            let progress_for_build = req_progress.clone();
+            let mut task = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
+                let _jxl_permit = jxl_permit;
+                let v = parsed;
                 if v["cmd"] == "set_option" {
                     return ctl.set_option(v["name"].as_str().unwrap_or(""), &v["value"]);
+                }
+                if v["cmd"] == "fast_evict" {
+                    let Some(fast) = ctl.fast_unpack() else {
+                        return Ok(serde_json::json!({"ok": true, "evicted_files": 0, "evicted_bytes": 0}));
+                    };
+                    let (files, bytes) = fast.evict_all();
+                    return Ok(serde_json::json!({
+                        "ok": true,
+                        "evicted_files": files,
+                        "evicted_bytes": bytes,
+                        "fast_unpack": fast.stats().to_json(),
+                    }));
+                }
+                if v["cmd"] == "fast_unpack" {
+                    let Some(fast) = ctl.fast_unpack() else {
+                        anyhow::bail!("fast_unpack is only available on the NFS front-end");
+                    };
+                    let ino = if let Some(ino) = v["ino"].as_u64() {
+                        ino
+                    } else if let Some(path) = v["path"].as_str() {
+                        store.lookup(path)?.ok_or_else(|| anyhow::anyhow!("path not found: {path}"))?
+                    } else {
+                        anyhow::bail!("fast_unpack requires integer \"ino\" or string \"path\"");
+                    };
+                    let unpacked = fast.unpack_now(ino, &store)?;
+                    return Ok(serde_json::json!({
+                        "ok": true,
+                        "ino": ino,
+                        "unpacked": unpacked,
+                        "fast_unpack": fast.stats().to_json(),
+                    }));
                 }
                 // Kernel front-end request counters; `"reset": true` zeroes them afterwards.
                 if v["cmd"] == "kfs_stats" {
@@ -877,18 +1157,76 @@ async fn control_loop(listener: tokio::net::UnixListener, store: Arc<Store>, ctl
                 }
                 let req: kraken_core::disk::UsageRequest = serde_json::from_value(v)?;
                 anyhow::ensure!(req.cmd == "usage", "unknown command {}", req.cmd);
-                let cached = cache.lock().unwrap().clone().filter(|m| m.epoch == store.epoch() || m.built_at.elapsed() < std::time::Duration::from_secs(10));
+                let started = std::time::Instant::now();
+                let fresh = |m: &Arc<kraken_core::store::UsageMap>| {
+                    if req.refresh {
+                        m.built_at >= started
+                    } else {
+                        m.epoch == store.epoch() || m.built_at.elapsed() < std::time::Duration::from_secs(120)
+                    }
+                };
+                // IMPORTANT: drop the `cache` MutexGuard BEFORE entering `match` (a guard in a
+                // `match` scrutinee lives for the whole match block and would self-deadlock!).
+                let cached = { cache.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(fresh) };
                 let map = match cached {
                     Some(m) => m,
                     None => {
-                        let m = Arc::new(store.usage_map()?);
-                        *cache.lock().unwrap() = Some(m.clone());
-                        m
+                        let _g = build_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let cached2 = { cache.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(fresh) };
+                        match cached2 {
+                            Some(m) => m,
+                            None => {
+                                struct ClearProgress(Arc<std::sync::Mutex<Option<(String, u8)>>>);
+                                impl Drop for ClearProgress {
+                                    fn drop(&mut self) {
+                                        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                    }
+                                }
+                                let _clear = ClearProgress(progress_for_build.clone());
+                                let m = Arc::new(store.usage_map_progress(|stage, pct| {
+                                    *progress_for_build.lock().unwrap_or_else(|e| e.into_inner()) = Some((stage.to_string(), pct));
+                                })?);
+                                *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(m.clone());
+                                m
+                            }
+                        }
                     }
                 };
                 kraken_core::disk::answer_usage(&store, &map, &req)
-            })
-            .await;
+            });
+            let reply = if stream_progress {
+                let mut tick = tokio::time::interval(std::time::Duration::from_millis(120));
+                let mut last_sent: Option<(String, u8)> = None;
+                let mut client_gone = false;
+                let mut result = None;
+                loop {
+                    tokio::select! {
+                        r = &mut task => {
+                            result = Some(r);
+                            break;
+                        }
+                        _ = tick.tick() => {
+                            let cur = { req_progress.lock().unwrap_or_else(|e| e.into_inner()).clone() };
+                            if let Some(p) = cur {
+                                if last_sent.as_ref() != Some(&p) {
+                                    let msg = serde_json::json!({"progress": p.1, "stage": p.0});
+                                    if wr.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
+                                        client_gone = true;
+                                        break;
+                                    }
+                                    last_sent = Some(p);
+                                }
+                            }
+                        }
+                    }
+                }
+                if client_gone {
+                    return;
+                }
+                result.unwrap()
+            } else {
+                task.await
+            };
             let v = match reply {
                 Ok(Ok(v)) => v,
                 Ok(Err(e)) => serde_json::json!({"error": format!("{e:#}")}),

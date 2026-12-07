@@ -38,34 +38,124 @@ struct UsageNode {
         }
     }
     func value(_ onSSD: Bool) -> Double { onSSD ? stored : logical }
+
+    mutating func sortChildren(onSSD: Bool) {
+        for i in children.indices {
+            children[i].sortChildren(onSSD: onSSD)
+        }
+        children.sort { a, b in
+            if a.kind == "other" && b.kind != "other" { return false }
+            if a.kind != "other" && b.kind == "other" { return true }
+            return a.value(onSSD) > b.value(onSSD)
+        }
+    }
 }
 
 /// Color by compression: incompressible (orange) … strongly compressed (green).
-func ratioColor(_ r: Double, kind: String = "dir") -> NSColor {
-    if kind == "files" || kind == "other" { return NSColor.systemGray }
+func ratioColor(_ r: Double, kind: String = "dir", files: Int = 0, logical: Double = 0) -> NSColor {
+    if kind == "other" { return NSColor.systemGray }
+    let base: NSColor
     switch r {
-    case ..<1.15: return NSColor.systemOrange
-    case ..<1.6: return NSColor.systemYellow
-    case ..<2.5: return NSColor.systemTeal
-    case ..<4.0: return NSColor.systemGreen
-    default: return NSColor(calibratedRed: 0.10, green: 0.62, blue: 0.32, alpha: 1)
+    case ..<1.15: base = NSColor.systemOrange
+    case ..<1.6: base = NSColor.systemYellow
+    case ..<2.5: base = NSColor.systemTeal
+    case ..<4.0: base = NSColor.systemGreen
+    default: base = NSColor(calibratedRed: 0.10, green: 0.62, blue: 0.32, alpha: 1)
+    }
+    if kind == "files" {
+        if files > 0 && logical > 0 {
+            return NSColor(name: nil) { appearance in
+                var resolved: NSColor = .systemGray
+                appearance.performAsCurrentDrawingAppearance {
+                    resolved = base.blended(withFraction: 0.45, of: .systemGray) ?? .systemGray
+                }
+                return resolved
+            }
+        }
+        return NSColor.systemGray
+    }
+    return base
+}
+
+/// Dynamic text color for compression ratio table cells so Light/Dark switches update live.
+func ratioTextColor(_ r: Double, kind: String = "dir", files: Int = 0, logical: Double = 0) -> NSColor {
+    NSColor(name: nil) { appearance in
+        var resolved: NSColor = .labelColor
+        appearance.performAsCurrentDrawingAppearance {
+            resolved = ratioColor(r, kind: kind, files: files, logical: logical)
+                .blended(withFraction: 0.25, of: .labelColor) ?? .labelColor
+        }
+        return resolved
     }
 }
 
 @MainActor
 final class SunburstView: NSView {
-    var root: UsageNode? { didSet { layoutArcs(); needsDisplay = true } }
-    var onSSD = false { didSet { layoutArcs(); needsDisplay = true } }
+    var root: UsageNode? {
+        didSet {
+            hovered = nil
+            layoutArcs()
+            invalidateCache()
+            needsDisplay = true
+        }
+    }
+    var onSSD = false {
+        didSet {
+            hovered = nil
+            layoutArcs()
+            invalidateCache()
+            needsDisplay = true
+        }
+    }
     var onOpen: ((UsageNode) -> Void)?
     var onUp: (() -> Void)?
     var onHover: ((UsageNode?) -> Void)?
 
-    private struct Arc { var ring: Int; var a0: CGFloat; var a1: CGFloat; var node: UsageNode }
+    private struct Arc {
+        var ring: Int
+        var a0: CGFloat
+        var a1: CGFloat
+        var node: UsageNode
+        var path: NSBezierPath?
+    }
     private var arcs: [Arc] = []
+    private var arcsByRing: [[Int]] = []
     private var hovered: Int?
     private let rings = 3
 
+    private var baseImage: NSImage?
+    private var cachedSize: NSSize = .zero
+    private var cachedScale: CGFloat = 0
+    private var cachedAppearance: NSAppearance.Name?
+
     override var isFlipped: Bool { false }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        if newSize != bounds.size { invalidateCache() }
+        super.setFrameSize(newSize)
+    }
+
+    override func layout() {
+        super.layout()
+        if bounds.size != cachedSize { invalidateCache() }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        baseImage = nil
+        needsDisplay = true
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        baseImage = nil
+        needsDisplay = true
+    }
+
+    private func invalidateCache() {
+        baseImage = nil
+        cachedSize = .zero
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -74,7 +164,7 @@ final class SunburstView: NSView {
     }
 
     private var center: CGPoint { CGPoint(x: bounds.midX, y: bounds.midY) }
-    private var maxR: CGFloat { min(bounds.width, bounds.height) / 2 - 8 }
+    private var maxR: CGFloat { max(0, min(bounds.width, bounds.height) / 2 - 8) }
     private var holeR: CGFloat { maxR * 0.28 }
     private func ringR(_ i: Int) -> (CGFloat, CGFloat) {
         let w = (maxR - holeR) / CGFloat(rings)
@@ -83,44 +173,122 @@ final class SunburstView: NSView {
 
     private func layoutArcs() {
         arcs = []
+        arcsByRing = Array(repeating: [], count: rings)
         guard let root else { return }
         func place(_ n: UsageNode, ring: Int, a0: CGFloat, a1: CGFloat) {
-            let total = max(n.value(onSSD), 1)
+            let childrenSum = n.children.reduce(0.0) { $0 + $1.value(onSSD) }
+            let total = max(n.value(onSSD), childrenSum, 1)
             var a = a0
             for c in n.children {
                 let span = (a1 - a0) * CGFloat(c.value(onSSD) / total)
-                if span > 0.004 {
-                    arcs.append(Arc(ring: ring, a0: a, a1: a + span, node: c))
-                    if ring + 1 < rings, c.isDir { place(c, ring: ring + 1, a0: a, a1: a + span) }
+                let end = min(a1, a + span)
+                if end - a > 0.004 {
+                    let idx = arcs.count
+                    arcs.append(Arc(ring: ring, a0: a, a1: end, node: c, path: nil))
+                    arcsByRing[ring].append(idx)
+                    if ring + 1 < rings, c.isDir { place(c, ring: ring + 1, a0: a, a1: end) }
                 }
-                a += span
+                a = end
             }
         }
         place(root, ring: 0, a0: 0, a1: 2 * .pi)
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor.windowBackgroundColor.setFill()
-        bounds.fill()
-        guard let root else { return }
-        for (i, arc) in arcs.enumerated() {
-            let (r0, r1) = ringR(arc.ring)
+    private func rebuildPaths() {
+        let c = center
+        for i in arcs.indices {
+            let (r0, r1) = ringR(arcs[i].ring)
+            guard r1 > r0 else { arcs[i].path = nil; continue }
             let p = NSBezierPath()
-            let d0 = arc.a0 * 180 / .pi + 90, d1 = arc.a1 * 180 / .pi + 90
-            p.appendArc(withCenter: center, radius: r1, startAngle: d0, endAngle: d1, clockwise: false)
-            p.appendArc(withCenter: center, radius: r0, startAngle: d1, endAngle: d0, clockwise: true)
+            let d0 = arcs[i].a0 * 180 / .pi + 90
+            let d1 = arcs[i].a1 * 180 / .pi + 90
+            p.appendArc(withCenter: c, radius: r1, startAngle: d0, endAngle: d1, clockwise: false)
+            p.appendArc(withCenter: c, radius: r0, startAngle: d1, endAngle: d0, clockwise: true)
             p.close()
-            var c = ratioColor(arc.node.ratio, kind: arc.node.kind)
-            c = c.blended(withFraction: CGFloat(arc.ring) * 0.18, of: .white) ?? c
-            if i == hovered { c = c.blended(withFraction: 0.35, of: .black) ?? c }
-            c.setFill()
-            p.fill()
-            NSColor.windowBackgroundColor.setStroke()
-            p.lineWidth = 1
-            p.stroke()
+            arcs[i].path = p
+        }
+        cachedSize = bounds.size
+    }
+
+    private func resolvedBaseColor(for arc: Arc) -> NSColor {
+        let raw = ratioColor(arc.node.ratio, kind: arc.node.kind, files: arc.node.files, logical: arc.node.logical)
+        return raw.blended(withFraction: CGFloat(arc.ring) * 0.18, of: .white) ?? raw
+    }
+
+    private func ensureBaseImage() {
+        let scale = window?.backingScaleFactor ?? 2.0
+        let appName = effectiveAppearance.name
+        if baseImage != nil && cachedSize == bounds.size && cachedScale == scale && cachedAppearance == appName {
+            return
+        }
+        if cachedSize != bounds.size { rebuildPaths() }
+        cachedScale = scale
+        cachedAppearance = appName
+
+        let w = Int(ceil(bounds.width * scale))
+        let h = Int(ceil(bounds.height * scale))
+        guard w > 0, h > 0,
+              let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let cg = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                 space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else {
+            baseImage = nil
+            return
+        }
+        let imageSize = NSSize(width: CGFloat(w) / scale, height: CGFloat(h) / scale)
+        cg.scaleBy(x: scale, y: scale)
+        let nsCtx = NSGraphicsContext(cgContext: cg, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = nsCtx
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            NSColor.windowBackgroundColor.setFill()
+            NSRect(origin: .zero, size: imageSize).fill()
+            for arc in arcs {
+                guard let p = arc.path else { continue }
+                resolvedBaseColor(for: arc).setFill()
+                p.fill()
+                NSColor.windowBackgroundColor.setStroke()
+                p.lineWidth = 1
+                p.stroke()
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        if let cgImage = cg.makeImage() {
+            baseImage = NSImage(cgImage: cgImage, size: imageSize)
+        } else {
+            baseImage = nil
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let root else {
+            NSColor.windowBackgroundColor.setFill()
+            bounds.fill()
+            return
+        }
+        ensureBaseImage()
+        if let baseImage {
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath.clip(bounds)
+            baseImage.draw(in: NSRect(origin: .zero, size: baseImage.size))
+            NSGraphicsContext.restoreGraphicsState()
+        } else {
+            NSColor.windowBackgroundColor.setFill()
+            bounds.fill()
+        }
+        if let h = hovered, h < arcs.count, let p = arcs[h].path {
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                let base = resolvedBaseColor(for: arcs[h])
+                let c = base.blended(withFraction: 0.35, of: .black) ?? base
+                c.setFill()
+                p.fill()
+                NSColor.windowBackgroundColor.setStroke()
+                p.lineWidth = 1
+                p.stroke()
+            }
         }
         // Center: the current folder.
-        let hole = NSBezierPath(ovalIn: NSRect(x: center.x - holeR + 2, y: center.y - holeR + 2, width: (holeR - 2) * 2, height: (holeR - 2) * 2))
+        let hole = NSBezierPath(ovalIn: NSRect(x: center.x - holeR + 2, y: center.y - holeR + 2, width: max(0, (holeR - 2) * 2), height: max(0, (holeR - 2) * 2)))
         NSColor.controlBackgroundColor.setFill()
         hole.fill()
         let para = NSMutableParagraphStyle()
@@ -138,11 +306,16 @@ final class SunburstView: NSView {
         let dx = p.x - center.x, dy = p.y - center.y
         let r = sqrt(dx * dx + dy * dy)
         guard r > holeR, r < maxR else { return nil }
+        let w = (maxR - holeR) / CGFloat(rings)
+        guard w > 0 else { return nil }
+        let ring = Int((r - holeR) / w)
+        guard ring >= 0, ring < rings, ring < arcsByRing.count else { return nil }
+        let (r0, r1) = ringR(ring)
+        guard r >= r0 && r <= r1 else { return nil }
         var a = atan2(dy, dx) - .pi / 2
         while a < 0 { a += 2 * .pi }
-        return arcs.firstIndex { arc in
-            let (r0, r1) = ringR(arc.ring)
-            return r >= r0 && r <= r1 && a >= arc.a0 && a < arc.a1
+        return arcsByRing[ring].first { i in
+            a >= arcs[i].a0 && a < arcs[i].a1
         }
     }
 
@@ -156,9 +329,11 @@ final class SunburstView: NSView {
     }
 
     override func mouseExited(with event: NSEvent) {
-        hovered = nil
-        needsDisplay = true
-        onHover?(nil)
+        if hovered != nil {
+            hovered = nil
+            needsDisplay = true
+            onHover?(nil)
+        }
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -171,12 +346,13 @@ final class SunburstView: NSView {
 
 /// Horizontal share bar drawn in the list.
 final class ShareBar: NSView {
-    var fraction: Double = 0
-    var color: NSColor = .systemGreen
+    var fraction: Double = 0 { didSet { needsDisplay = true } }
+    var color: NSColor = .systemGreen { didSet { needsDisplay = true } }
     override func draw(_ dirtyRect: NSRect) {
         let r = bounds.insetBy(dx: 0, dy: bounds.height * 0.3)
         NSColor.quaternaryLabelColor.setFill()
         NSBezierPath(roundedRect: r, xRadius: 2, yRadius: 2).fill()
+        guard fraction > 0 else { return }
         color.setFill()
         NSBezierPath(roundedRect: NSRect(x: r.minX, y: r.minY, width: max(2, r.width * CGFloat(min(1, fraction))), height: r.height), xRadius: 2, yRadius: 2).fill()
     }
@@ -197,12 +373,18 @@ final class UsageWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTa
     private let pathLabel = NSTextField(labelWithString: "Kraken Disk")
     private let infoLabel = NSTextField(labelWithString: "")
     private let upButton = NSButton(title: "↑ Up", target: nil, action: nil)
+    private let refreshButton = NSButton(title: "↻", target: nil, action: nil)
     private let finderButton = NSButton(title: "Show in Finder", target: nil, action: nil)
     private let metric = NSSegmentedControl(labels: ["Size", "On SSD"], trackingMode: .selectOne, target: nil, action: nil)
     private let spinner = NSProgressIndicator()
+    private let progressOverlay = NSStackView()
+    private let progressBar = NSProgressIndicator()
+    private let progressLabel = NSTextField(labelWithString: "Reading the disk map…")
     private var node: UsageNode?
     private var path = "/"
     private var request: Command?
+    private var loadGeneration = 0
+    private var hasPresented = false
 
     private override init() {
         win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1060, height: 620), styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
@@ -216,6 +398,8 @@ final class UsageWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTa
 
     private func build() {
         upButton.target = self; upButton.action = #selector(goUp)
+        refreshButton.target = self; refreshButton.action = #selector(refreshMap)
+        refreshButton.toolTip = "Refresh disk map"
         finderButton.target = self; finderButton.action = #selector(showInFinder)
         metric.selectedSegment = 0
         metric.target = self; metric.action = #selector(metricChanged)
@@ -238,12 +422,12 @@ final class UsageWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTa
         })
         legend.spacing = 10
 
-        let top = NSStackView(views: [upButton, pathLabel, spinner, NSView(), metric, finderButton])
+        let top = NSStackView(views: [upButton, refreshButton, pathLabel, spinner, NSView(), metric, finderButton])
         top.spacing = 8
         top.setHuggingPriority(.defaultLow, for: .horizontal)
         pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        sunburst.onOpen = { [weak self] n in self?.load(n.path) }
+        sunburst.onOpen = { [weak self] n in self?.openNode(n) }
         sunburst.onUp = { [weak self] in self?.goUp() }
         sunburst.onHover = { [weak self] n in self?.showInfo(n) }
 
@@ -273,6 +457,30 @@ final class UsageWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTa
         split.addArrangedSubview(scroll)
         sunburst.widthAnchor.constraint(greaterThanOrEqualToConstant: 320).isActive = true
 
+        // Centered progress indicator over the sunburst area during initial/cold map build.
+        progressBar.style = .bar
+        progressBar.isIndeterminate = false
+        progressBar.minValue = 0
+        progressBar.maxValue = 100
+        progressBar.doubleValue = 0
+        progressBar.controlSize = .regular
+        progressBar.widthAnchor.constraint(equalToConstant: 240).isActive = true
+        progressLabel.font = .systemFont(ofSize: 12)
+        progressLabel.textColor = .secondaryLabelColor
+        progressLabel.alignment = .center
+        progressOverlay.orientation = .vertical
+        progressOverlay.alignment = .centerX
+        progressOverlay.spacing = 8
+        progressOverlay.addArrangedSubview(progressLabel)
+        progressOverlay.addArrangedSubview(progressBar)
+        progressOverlay.translatesAutoresizingMaskIntoConstraints = false
+        progressOverlay.isHidden = true
+        sunburst.addSubview(progressOverlay)
+        NSLayoutConstraint.activate([
+            progressOverlay.centerXAnchor.constraint(equalTo: sunburst.centerXAnchor),
+            progressOverlay.centerYAnchor.constraint(equalTo: sunburst.centerYAnchor),
+        ])
+
         let bottom = NSStackView(views: [infoLabel, NSView(), legend])
         let root = NSStackView(views: [top, split, bottom])
         root.orientation = .vertical
@@ -286,37 +494,94 @@ final class UsageWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTa
     }
 
     private func present() {
-        win.center()
+        if !hasPresented {
+            hasPresented = true
+            win.center()
+        }
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         load(path)
     }
 
     func windowWillClose(_ notification: Notification) {
+        loadGeneration += 1
         request?.cancel()
+        request = nil
+        spinner.stopAnimation(nil)
+        progressOverlay.isHidden = true
     }
 
     // MARK: data
 
-    private func load(_ p: String) {
+    private func applyNode(_ n: UsageNode) {
+        path = n.path
+        node = n
+        progressOverlay.isHidden = true
+        pathLabel.stringValue = n.path == "/" ? "Kraken Disk" : "Kraken Disk" + n.path.replacingOccurrences(of: "/", with: " ▸ ")
+        upButton.isEnabled = n.path != "/"
+        sunburst.root = n
+        table.reloadData()
+        showInfo(nil)
+    }
+
+    private func openNode(_ c: UsageNode) {
+        if !c.children.isEmpty || (c.files == 0 && c.dirs == 0) {
+            applyNode(c)
+            if c.files == 0 && c.dirs == 0 {
+                loadGeneration += 1
+                request?.cancel()
+                request = nil
+                spinner.stopAnimation(nil)
+            } else {
+                load(c.path, silent: true)
+            }
+        } else {
+            load(c.path)
+        }
+    }
+
+    private func load(_ p: String, refresh: Bool = false, silent: Bool = false) {
         guard let cli = Paths.kraken else { infoLabel.stringValue = "The kraken tool was not found."; return }
+        loadGeneration += 1
+        let gen = loadGeneration
         request?.cancel()
         spinner.startAnimation(nil)
-        infoLabel.stringValue = "Reading the disk map…"
-        request = runCLI(cli, Paths.cliArgs + ["disk", "usage", p, "--depth", "3", "--limit", "24", "--json"] + Paths.diskArgs, timeout: 180) { [weak self] r in
-            guard let self else { return }
+        if !silent {
+            infoLabel.stringValue = "Reading the disk map…"
+            if node == nil {
+                progressBar.doubleValue = 0
+                progressLabel.stringValue = "Reading the disk map…"
+                progressOverlay.isHidden = false
+            }
+        }
+        var args = Paths.cliArgs + ["disk", "usage", p, "--depth", "3", "--limit", "24", "--sort", metric.selectedSegment == 1 ? "stored" : "logical", "--progress"]
+        if refresh { args.append("--refresh") }
+        args.append("--json")
+        args += Paths.diskArgs
+        request = runCLI(cli, args, timeout: 180, onLine: { [weak self] line in
+            guard let self, gen == self.loadGeneration else { return }
+            guard line.hasPrefix("progress: ") else { return }
+            let rest = line.dropFirst("progress: ".count)
+            let parts = rest.split(separator: " ", maxSplits: 1)
+            guard let pct = parts.first.flatMap({ Double($0) }) else { return }
+            let stage = parts.count > 1 ? String(parts[1]) : "Reading the disk map…"
+            self.progressBar.doubleValue = pct
+            self.progressLabel.stringValue = "\(stage) \(Int(pct))%"
+            if !silent || self.node == nil {
+                self.infoLabel.stringValue = "\(stage) (\(Int(pct))%)"
+            }
+        }) { [weak self] r in
+            guard let self, gen == self.loadGeneration else { return }
+            self.request = nil
             self.spinner.stopAnimation(nil)
+            self.progressOverlay.isHidden = true
             guard r.ok, let data = r.stdout.data(using: .utf8), let json = try? JSONSerialization.jsonObject(with: data), let n = UsageNode(json) else {
-                self.infoLabel.stringValue = "Could not read the map: \(r.failureReason ?? r.stdout.prefix(200).description)"
+                if !silent || self.node == nil {
+                    self.infoLabel.stringValue = "Could not read the map: \(r.failureReason ?? r.stdout.prefix(200).description)"
+                }
                 return
             }
-            self.path = n.path
-            self.node = n
-            self.pathLabel.stringValue = n.path == "/" ? "Kraken Disk" : "Kraken Disk" + n.path.replacingOccurrences(of: "/", with: " ▸ ")
-            self.upButton.isEnabled = n.path != "/"
-            self.sunburst.root = n
-            self.table.reloadData()
-            self.showInfo(nil)
+            self.applyNode(n)
         }
     }
 
@@ -334,15 +599,26 @@ final class UsageWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTa
         load("/" + parts.joined(separator: "/"))
     }
 
+    @objc private func refreshMap() {
+        load(path, refresh: true)
+    }
+
     @objc private func metricChanged() {
-        sunburst.onSSD = metric.selectedSegment == 1
+        let onSSD = metric.selectedSegment == 1
+        if var n = node {
+            n.sortChildren(onSSD: onSSD)
+            node = n
+        }
+        sunburst.onSSD = onSSD
+        if let n = node { sunburst.root = n }
         table.reloadData()
+        load(path, silent: true)
     }
 
     @objc private func openRow() {
         guard let n = node, table.clickedRow >= 0, table.clickedRow < n.children.count else { return }
         let c = n.children[table.clickedRow]
-        if c.isDir { load(c.path) } else { reveal(c.kind == "file" ? c.path : n.path) }
+        if c.isDir { openNode(c) } else { reveal(c.kind == "file" ? c.path : n.path) }
     }
 
     @objc private func showInFinder() {
@@ -364,17 +640,28 @@ final class UsageWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTa
     func numberOfRows(in tableView: NSTableView) -> Int { node?.children.count ?? 0 }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard let n = node, let id = tableColumn?.identifier.rawValue, row < n.children.count else { return nil }
+        guard let n = node, let colId = tableColumn?.identifier, row < n.children.count else { return nil }
+        let id = colId.rawValue
         let c = n.children[row]
         let onSSD = metric.selectedSegment == 1
         if id == "bar" {
-            let b = ShareBar()
+            let b = (tableView.makeView(withIdentifier: colId, owner: self) as? ShareBar) ?? {
+                let v = ShareBar()
+                v.identifier = colId
+                return v
+            }()
             b.fraction = c.value(onSSD) / max(1, n.value(onSSD))
-            b.color = ratioColor(c.ratio, kind: c.kind)
+            b.color = ratioColor(c.ratio, kind: c.kind, files: c.files, logical: c.logical)
             return b
         }
-        let t = NSTextField(labelWithString: "")
-        t.lineBreakMode = .byTruncatingMiddle
+        let t = (tableView.makeView(withIdentifier: colId, owner: self) as? NSTextField) ?? {
+            let v = NSTextField(labelWithString: "")
+            v.identifier = colId
+            v.lineBreakMode = .byTruncatingMiddle
+            return v
+        }()
+        t.textColor = .labelColor
+        t.alignment = .left
         switch id {
         case "name":
             let icon = c.isDir ? (c.name.hasSuffix(".app") ? "▣ " : "▸ ") : (c.kind == "file" ? "◦ " : "  ")
@@ -385,7 +672,7 @@ final class UsageWindow: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTa
         case "ratio":
             t.stringValue = Fmt.ratio(c.ratio)
             t.alignment = .right
-            t.textColor = ratioColor(c.ratio, kind: c.kind).blended(withFraction: 0.25, of: .labelColor) ?? .labelColor
+            t.textColor = ratioTextColor(c.ratio, kind: c.kind, files: c.files, logical: c.logical)
         case "files": t.stringValue = c.kind == "file" ? "" : Fmt.count(c.files); t.alignment = .right
         default: break
         }

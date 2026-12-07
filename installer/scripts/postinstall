@@ -4,12 +4,14 @@
 #   new install  -> kraken disk setup (store ~/Library/Kraken/Disk, volume ~/Kraken Disk, profile
 #                   auto, LaunchAgent com.kraken.disk), start-at-login for the app, launch the app,
 #                   open the disk in Finder;
-#   update       -> kraken disk upgrade (new binaries; the running disk hands its mount over to
-#                   them in seconds, no unmount), relaunch the app.
+#   update       -> kraken disk upgrade (new binaries; NFS hands its mount over in seconds without
+#                   unmounting; kext restarts when idle or stages new binaries for next restart),
+#                   relaunch the app.
 #   kernel mode  -> when SIP allows ad-hoc kexts ("Kext Signing: disabled"), the bundled KrakenFS
-#                   kext + mount helper are installed (krakenfs/install.sh); they become active after
-#                   the user approves them in System Settings and restarts. Until then (and whenever
-#                   the kext is missing) the disk is served over NFS, same data, same path.
+#                   kext + mount helper + boot loader LaunchDaemon are installed (krakenfs/install.sh);
+#                   they become active immediately (exit 0) or after approval in System Settings and
+#                   a restart (exit 27/28). Until then (and whenever the kext is unavailable) the disk
+#                   is served over NFS, same data, same path.
 # A failed disk setup does not fail the installation: the app is installed either way and shows
 # the error and a "Set Up Disk…" button. Output goes to /var/log/install.log and
 # ~/Library/Logs/Kraken/install.log. $3 = target volume.
@@ -36,6 +38,10 @@ if [ "$(id -u)" = 0 ]; then
     esac
     USER_ID=$(id -u "$USER_NAME") || exit 0
     USER_HOME=$(dscl . -read "/Users/$USER_NAME" NFSHomeDirectory | sed -n 's/^NFSHomeDirectory: //p')
+    if [ -z "$USER_HOME" ] || [ ! -d "$USER_HOME" ]; then
+        say "could not determine home directory for $USER_NAME: per-user setup skipped"
+        exit 0
+    fi
     as_user() { launchctl asuser "$USER_ID" sudo -u "$USER_NAME" -H "$@"; }
     LAUNCHAGENTS="$USER_HOME/Library/LaunchAgents"
 elif [ "${KRAKEN_PKG_TEST:-}" = 1 ]; then
@@ -64,15 +70,18 @@ KFS_INSTALL="$APP/Contents/Resources/krakenfs/install.sh"
 KFS_NEW="$APP/Contents/Resources/krakenfs/build"
 KFS_OLD=/Library/Filesystems/krakenfs.fs/Contents
 KFS_BOOT=/Library/LaunchDaemons/com.kraken.krakenfs.load.plist
-KFS_RESTART=0
-kfs_mounted() { mount | grep -q '(krakenfs'; }
-# The user's own disk mounted by the kext (not some other krakenfs volume).
-user_kfs_mounted() {
-    MNT=$(as_user "$KRAKEN" disk status --json 2>/dev/null | /usr/bin/python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("mountpoint","") if d.get("mounted") and d.get("frontend")=="kext" else "")' 2>/dev/null)
-    [ -n "$MNT" ]
-}
+BOOT_DAEMON_LABEL="com.kraken.disk.${USER_NAME}"
+BOOT_DAEMON_PLIST=${KRAKEN_PKG_BOOT_DAEMON_PLIST:-/Library/LaunchDaemons/${BOOT_DAEMON_LABEL}.plist}
+USER_CONFIG="$USER_HOME/Library/Application Support/Kraken/disk.toml"
+BOOT_DAEMON=0
+if [ $TEST = 0 ] && [ -f "$BOOT_DAEMON_PLIST" ]; then
+    BOOT_DAEMON=1
+fi
 # Something the user sees (the Installer shows nothing of this script's output).
-tell_user() { as_user /usr/bin/osascript -e "display alert \"Kraken\" message \"$1\" giving up after 600" >/dev/null 2>&1 & }
+tell_user() {
+    _msg=$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    as_user /usr/bin/osascript -e "display alert \"Kraken\" message \"$_msg\" giving up after 600" >/dev/null 2>&1 &
+}
 kfs_same() {
     cmp -s "$KFS_NEW/KrakenFS.kext/Contents/MacOS/KrakenFS" "$KFS_OLD/Extensions/KrakenFS.kext/Contents/MacOS/KrakenFS" &&
     cmp -s "$KFS_NEW/KrakenFS.kext/Contents/Info.plist" "$KFS_OLD/Extensions/KrakenFS.kext/Contents/Info.plist" &&
@@ -81,51 +90,112 @@ kfs_same() {
 if [ $TEST = 0 ] && [ -x "$KFS_INSTALL" ]; then
     if ! csrutil status 2>/dev/null | grep -q "Kext Signing: disabled"; then
         log "kernel mode not installed: SIP kext signing is enabled (the disk uses NFS; see docs/MAX-VERSION.md)"
-    elif kfs_same; then
+    elif kfs_same && [ -f "$KFS_BOOT" ] && grep -qF -- "<string>-p</string>" "$KFS_BOOT"; then
         log "the KrakenFS kernel extension is up to date"
     else
-        # install.sh does not replace the kext under a mounted krakenfs volume: stop the disk for
-        # the update — only if no program uses it (never pull files out from under a program).
-        # Another krakenfs volume (not the user's disk) blocks the update anyway: then leave the
-        # disk alone.
-        if user_kfs_mounted && ! mount | grep '(krakenfs' | grep -vqF " on $MNT (krakenfs"; then
-            log "stopping Kraken Disk to update the KrakenFS kernel extension"
-            OUT=$(as_user "$KRAKEN" disk stop --if-idle 2>&1); SRC=$?; log "$OUT"
-            # Started again below whatever happens next (it was running).
-            [ $SRC = 0 ] && KFS_RESTART=1
-        fi
-        if kfs_mounted; then
-            log "the KrakenFS kernel extension was NOT updated: a krakenfs volume is in use (see above). Quit the programs that use it and run the installer again"
-            tell_user "The kernel extension was not updated because programs are using Kraken Disk. Everything else was installed. To finish, quit those programs and run the installer again (details: ~/Library/Logs/Kraken/install.log)."
-        elif [ -f "$KFS_BOOT" ]; then
-            log "updating the KrakenFS kernel extension (kernel mode, loaded at boot; restart the Mac to activate it)"
-            log "$("$KFS_INSTALL" 2>&1)"
-            tell_user "The Kraken kernel extension was updated. Restart the Mac to start using it (if macOS asks, allow it in System Settings → Privacy & Security first)."
+        # Stage the kext directly on disk and install /Library/LaunchDaemons/com.kraken.krakenfs.load.plist
+        # on both fresh installs and updates: on Apple Silicon macOS a loaded kext runs from the
+        # booted Auxiliary Kernel Collection in memory, so updating /Library/Filesystems/krakenfs.fs
+        # and running kmutil never disrupts a mounted volume.
+        KFS_ALREADY=0
+        [ -d "$KFS_OLD/Extensions/KrakenFS.kext" ] && KFS_ALREADY=1
+        if [ $KFS_ALREADY = 1 ]; then
+            log "updating the KrakenFS kernel extension (kernel mode, loaded at boot; takes effect after restart)"
         else
-            # First install: no load at every boot until one manual load + mount cycle has worked
-            # (a panicking kext loaded at boot would panic every boot). Kept once it was enabled.
-            log "installing the KrakenFS kernel extension (kernel mode; boot loading is enabled after the first successful test)"
-            log "$(KRAKENFS_NO_BOOT_LOAD=1 "$KFS_INSTALL" 2>&1)"
+            log "installing the KrakenFS kernel extension (kernel mode, loaded at boot)"
         fi
+        KFS_OUT=$("$KFS_INSTALL" 2>&1); KFS_RC=$?
+        log "$KFS_OUT"
+        case "$KFS_RC" in
+            0)
+                log "KrakenFS kernel extension loaded and ready"
+                if [ $KFS_ALREADY = 1 ]; then
+                    tell_user "Kraken was updated (including the KrakenFS kernel extension)."
+                fi
+                ;;
+            27|28)
+                log "KrakenFS kernel extension staged (kmutil exit $KFS_RC: approval and/or restart required)"
+                if [ $KFS_ALREADY = 1 ]; then
+                    tell_user "Kraken was updated (including the kernel extension). Restart the Mac when convenient to activate the new kernel extension (if macOS asks, allow it in System Settings → Privacy & Security first)."
+                else
+                    tell_user "The Kraken kernel extension was installed. Allow it in System Settings → Privacy & Security and restart the Mac to enable kernel mode (until then, Kraken Disk runs in NFS compatibility mode)."
+                fi
+                ;;
+            *)
+                log "error: KrakenFS kernel extension install failed (exit $KFS_RC)"
+                tell_user "The Kraken kernel extension could not be installed (exit $KFS_RC). Kraken Disk will continue running in compatibility mode (details: ~/Library/Logs/Kraken/install.log)."
+                ;;
+        esac
     fi
 fi
 
+stage_disk_binaries() {
+    _label="$1"
+    _dir="$USER_HOME/Library/Application Support/Kraken/bin/$_label"
+    _nfs="$APP/Contents/Resources/kraken-nfs"
+    [ -x "$KRAKEN" ] && [ -x "$_nfs" ] || return 1
+    if [ $TEST = 0 ]; then
+        _grp=$(id -gn "$USER_NAME" 2>/dev/null || echo staff)
+        mkdir -p "$_dir" || return 1
+        chown "$USER_NAME:$_grp" \
+            "$USER_HOME/Library/Application Support/Kraken" \
+            "$USER_HOME/Library/Application Support/Kraken/bin" \
+            "$_dir" 2>/dev/null || true
+        cp -p "$KRAKEN" "$_dir/.kraken.new.$$" \
+            && chmod 755 "$_dir/.kraken.new.$$" \
+            && chown "$USER_NAME:$_grp" "$_dir/.kraken.new.$$" \
+            && mv -f "$_dir/.kraken.new.$$" "$_dir/kraken" \
+            || { rm -f "$_dir/.kraken.new.$$"; return 1; }
+        cp -p "$_nfs" "$_dir/.kraken-nfs.new.$$" \
+            && chmod 755 "$_dir/.kraken-nfs.new.$$" \
+            && chown "$USER_NAME:$_grp" "$_dir/.kraken-nfs.new.$$" \
+            && mv -f "$_dir/.kraken-nfs.new.$$" "$_dir/kraken-nfs" \
+            || { rm -f "$_dir/.kraken-nfs.new.$$"; return 1; }
+    else
+        as_user mkdir -p "$_dir" || return 1
+        as_user cp -p "$KRAKEN" "$_dir/.kraken.new.$$" \
+            && as_user chmod 755 "$_dir/.kraken.new.$$" \
+            && as_user mv -f "$_dir/.kraken.new.$$" "$_dir/kraken" \
+            || { rm -f "$_dir/.kraken.new.$$"; return 1; }
+        as_user cp -p "$_nfs" "$_dir/.kraken-nfs.new.$$" \
+            && as_user chmod 755 "$_dir/.kraken-nfs.new.$$" \
+            && as_user mv -f "$_dir/.kraken-nfs.new.$$" "$_dir/kraken-nfs" \
+            || { rm -f "$_dir/.kraken-nfs.new.$$"; return 1; }
+    fi
+    return 0
+}
+
 STATUS=$(as_user "$KRAKEN" disk status --json 2>/dev/null)
-if printf '%s' "$STATUS" | grep -q '"configured": true'; then
+CONFIGURED=$(printf '%s' "$STATUS" | /usr/bin/plutil -extract configured raw -o - - 2>/dev/null)
+STATUS_LABEL=$(printf '%s' "$STATUS" | /usr/bin/plutil -extract label raw -o - - 2>/dev/null)
+if [ "$CONFIGURED" = "true" ]; then
     FRESH=0
-    log "updating the installed disk"
-    OUT=$(as_user "$KRAKEN" disk upgrade 2>&1); RC=$?
-    if [ $KFS_RESTART = 1 ]; then
-        # Stopped above for the kext update (upgrade leaves a stopped disk stopped): start it.
+    if [ $BOOT_DAEMON = 1 ]; then
+        STAGE_LABEL="$BOOT_DAEMON_LABEL"
+        log "updating the installed boot LaunchDaemon ($BOOT_DAEMON_LABEL)"
+        OUT=$("$KRAKEN" --config "$USER_CONFIG" disk upgrade --label "$BOOT_DAEMON_LABEL" --user "$USER_NAME" 2>&1); RC=$?
+    else
+        STAGE_LABEL="${STATUS_LABEL:-com.kraken.disk}"
+        log "updating the installed disk"
+        OUT=$(as_user "$KRAKEN" disk upgrade 2>&1); RC=$?
+    fi
+    if [ $RC != 0 ] && printf '%s' "$OUT" | grep -qiE 'is in use by:|busy'; then
         log "$OUT"
-        OUT=$(as_user "$KRAKEN" disk start 2>&1); RC=$?
+        if stage_disk_binaries "$STAGE_LABEL"; then
+            log "Kraken Disk is currently in use; staged updated kraken and kraken-nfs into bin/$STAGE_LABEL (active on next restart or reboot)"
+            OUT=""
+            RC=0
+        else
+            log "error: failed to stage updated binaries into bin/$STAGE_LABEL while disk was in use"
+        fi
     fi
 else
     FRESH=1
     log "creating Kraken Disk"
     OUT=$(as_user "$KRAKEN" --profile auto disk setup 2>&1); RC=$?
+    log "note: Kraken Disk mounts at user login by default; enable 'Mount at Mac startup (before login)' in Preferences or run 'sudo kraken disk boot-daemon install' to mount before login"
 fi
-log "$OUT"
+[ -n "$OUT" ] && log "$OUT"
 [ $RC = 0 ] || log "disk setup did not finish (exit $RC): Kraken shows the details and a retry when it opens"
 
 # The app itself: start at login on a new install (the same LaunchAgent the app's Preferences
@@ -160,7 +230,7 @@ if [ $FRESH = 1 ] || [ -f "$PLIST" ]; then
 </dict>
 </plist>
 EOF
-    if plutil -lint "$PLIST" >/dev/null; then log "start at login: $PLIST"; else log "error: invalid $PLIST"; fi
+    if as_user /usr/bin/plutil -lint "$PLIST" >/dev/null; then log "start at login: $PLIST"; else log "error: invalid $PLIST"; fi
 fi
 
 if [ $TEST = 1 ]; then

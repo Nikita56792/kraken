@@ -29,6 +29,7 @@ use std::fs::Metadata;
 use std::io::{Read, Write};
 use std::os::macos::fs::MetadataExt;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -226,7 +227,7 @@ impl PathConfig {
     /// Optimizer options for this tree (built-in excludes included).
     pub fn options(&self, apply: bool) -> Result<apfs::Options> {
         ensure!(!self.path.trim().is_empty(), "path is empty");
-        ensure!((0.0..1.0).contains(&self.min_gain), "min_gain must be in [0, 1)");
+        ensure!(self.min_gain.is_finite() && (0.0..1.0).contains(&self.min_gain), "min_gain must be in [0, 1)");
         let mut exclude: Vec<String> = BUILTIN_EXCLUDES.iter().map(|s| s.to_string()).collect();
         for e in &self.excludes {
             ensure!(!e.is_empty() && !e.contains('\0'), "invalid exclude {e:?}");
@@ -301,22 +302,75 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
 /// run-once` uses the same config and state as the user.
 pub fn home_dir() -> Result<PathBuf> {
     if unsafe { libc::geteuid() } == 0 {
-        if let Some(h) = std::env::var("SUDO_USER").ok().and_then(|u| CString::new(u).ok()).and_then(|u| pw_home(unsafe { libc::getpwnam(u.as_ptr()) })) {
+        if let Some(h) = std::env::var("SUDO_USER").ok().filter(|u| !u.is_empty()).and_then(|u| pw_home_by_name(&u)) {
             return Ok(h);
         }
     }
+    let uid = unsafe { libc::getuid() };
     if let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        return Ok(h.into());
+        if uid == 0 || Path::new(&h) != Path::new("/var/root") {
+            return Ok(h.into());
+        }
     }
-    pw_home(unsafe { libc::getpwuid(libc::getuid()) }).context("cannot determine home directory")
+    pw_home_by_uid(uid).context("cannot determine home directory")
 }
 
-fn pw_home(pw: *mut libc::passwd) -> Option<PathBuf> {
-    if pw.is_null() {
-        return None;
+fn pw_home_by_name(name: &str) -> Option<PathBuf> {
+    let cname = CString::new(name).ok()?;
+    let mut size = 4096usize;
+    loop {
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut buf = vec![0u8; size];
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe { libc::getpwnam_r(cname.as_ptr(), &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut res) };
+        if rc == libc::ERANGE && size < 65536 {
+            size *= 2;
+            continue;
+        }
+        if rc != 0 || res.is_null() || pwd.pw_dir.is_null() {
+            return None;
+        }
+        let dir = unsafe { CStr::from_ptr(pwd.pw_dir) };
+        return Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())));
     }
-    let dir = unsafe { CStr::from_ptr((*pw).pw_dir) };
-    Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
+}
+
+fn pw_uid_by_name(name: &str) -> Option<u32> {
+    let cname = CString::new(name).ok()?;
+    let mut size = 4096usize;
+    loop {
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut buf = vec![0u8; size];
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe { libc::getpwnam_r(cname.as_ptr(), &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut res) };
+        if rc == libc::ERANGE && size < 65536 {
+            size *= 2;
+            continue;
+        }
+        if rc != 0 || res.is_null() {
+            return None;
+        }
+        return Some(pwd.pw_uid);
+    }
+}
+
+fn pw_home_by_uid(uid: u32) -> Option<PathBuf> {
+    let mut size = 4096usize;
+    loop {
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut buf = vec![0u8; size];
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut res) };
+        if rc == libc::ERANGE && size < 65536 {
+            size *= 2;
+            continue;
+        }
+        if rc != 0 || res.is_null() || pwd.pw_dir.is_null() {
+            return None;
+        }
+        let dir = unsafe { CStr::from_ptr(pwd.pw_dir) };
+        return Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())));
+    }
 }
 
 pub fn expand_tilde(p: &str) -> Result<PathBuf> {
@@ -403,8 +457,11 @@ pub fn resolve_root(p: &str) -> Result<PathBuf> {
     Ok(root)
 }
 
-/// `Some(reason)` if `path` or one of its ancestors matches a built-in exclude.
+/// `Some(reason)` if `path` or one of its ancestors matches a built-in exclude (or is `/`).
 pub fn protected_reason(path: &Path) -> Option<String> {
+    if path == Path::new("/") {
+        return Some("/ is protected (filesystem root)".into());
+    }
     for anc in path.ancestors().filter(|a| a.as_os_str() != "/") {
         for pat in BUILTIN_EXCLUDES {
             if apfs::glob_excluded(&[pat.to_string()], anc).unwrap_or(true) {
@@ -440,7 +497,7 @@ impl RunLock {
         if let Some(d) = path.parent() {
             create_dirs(d)?;
         }
-        let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
+        let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).custom_flags(libc::O_NOFOLLOW).open(path)
             .with_context(|| format!("open lock {}", path.display()))?;
         fix_owner(path);
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
@@ -459,7 +516,7 @@ impl RunLock {
 
     /// PID of the process holding the lock, if a run is in progress.
     pub fn holder(path: &Path) -> Option<String> {
-        let mut f = std::fs::File::open(path).ok()?;
+        let mut f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path).ok()?;
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
             unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
             return None;
@@ -515,13 +572,36 @@ pub struct State {
 }
 
 impl State {
+    fn read_nofollow(path: &Path) -> Result<Option<Vec<u8>>> {
+        let mut f = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("read state {}", path.display())),
+        };
+        let mut data = Vec::new();
+        f.read_to_end(&mut data).with_context(|| format!("read state {}", path.display()))?;
+        Ok(Some(data))
+    }
+
+    /// Read-only load (for `status`): never renames or mutates a corrupt state file.
+    pub fn load_readonly(path: &Path) -> Result<(State, Option<String>)> {
+        let Some(data) = Self::read_nofollow(path)? else {
+            return Ok((State { version: STATE_VERSION, ..Default::default() }, None));
+        };
+        match serde_json::from_slice::<State>(&data) {
+            Ok(s) if s.version <= STATE_VERSION => Ok((s, None)),
+            res => {
+                let why = match res { Err(e) => e.to_string(), Ok(s) => format!("unsupported version {}", s.version) };
+                Ok((State { version: STATE_VERSION, ..Default::default() }, Some(format!("state {} unreadable ({why})", path.display()))))
+            }
+        }
+    }
+
     /// Missing file -> empty state. A corrupt file is moved aside (never silently reused) and
     /// the run starts from scratch, which is safe: every file is simply re-examined.
     pub fn load(path: &Path) -> Result<(State, Option<String>)> {
-        let data = match std::fs::read(path) {
-            Ok(d) => d,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((State { version: STATE_VERSION, ..Default::default() }, None)),
-            Err(e) => return Err(e).with_context(|| format!("read state {}", path.display())),
+        let Some(data) = Self::read_nofollow(path)? else {
+            return Ok((State { version: STATE_VERSION, ..Default::default() }, None));
         };
         match serde_json::from_slice::<State>(&data) {
             Ok(s) if s.version <= STATE_VERSION => Ok((s, None)),
@@ -539,9 +619,14 @@ impl State {
         if let Some(d) = path.parent() {
             create_dirs(d)?;
         }
-        let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Relaxed);
+        let ns = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let mut tmp_os = path.as_os_str().to_owned();
+        tmp_os.push(format!(".tmp-{}-{seq}-{:x}", std::process::id(), ns & 0xffff_ffff));
+        let tmp = PathBuf::from(tmp_os);
         let res = (|| -> Result<()> {
-            let f = std::fs::File::create(&tmp)?;
+            let f = std::fs::OpenOptions::new().write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
             let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
             serde_json::to_writer(&mut w, self)?;
             w.flush()?;
@@ -731,19 +816,18 @@ fn power_source_iokit() -> PowerSource {
 
 /// `[NSProcessInfo processInfo].thermalState` through the Objective-C runtime, loaded at run time.
 fn thermal_objc() -> Option<Thermal> {
-    process_info(c"thermalState").map(thermal_from_raw)
+    process_info_int(c"thermalState").map(thermal_from_raw)
 }
 
 /// Low Power Mode (`[NSProcessInfo processInfo].isLowPowerModeEnabled`): the user asked macOS to
 /// save energy, on battery or on AC.
 pub fn low_power_mode() -> bool {
-    process_info(c"isLowPowerModeEnabled").is_some_and(|v| v & 0xff != 0)
+    process_info_bool(c"isLowPowerModeEnabled").unwrap_or(false)
 }
 
-/// An integer (or BOOL) property of `[NSProcessInfo processInfo]`.
-fn process_info(property: &CStr) -> Option<isize> {
+fn objc_process_info_syms() -> Option<[usize; 5]> {
     static SYMS: OnceLock<Option<[usize; 5]>> = OnceLock::new();
-    let syms = SYMS.get_or_init(|| {
+    *SYMS.get_or_init(|| {
         let objc = dlopen(c"/usr/lib/libobjc.A.dylib");
         let _foundation = dlopen(c"/System/Library/Frameworks/Foundation.framework/Foundation"); // registers NSProcessInfo
         Some([
@@ -753,8 +837,12 @@ fn process_info(property: &CStr) -> Option<isize> {
             dlsym(objc, c"objc_autoreleasePoolPush")?,
             dlsym(objc, c"objc_autoreleasePoolPop")?,
         ])
-    });
-    let [get_class, sel, msg, push, pop] = (*syms)?;
+    })
+}
+
+/// An NSInteger property of `[NSProcessInfo processInfo]`.
+fn process_info_int(property: &CStr) -> Option<isize> {
+    let [get_class, sel, msg, push, pop] = objc_process_info_syms()?;
     unsafe {
         let get_class: extern "C" fn(*const c_char) -> *mut c_void = std::mem::transmute(get_class);
         let sel: extern "C" fn(*const c_char) -> *mut c_void = std::mem::transmute(sel);
@@ -774,8 +862,32 @@ fn process_info(property: &CStr) -> Option<isize> {
     }
 }
 
+/// A BOOL (`u8`) property of `[NSProcessInfo processInfo]`.
+fn process_info_bool(property: &CStr) -> Option<bool> {
+    let [get_class, sel, msg, push, pop] = objc_process_info_syms()?;
+    unsafe {
+        let get_class: extern "C" fn(*const c_char) -> *mut c_void = std::mem::transmute(get_class);
+        let sel: extern "C" fn(*const c_char) -> *mut c_void = std::mem::transmute(sel);
+        let send_obj: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(msg);
+        let send_bool: extern "C" fn(*mut c_void, *mut c_void) -> u8 = std::mem::transmute(msg);
+        let push: extern "C" fn() -> *mut c_void = std::mem::transmute(push);
+        let pop: extern "C" fn(*mut c_void) = std::mem::transmute(pop);
+        let cls = get_class(c"NSProcessInfo".as_ptr());
+        if cls.is_null() {
+            return None;
+        }
+        let pool = push();
+        let info = send_obj(cls, sel(c"processInfo".as_ptr()));
+        let res = (!info.is_null()).then(|| send_bool(info, sel(property.as_ptr())) != 0);
+        pop(pool);
+        res
+    }
+}
+
 fn command_output(prog: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(prog).args(args).output().ok()?;
+    let mut cmd = Command::new(prog);
+    cmd.args(args);
+    let out = crate::disk::output_with_timeout(&mut cmd, Duration::from_secs(5)).ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -1011,6 +1123,9 @@ pub fn run_once(paths: &ServicePaths, cfg: &Config, ro: &RunOptions) -> Result<R
     if cfg.paths.is_empty() {
         sum.status = "idle".into();
         sum.reason = Some("no [[path]] configured".into());
+        if !ro.dry_run {
+            state.roots.clear();
+        }
     } else if let Some(why) = blocker {
         sum.status = "skipped".into();
         sum.reason = Some(why);
@@ -1028,7 +1143,12 @@ pub fn run_once(paths: &ServicePaths, cfg: &Config, ro: &RunOptions) -> Result<R
             gave_up: AtomicBool::new(false),
         };
         // The service's own files are never optimized (its log may be our open stdout).
-        let own: Vec<String> = [paths.config.parent().map(Path::to_path_buf), Some(paths.log.clone()), Some(paths.log.with_extension("log.1"))]
+        let own: Vec<String> = [
+            paths.config.parent().map(Path::to_path_buf),
+            Some(paths.log.clone()),
+            Some(rotated_log_path(&paths.log)),
+            Some(launchd_err_log(&paths.log)),
+        ]
             .into_iter().flatten().map(|p| fnmatch_escape(&p)).collect();
         let roots: Vec<Result<PathBuf>> = cfg.paths.iter().map(|p| resolve_root(&p.path)).collect();
         for (i, pc) in cfg.paths.iter().enumerate() {
@@ -1054,6 +1174,19 @@ pub fn run_once(paths: &ServicePaths, cfg: &Config, ro: &RunOptions) -> Result<R
             if !ro.dry_run {
                 state.save(&paths.state)?; // checkpoint after every tree
             }
+        }
+        // Prune state entries for `[[path]]` roots removed from the config (keep roots that are
+        // still configured, including any temporarily missing/unmounted root).
+        if !ro.dry_run && !gov.stopped() {
+            let mut keep: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (i, pc) in cfg.paths.iter().enumerate() {
+                if let Ok(ref r) = roots[i] {
+                    keep.insert(r.display().to_string());
+                } else if let Ok(exp) = expand_tilde(&pc.path) {
+                    keep.insert(exp.display().to_string());
+                }
+            }
+            state.roots.retain(|k, _| keep.contains(k));
         }
         sum.paused_s = gov.paused.lock().unwrap().as_secs_f64();
         if gov.stopped() {
@@ -1127,7 +1260,7 @@ fn run_path(pc: &PathConfig, root: Result<PathBuf>, own: &[String], state: &mut 
         }
     };
     let gate = || gov.gate();
-    let hooks = Hooks { known: Some(&known), done: Some(&done), gate: Some(&gate) };
+    let hooks = Hooks { known: Some(&known), done: Some(&done), gate: Some(&gate), on_progress: None };
     let progress = |s: &str| (ro.progress)(&format!("{}: {s}", root.display()));
     match apfs::optimize_with(&root, &opt, pool, &progress, &hooks) {
         Ok(rep) => {
@@ -1160,16 +1293,28 @@ fn run_path(pc: &PathConfig, root: Result<PathBuf>, own: &[String], state: &mut 
     ps
 }
 
+fn rotated_log_path(log: &Path) -> PathBuf {
+    let mut s = log.as_os_str().to_owned();
+    s.push(".1");
+    PathBuf::from(s)
+}
+
+fn launchd_err_log(log: &Path) -> PathBuf {
+    let mut s = log.as_os_str().to_owned();
+    s.push(".err");
+    PathBuf::from(s)
+}
+
 fn append_log(path: &Path, sum: &RunSummary) -> Result<()> {
     if let Some(d) = path.parent() {
         create_dirs(d)?;
     }
-    if std::fs::metadata(path).is_ok_and(|m| m.len() > LOG_ROTATE_BYTES) {
-        let _ = std::fs::rename(path, path.with_extension("log.1"));
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && m.len() > LOG_ROTATE_BYTES) {
+        let _ = std::fs::rename(path, rotated_log_path(path));
     }
     let mut line = serde_json::to_string(sum)?;
     line.push('\n');
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).with_context(|| format!("open log {}", path.display()))?;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).custom_flags(libc::O_NOFOLLOW).open(path).with_context(|| format!("open log {}", path.display()))?;
     f.write_all(line.as_bytes())?;
     fix_owner(path);
     Ok(())
@@ -1195,7 +1340,9 @@ pub fn xml_escape(s: &str) -> String {
 pub fn render_plist(label: &str, program: &Path, config: &Path, log: &Path, interval: Duration) -> String {
     let args = [program.to_string_lossy().into_owned(), "--config".into(), config.to_string_lossy().into_owned(), "service".into(), "run-once".into(), "--quiet".into()];
     let args: String = args.iter().map(|a| format!("\t\t<string>{}</string>\n", xml_escape(a))).collect();
-    let log = xml_escape(&log.to_string_lossy());
+    // Keep launchd's stdout/stderr separate from the structured JSON-lines log so rotation
+    // and plain-text errors never corrupt `tier1.log`.
+    let err_log = xml_escape(&launchd_err_log(log).to_string_lossy());
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1221,9 +1368,9 @@ pub fn render_plist(label: &str, program: &Path, config: &Path, log: &Path, inte
 	<key>ExitTimeOut</key>
 	<integer>120</integer>
 	<key>StandardOutPath</key>
-	<string>{log}</string>
+	<string>{err_log}</string>
 	<key>StandardErrorPath</key>
-	<string>{log}</string>
+	<string>{err_log}</string>
 </dict>
 </plist>
 "#,
@@ -1233,7 +1380,21 @@ pub fn render_plist(label: &str, program: &Path, config: &Path, log: &Path, inte
 }
 
 pub fn gui_domain() -> String {
-    format!("gui/{}", unsafe { libc::getuid() })
+    let uid = if unsafe { libc::geteuid() } == 0 {
+        std::env::var("SUDO_UID")
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .or_else(|| {
+                std::env::var("SUDO_USER")
+                    .ok()
+                    .filter(|u| !u.is_empty())
+                    .and_then(|u| pw_uid_by_name(&u))
+            })
+            .unwrap_or_else(|| unsafe { libc::getuid() })
+    } else {
+        unsafe { libc::getuid() }
+    };
+    format!("gui/{uid}")
 }
 
 /// `launchctl print gui/$UID/<label>` output if the job is loaded.
@@ -1303,6 +1464,7 @@ pub fn install(paths: &ServicePaths, cfg: &Config, label: &str, exe: &Path) -> R
         }
     }
     std::fs::rename(&tmp, &plist)?;
+    let _ = launchctl(&["enable", &format!("{}/{label}", gui_domain())]);
     launchctl(&["bootstrap", &gui_domain(), &plist.to_string_lossy()])?;
     ensure!(launchctl_print(label).is_some(), "launchctl bootstrap succeeded but {label} is not loaded");
     Ok(InstallInfo { plist, program, log: paths.log.clone(), interval, replaced })
@@ -1371,14 +1533,18 @@ pub fn status(paths: &ServicePaths, label: &str) -> Result<String> {
         Some(Err(e)) => o += &format!("config:      {} INVALID: {e:#}\n", paths.config.display()),
         Some(Ok(c)) => o += &format!("config:      {} ({} paths, interval {})\n", paths.config.display(), c.paths.len(), c.schedule.interval),
     }
-    let (state, _) = if paths.state.exists() { State::load(&paths.state)? } else { (State::default(), None) };
-    o += &format!("state:       {} ({} files tracked in {} trees)\n", paths.state.display(), state.tracked_files(), state.roots.len());
+    let (state, state_warn) = if paths.state.exists() { State::load_readonly(&paths.state)? } else { (State::default(), None) };
+    o += &format!("state:       {} ({} files tracked in {} trees{})\n", paths.state.display(), state.tracked_files(), state.roots.len(),
+        state_warn.as_ref().map(|w| format!("; WARNING: {w}")).unwrap_or_default());
     o += &format!("log:         {}\n", paths.log.display());
     let plist = plist_path(label)?;
     let print = launchctl_print(label);
     let agent = match (&print, plist.exists()) {
         (Some(p), _) => {
-            let field = |k: &str| p.lines().map(str::trim).find_map(|l| l.strip_prefix(k).map(|v| v.trim_start_matches([' ', '=']).trim().to_string()));
+            let field = |k: &str| {
+                let prefix = format!("{k} = ");
+                p.lines().map(str::trim).find_map(|l| l.strip_prefix(&prefix).map(|v| v.trim().to_string()))
+            };
             let mut parts = vec![];
             for k in ["state", "runs", "last exit code", "pid"] {
                 if let Some(v) = field(k) {

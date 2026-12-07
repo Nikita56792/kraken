@@ -113,17 +113,18 @@ pub fn encode_jpeg(jpeg: &[u8], effort: u32, pool: &rayon::ThreadPool) -> Result
             return Err(Rejected(format!("libjxl refused the JPEG ({err:?})")).into());
         }
         JxlEncoderCloseInput(enc.0);
-        let mut out: Vec<u8> = Vec::with_capacity(jpeg.len() / 2 + 4096);
+        let mut out: Vec<u8> = Vec::with_capacity((jpeg.len() / 2 + 4096).max(64 << 10));
         loop {
             let used = out.len();
-            out.reserve(out.capacity().max(64 << 10) - used + (64 << 10));
             let mut next = out.as_mut_ptr().add(used);
             let mut avail = out.capacity() - used;
             let st = JxlEncoderProcessOutput(enc.0, &mut next, &mut avail);
             out.set_len(out.capacity() - avail);
             match st {
                 JxlEncoderStatus::Success => break,
-                JxlEncoderStatus::NeedMoreOutput => continue,
+                JxlEncoderStatus::NeedMoreOutput => {
+                    out.reserve(out.capacity().max(64 << 10));
+                }
                 JxlEncoderStatus::Error => {
                     let err = JxlEncoderGetError(enc.0);
                     return Err(Rejected(format!("libjxl encode failed ({err:?})")).into());
@@ -138,6 +139,10 @@ pub fn encode_jpeg(jpeg: &[u8], effort: u32, pool: &rayon::ThreadPool) -> Result
 /// expected output size (the original's length) — one buffer, no regrowth.
 pub fn decode_jpeg(jxl: &[u8], size_hint: usize, pool: &rayon::ThreadPool) -> Result<Vec<u8>> {
     unsafe {
+        let mut out: Vec<u8> = Vec::new();
+        // Declare `buf` before `dec` so `dec` (which borrows `buf`'s pointer via
+        // `JxlDecoderSetJPEGBuffer`) always drops before `buf` on early error returns.
+        let mut buf = vec![0u8; size_hint.max(4096) + 64];
         let dec = Decoder(JxlDecoderCreate(std::ptr::null()));
         if dec.0.is_null() {
             bail!("JxlDecoderCreate failed");
@@ -153,8 +158,6 @@ pub fn decode_jpeg(jxl: &[u8], size_hint: usize, pool: &rayon::ThreadPool) -> Re
             bail!("JxlDecoderSetInput failed");
         }
         JxlDecoderCloseInput(dec.0);
-        let mut out: Vec<u8> = Vec::new();
-        let mut buf = vec![0u8; size_hint.max(4096) + 64];
         let mut reconstructing = false;
         loop {
             match JxlDecoderProcessInput(dec.0) {
@@ -185,6 +188,11 @@ pub fn decode_jpeg(jxl: &[u8], size_hint: usize, pool: &rayon::ThreadPool) -> Re
             bail!("JPEG XL file carries no JPEG reconstruction data");
         }
         let used = buf.len() - JxlDecoderReleaseJPEGBuffer(dec.0);
+        drop(dec);
+        if out.is_empty() {
+            buf.truncate(used);
+            return Ok(buf);
+        }
         out.extend_from_slice(&buf[..used]);
         Ok(out)
     }

@@ -541,7 +541,7 @@ clonefile_internal returns ENOTSUP only for named streams) and the kext's reloca
 + target directory, as exchange; pageout takes only the big lock, so pushing the source's pages
 with the big lock released cannot deadlock) are in the registered table.
 
-## Build 11: attributes in answers, complete directories (2026-09-29, not loaded yet)
+## Build 11: attributes in answers, complete directories (2026-09-29; live in builds 11–12 on macOS 27)
 
 **Measured first** (loaded build 10 with every build-8/10 feature, a trace of every request and
 its answer — temporary daemon logging, pid of the caller — for a ditto of /Applications/Utilities
@@ -758,3 +758,18 @@ its next mount, only after these pass):
 8. Then `kraken disk stop --if-idle` + `start` for the user's disk (the built-in features include
    attr-reply and complete-dirs), check the daemon log line "kext features: …,kfs_attr_reply,
    kfs_complete_dirs" and that `counters.attr_replies` grows during normal use.
+
+## Build 12: shared read locks, hot xattr negative cache, safety hardening (running live on macOS 27)
+
+Builds 11 and 12 are loaded and running live on macOS 27 (arm64e, Apple M4 Max), with `attr-reply` and `complete-dirs` enabled by default (`KEXT_BUILTIN` in `core/src/disk.rs`). Build 12 adds read-path concurrency, hot macOS xattr negative caching, and kernel safety fixes:
+
+- **Shared read locks (`FUSEFS_SHARED_LOCK`):** `fuse_biglock_vnops.h` / `fuse_locking.h` wrap read-only vnops with shared per-node locks (`FUSEFS_SHARED_LOCK`) so concurrent readers on the same vnode/directory no longer serialize exclusively.
+- **Per-vnode negative cache for hot macOS xattrs (`fuse_vnops.c`, `fuse_sysctl.c`):** maps the five macOS system xattrs that return `ENOATTR` >99% of the time (`com.apple.macl`, `com.apple.FinderInfo`, `com.apple.quarantine`, `com.apple.ResourceFork`, `com.apple.decmpfs`) to a per-vnode bitmask (`fvdat->absent_xattrs`, guarded by `xattr_gen` and `xattr_valid`). Freshly created nodes start with all hot xattrs marked absent; `setxattr`, `removexattr`, and `reclaim` keep the cache exact. Exposed via `sysctl vfs.generic.krakenfs.counters.xattr_neg_hits` (build-12 marker).
+- **Biglock dropped across `uiomove()`:** `fuse_internal.c` (`readdir` / dirent packing) and `fuse_vnops.c` (cached xattr copy onto stack before copying out) drop the per-mount biglock across `uiomove()`, closing the recursive-biglock panic window when a caller passes a buffer mmapped from a non-resident page of the same KrakenFS volume.
+- **Directory & rename hardening:**
+  - `VFS_RENAME_SWAP` keeps both names counted in `complete-dirs` (both entries remain present).
+  - `readdir` pins the directory file handle for the duration of the operation; read-only `readdir` and `readlink` no longer invalidate cached attributes (no `atime` updates on KrakenFS).
+  - Directory opens normalize to `FUFH_RDONLY` before handle lookup, and `fuse_file.c` re-validates state after `fdisp_wait_answ()` where the biglock was dropped.
+  - `O_EXCL` stripping for `._*` AppleDouble files is scoped narrowly to AppleDouble paths only.
+- **Additional kernel safety fixes:** `fvdat->filesize` updated before releasing locks on write/truncate; signed `off_t` overflow and negative-offset guards; per-file write errors no longer disable `nosyncwrites` mount-wide; parent vnode acquired safely via KPI rather than dereferencing unreferenced pointers; fallback `vfs_context` allocated only when `ap->a_context` is NULL.
+- **Installer integration (`kext/install.sh`):** exits `0` when loaded immediately, `27`/`28` when staged pending Privacy & Security approval / reboot, and another non-zero exit code on real errors; `/Library/LaunchDaemons/com.kraken.krakenfs.load.plist` is always installed so the kext loads on every boot.

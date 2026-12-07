@@ -49,6 +49,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_LABEL: &str = "com.kraken.disk";
@@ -169,23 +170,19 @@ pub struct DiskConfig {
     /// keys).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kext_features: Vec<String>,
+    /// Fast unpack mode (defaults to `true` in NFS mode for non-kext users, `false` in kext mode;
+    /// override with `kraken disk set-option fast-unpack on|off|auto`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_unpack: Option<bool>,
 }
 
-/// Kext features every disk mounts with unless its disk.toml says "no-<name>" (28 Sep, kext
-/// build 8): asynchronous write-behind passed bench/kfs_async.sh (smoke, kill -9 ×10 during 4 GiB
-/// writes, kill -STOP watchdog, SIGTERM, exec after copy); the negative name cache and the
-/// identity attribute cache passed bench/kfs_caches.sh (same answers with and without for names,
-/// case and normalization variants, attributes after every metadata operation, git, a tree copy;
-/// requests of a Utilities copy 55.7k → 41.8k).
-/// Build 10 (28 Sep): clonefile(2) and renamex_np(2) RENAME_SWAP / RENAME_EXCL through the
-/// daemon.
-/// Build 11 (29 Sep): mutations answered with the attributes they left (attr-reply) and
+/// Kext features every disk mounts with unless its disk.toml says "no-<name>":
+/// Build 8 (28 Sep): async-writes, neg-cache, attr-identity.
+/// Build 10 (28 Sep): clonefile(2) and renamex_np(2) RENAME_SWAP / RENAME_EXCL through the daemon.
+/// Build 11/12 (29 Sep+): mutations answered with the attributes they left (attr-reply) and
 /// directories made through the kext answering never-created names in the kernel (complete-dirs);
-/// passed only when the loaded kext has `counters.attr_replies` (nfs kext_feature_options).
-/// Build 11's attr-reply and complete-dirs are NOT built in yet: switched on per disk
-/// (`kraken disk set-option kext-attr-reply on`, `kext-complete-dirs on`) once they passed their
-/// tests on this Mac with build 11 loaded, then made built in by a daemon release.
-pub const KEXT_BUILTIN: &[&str] = &["async-writes", "neg-cache", "attr-identity", "clone", "renamex"];
+/// passed only when the loaded kext supports them (`nfs kext_feature_options`).
+pub const KEXT_BUILTIN: &[&str] = &["async-writes", "neg-cache", "attr-identity", "clone", "renamex", "attr-reply", "complete-dirs"];
 
 /// The kext features a disk with these disk.toml `kext_features` mounts with, in table order:
 /// the built-in ones not switched off, plus the ones switched on (unknown names kept, so the
@@ -237,10 +234,9 @@ const CONFIG_HEADER: &str = "# Kraken Disk (managed by `kraken disk setup` / `kr
 # store: where the compressed data lives; mountpoint: where the volume appears (Finder shows its\n\
 # folder name); port: loopback NFS port; profile: auto | max | balanced | eco;\n\
 # frontend (absent = auto): auto | kext | nfs; jpeg_xl (absent = false): store JPEGs as JPEG XL\n\
-# (`kraken disk set-option jpeg-xl on|off`); kext_features (absent = the built-in async-writes,\n\
-# neg-cache, attr-identity, clone, renamex, attr-reply, complete-dirs; \"no-<feature>\" switches\n\
-# one off:\n\
-# `kraken disk set-option kext-<f> off`).\n";
+# (`kraken disk set-option jpeg-xl on|off`); fast_unpack (absent = auto: on in NFS, off in kext):\n\
+# `kraken disk set-option fast-unpack on|off|auto`; kext_features (absent = built-in features;\n\
+# \"no-<feature>\" switches one off: `kraken disk set-option kext-<f> off`).\n";
 
 impl DiskConfig {
     pub fn defaults() -> Result<Self> {
@@ -254,7 +250,12 @@ impl DiskConfig {
             frontend: "auto".into(),
             jpeg_xl: false,
             kext_features: vec![],
+            fast_unpack: None,
         })
+    }
+
+    pub fn fast_unpack_enabled(&self, is_nfs: bool) -> bool {
+        self.fast_unpack.unwrap_or(is_nfs)
     }
 
     pub fn parse(text: &str) -> Result<Self> {
@@ -268,17 +269,29 @@ impl DiskConfig {
         Self::parse(&text).with_context(|| format!("config {}", path.display()))
     }
 
+    pub fn load_for_home(path: &Path, home: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let c: DiskConfig = toml::from_str(&text).context("parse disk config").with_context(|| format!("config {}", path.display()))?;
+        c.validate_for_home(home).with_context(|| format!("config {}", path.display()))?;
+        Ok(c)
+    }
+
     pub fn validate(&self) -> Result<()> {
+        let home = home_dir()?;
+        self.validate_for_home(&home)
+    }
+
+    pub fn validate_for_home(&self, home: &Path) -> Result<()> {
         DiskProfile::parse(&self.profile)?;
         Frontend::parse(&self.frontend)?;
         ensure!(self.port >= 1024, "port {} is privileged (use 1024-65535)", self.port);
         validate_name(&self.name)?;
         for (what, p) in [("store", &self.store), ("mountpoint", &self.mountpoint)] {
             ensure!(!p.is_empty(), "{what} path is empty");
-            let e = expand_tilde(p)?;
+            let e = expand_tilde_for(p, home)?;
             ensure!(e.is_absolute(), "{what} path {p:?} must be absolute or start with ~/");
         }
-        let (s, m) = (self.store_path()?, self.mountpoint_path()?);
+        let (s, m) = (self.store_path_for(home)?, self.mountpoint_path_for(home)?);
         ensure!(!s.starts_with(&m) && !m.starts_with(&s), "store {} and mountpoint {} must not contain each other", s.display(), m.display());
         Ok(())
     }
@@ -287,8 +300,16 @@ impl DiskConfig {
         expand_tilde(&self.store)
     }
 
+    pub fn store_path_for(&self, home: &Path) -> Result<PathBuf> {
+        expand_tilde_for(&self.store, home)
+    }
+
     pub fn mountpoint_path(&self) -> Result<PathBuf> {
         expand_tilde(&self.mountpoint)
+    }
+
+    pub fn mountpoint_path_for(&self, home: &Path) -> Result<PathBuf> {
+        expand_tilde_for(&self.mountpoint, home)
     }
 
     pub fn disk_profile(&self) -> DiskProfile {
@@ -303,14 +324,53 @@ impl DiskConfig {
         Ok(format!("{CONFIG_HEADER}{}", toml::to_string(self)?))
     }
 
-    /// Atomic replace (temp file + rename).
+    /// Atomic replace (temp file + rename). When running as root, restores ownership to the
+    /// target user / config parent directory owner so `disk.toml` never becomes `root:wheel`.
     pub fn save(&self, path: &Path) -> Result<()> {
-        self.validate()?;
-        if let Some(d) = path.parent() {
-            create_dirs(d)?;
+        let owner = config_target_owner(path);
+        if let Some((_, _, ref home)) = owner {
+            self.validate_for_home(home)?;
+        } else {
+            self.validate()?;
         }
-        write_atomic(path, self.render()?.as_bytes())
+        if let Some(d) = path.parent() {
+            if let Some((uid, gid, ref home)) = owner {
+                create_dirs_owned_under(d, home, uid, gid)?;
+            } else {
+                create_dirs(d)?;
+            }
+        }
+        write_atomic_owned(path, self.render()?.as_bytes(), owner.map(|(u, g, _)| (u, g)))
     }
+}
+
+/// When running as root (`geteuid() == 0`), returns `(uid, gid, home)` of the target user owning
+/// `path` (or its parent dir / `/Users/<name>` / `SUDO_USER`) so saved configs stay user-owned.
+fn config_target_owner(path: &Path) -> Option<(u32, u32, PathBuf)> {
+    if unsafe { libc::geteuid() } != 0 {
+        return None;
+    }
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(md) = std::fs::symlink_metadata(path) {
+        if md.uid() != 0 {
+            let home = lookup_user_by_uid(md.uid()).map(|r| r.home).unwrap_or_else(|_| PathBuf::from("/"));
+            return Some((md.uid(), md.gid(), home));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        if let Ok(md) = std::fs::metadata(parent) {
+            if md.uid() != 0 {
+                let home = lookup_user_by_uid(md.uid()).map(|r| r.home).unwrap_or_else(|_| PathBuf::from("/"));
+                return Some((md.uid(), md.gid(), home));
+            }
+        }
+    }
+    if let Ok(rec) = resolve_target_user(None, DEFAULT_LABEL, Some(path)) {
+        if rec.uid != 0 {
+            return Some((rec.uid, rec.gid, rec.home));
+        }
+    }
+    None
 }
 
 pub fn validate_name(name: &str) -> Result<()> {
@@ -411,24 +471,68 @@ pub fn kext_check() -> KextCheck {
     kext_check_at(&kfs_device(), &kfs_mount_helper())
 }
 
-/// At login the LaunchAgent may start before the boot-time LaunchDaemon has loaded the kext. A
-/// store that was served by the kext keeps its extended attributes natively, and over NFS they
-/// would be invisible (quarantine included), so do not fall back at the first look: wait for the
-/// device node — up to 120 s when `kext` is configured, 15 s for `auto` when the kext is
-/// installed (its mount helper exists); `KRAKEN_KFS_WAIT_SECS` overrides both (tests).
+/// Boot-time LaunchDaemon that loads the krakenfs kext via `kmutil load`.
+pub const KFS_LOAD_DAEMON_LABEL: &str = "com.kraken.krakenfs.load";
+pub const KFS_LOAD_DAEMON_PLIST: &str = "/Library/LaunchDaemons/com.kraken.krakenfs.load.plist";
+
+/// Checks whether `system/com.kraken.krakenfs.load` is not loaded in this boot session or
+/// already exited with a non-zero exit code / signal (e.g. kext pending user approval or error),
+/// returning a description if so.
+fn kfs_load_job_failed() -> Option<String> {
+    let Some(out) = system_launchctl_print(KFS_LOAD_DAEMON_LABEL) else {
+        return Some("not loaded in this boot session".into());
+    };
+    kfs_load_job_failed_from_print(&out)
+}
+
+fn kfs_load_job_failed_from_print(out: &str) -> Option<String> {
+    let field = |k: &str| {
+        let prefix = format!("{k} = ");
+        out.lines().map(str::trim).find_map(|l| l.strip_prefix(&prefix).map(|v| v.trim().to_string()))
+    };
+    let state = field("state").unwrap_or_default();
+    if matches!(state.as_str(), "running" | "spawn scheduled" | "spawning" | "exiting") {
+        return None;
+    }
+    let code_str = field("last exit code")?;
+    if code_str.contains("never exited") || code_str.contains("never ran") {
+        return None;
+    }
+    let num = code_str.split(|c: char| !c.is_ascii_digit() && c != '-').next().unwrap_or("");
+    match num.parse::<i32>() {
+        Ok(0) => None,
+        Ok(_) => Some(format!("{KFS_LOAD_DAEMON_LABEL} exited with code {code_str}")),
+        Err(_) if !code_str.is_empty() => Some(format!("{KFS_LOAD_DAEMON_LABEL} failed: {code_str}")),
+        Err(_) => None,
+    }
+}
+
+/// At login (or boot) the supervisor may start before the boot-time LaunchDaemon has loaded the
+/// kext. A store that was served by the kext keeps its extended attributes natively, and over NFS
+/// they would be invisible (quarantine included), so do not fall back at the first look: wait for
+/// the device node — up to 120 s when the kext-loader LaunchDaemon plist is installed (stopping
+/// early after 3 s if the loader job already exited non-zero), or at most 3 s when no loader plist
+/// is installed (nothing will load the kext automatically); `KRAKEN_KFS_WAIT_SECS` overrides both.
 pub fn wait_for_kext(configured: Frontend, say: &mut dyn FnMut(String)) {
+    let has_load_plist = Path::new(KFS_LOAD_DAEMON_PLIST).exists();
     let secs = match configured {
         Frontend::Nfs => return,
-        Frontend::Kext => 120,
-        Frontend::Auto if kfs_mount_helper().exists() => 15,
+        Frontend::Kext | Frontend::Auto if has_load_plist => 120,
+        Frontend::Kext => 3,
+        Frontend::Auto if kfs_mount_helper().exists() => 3,
         Frontend::Auto => return,
     };
     let secs = std::env::var("KRAKEN_KFS_WAIT_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(secs);
-    wait_for_device(&kfs_device(), Duration::from_secs(secs), say);
+    let check_loader = has_load_plist && std::env::var_os("KRAKEN_KFS_DEVICE").is_none();
+    wait_for_device_inner(&kfs_device(), Duration::from_secs(secs), check_loader, say);
 }
 
 /// Polls for `dev` for up to `max`; true once it exists.
 pub fn wait_for_device(dev: &Path, max: Duration, say: &mut dyn FnMut(String)) -> bool {
+    wait_for_device_inner(dev, max, false, say)
+}
+
+fn wait_for_device_inner(dev: &Path, max: Duration, check_loader: bool, say: &mut dyn FnMut(String)) -> bool {
     if dev.exists() {
         return true;
     }
@@ -437,15 +541,68 @@ pub fn wait_for_device(dev: &Path, max: Duration, say: &mut dyn FnMut(String)) -
     }
     say(format!("waiting up to {:.0} s for the krakenfs kext ({} not present yet)", max.as_secs_f64(), dev.display()));
     let t0 = Instant::now();
+    let mut last_job_check: Option<Instant> = None;
     while t0.elapsed() < max && !TERM.load(Relaxed) {
         std::thread::sleep(Duration::from_millis(100));
         if dev.exists() {
             say(format!("krakenfs kext ready after {:.1} s", t0.elapsed().as_secs_f64()));
             return true;
         }
+        if check_loader
+            && t0.elapsed() >= Duration::from_secs(3)
+            && last_job_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            last_job_check = Some(Instant::now());
+            if let Some(why) = kfs_load_job_failed() {
+                if !dev.exists() {
+                    say(format!("krakenfs kext did not load ({why}); stopping wait after {:.1} s", t0.elapsed().as_secs_f64()));
+                    return false;
+                }
+            }
+        }
     }
     say(format!("krakenfs kext still not loaded after {:.1} s", t0.elapsed().as_secs_f64()));
     false
+}
+
+/// True if the calling process may pass `allow_other` to `mount_krakenfs` (`geteuid() == 0` or
+/// membership in `vfs.generic.krakenfs.tunables.admin_group`, falling back to the `admin` group).
+pub fn can_use_allow_other() -> bool {
+    if unsafe { libc::geteuid() } == 0 {
+        return true;
+    }
+    let mut admin_gid: i32 = -1;
+    let mut len = std::mem::size_of::<i32>();
+    let target_gid = if unsafe {
+        libc::sysctlbyname(
+            c"vfs.generic.krakenfs.tunables.admin_group".as_ptr(),
+            &mut admin_gid as *mut i32 as *mut libc::c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } == 0
+        && admin_gid >= 0
+    {
+        admin_gid as u32
+    } else if let Ok(g) = validate_group("admin") {
+        g
+    } else {
+        return false;
+    };
+    if unsafe { libc::getegid() } == target_gid {
+        return true;
+    }
+    let n = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if n <= 0 {
+        return false;
+    }
+    let mut groups = vec![0 as libc::gid_t; n as usize];
+    let got = unsafe { libc::getgroups(n, groups.as_mut_ptr()) };
+    if got <= 0 {
+        return false;
+    }
+    groups[..got as usize].contains(&target_gid)
 }
 
 pub fn kext_check_at(device: &Path, helper: &Path) -> KextCheck {
@@ -470,23 +627,80 @@ pub struct DiskPaths {
     pub log: PathBuf,
     /// Private binary copies, one directory per label.
     pub bin_dir: PathBuf,
+    /// Target user's home directory (used for `~/` expansion and log resolution).
+    pub home: PathBuf,
+    /// Explicit target macOS username (from `--user` or root target resolution) so boot-daemon
+    /// and launchd lookups never lose the target user when `--config` is outside `/Users/`.
+    pub target_user: Option<String>,
 }
 
 impl DiskPaths {
     pub fn default_config() -> Result<PathBuf> {
-        Ok(home_dir()?.join("Library/Application Support/Kraken/disk.toml"))
+        Ok(Self::default_config_for_home(&home_dir()?))
+    }
+
+    pub fn default_config_for_home(home: &Path) -> PathBuf {
+        home.join("Library/Application Support/Kraken/disk.toml")
     }
 
     pub fn new(config: &Path) -> Result<Self> {
+        let mut target_user = None;
+        let home = if unsafe { libc::geteuid() } == 0 {
+            match resolve_target_user(None, DEFAULT_LABEL, Some(config)).ok().filter(|r| r.uid != 0) {
+                Some(r) => {
+                    target_user = Some(r.name);
+                    r.home
+                }
+                None => home_dir()?,
+            }
+        } else {
+            home_dir()?
+        };
+        Ok(Self::new_for_home(config, &home)?.with_target_user(target_user))
+    }
+
+    pub fn new_for_home(config: &Path, home: &Path) -> Result<Self> {
         let config = if config.is_absolute() { config.to_path_buf() } else { std::env::current_dir()?.join(config) };
         let dir = config.parent().context("config path has no parent directory")?.to_path_buf();
         let stem = config.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "disk".into());
-        let log = if config == Self::default_config()? { home_dir()?.join("Library/Logs/Kraken/disk.log") } else { dir.join(format!("{stem}.log")) };
-        Ok(DiskPaths { state: dir.join(format!("{stem}-state.json")), lock: dir.join(format!("{stem}.lock")), log, bin_dir: dir.join("bin"), config })
+        let def = Self::default_config_for_home(home);
+        let is_default = config == def
+            || std::fs::canonicalize(&config).ok().zip(std::fs::canonicalize(&def).ok()).is_some_and(|(a, b)| a == b);
+        let log = if is_default {
+            home.join("Library/Logs/Kraken/disk.log")
+        } else {
+            dir.join(format!("{stem}.log"))
+        };
+        Ok(DiskPaths {
+            state: dir.join(format!("{stem}-state.json")),
+            lock: dir.join(format!("{stem}.lock")),
+            log,
+            bin_dir: dir.join("bin"),
+            config,
+            home: home.to_path_buf(),
+            target_user: None,
+        })
+    }
+
+    pub fn with_target_user(mut self, user: Option<String>) -> Self {
+        self.target_user = user;
+        self
     }
 
     pub fn agent_bin_dir(&self, label: &str) -> PathBuf {
         self.bin_dir.join(label)
+    }
+
+    pub fn load_config(&self) -> Result<DiskConfig> {
+        DiskConfig::load_for_home(&self.config, &self.home)
+    }
+
+    pub fn store_path(&self, cfg: &DiskConfig) -> Result<PathBuf> {
+        cfg.store_path_for(&self.home)
+    }
+
+    pub fn mountpoint_path(&self, cfg: &DiskConfig) -> Result<PathBuf> {
+        cfg.mountpoint_path_for(&self.home)
     }
 }
 
@@ -555,7 +769,7 @@ impl From<&Stats> for SpaceStats {
             hot_files: x.hot_files,
             hot_bytes: x.hot_bytes,
             hot_declined: x.hot_declined,
-            pending_files: x.hot_files.saturating_sub(x.hot_declined),
+            pending_files: x.hot_files.saturating_sub(x.hot_declined) + x.cow_files,
             pending_bytes: x.hot_bytes.saturating_sub(x.hot_declined_bytes) + x.cow_bytes,
             plain_files: x.hot_declined,
             plain_bytes: x.hot_declined_bytes,
@@ -646,6 +860,17 @@ pub struct MediaStatus {
     pub audio_saved_bytes: u64,
 }
 
+/// Fast-unpack NFS local cache stats (status.json `fast_unpack`, `kraken disk status --json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FastUnpackStatus {
+    pub enabled: bool,
+    pub cached_files: u64,
+    pub cached_bytes: u64,
+    pub hits: u64,
+    pub unpacks: u64,
+}
+
 /// `<store>/status.json`, written by the running server.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -692,6 +917,8 @@ pub struct ServerStatus {
     pub space: SpaceStats,
     pub maintenance: MaintenanceState,
     pub media: MediaStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_unpack: Option<FastUnpackStatus>,
 }
 
 impl ServerStatus {
@@ -718,7 +945,8 @@ impl ServerStatus {
 
     /// Written by a live server of the store at `store` (not a reused pid of another server).
     pub fn server_alive_for(&self, store: &Path) -> bool {
-        let same = Path::new(&self.store) == store || std::fs::canonicalize(&self.store).ok() == std::fs::canonicalize(store).ok();
+        let same = (!self.store.is_empty() && Path::new(&self.store) == store)
+            || std::fs::canonicalize(&self.store).ok().zip(std::fs::canonicalize(store).ok()).is_some_and(|(a, b)| a == b);
         same && self.server_alive()
     }
 }
@@ -776,6 +1004,8 @@ pub struct DiskStatus {
     pub label: String,
     /// The LaunchAgent plist is present (starts at login).
     pub installed: bool,
+    /// True when managed by a boot-time LaunchDaemon (`/Library/LaunchDaemons/com.kraken.disk.<user>.plist`).
+    pub boot_daemon: bool,
     /// launchd has the job loaded.
     pub agent_loaded: bool,
     pub mounted: bool,
@@ -822,6 +1052,11 @@ pub struct DiskStatus {
     pub scrubbing: bool,
     pub recompressing: bool,
     pub media: MediaStatus,
+    /// Effective fast-unpack mode (live server value when running, else config + frontend default).
+    pub fast_unpack: bool,
+    /// Live fast-unpack cache statistics when reported by the running NFS server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_unpack_stats: Option<FastUnpackStatus>,
     pub error: Option<String>,
 }
 
@@ -839,25 +1074,44 @@ fn tmp_path(path: &Path) -> PathBuf {
 
 /// temp + fsync + rename + directory fsync.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    write_atomic_owned(path, data, None)
+}
+
+fn write_atomic_owned(path: &Path, data: &[u8], owner: Option<(u32, u32)>) -> Result<()> {
     let tmp = tmp_path(path);
-    {
-        let mut f = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-        f.write_all(data)?;
-        f.sync_all()?;
+    let res = (|| -> Result<()> {
+        {
+            let mut f = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+            f.write_all(data)?;
+            f.sync_all()?;
+        }
+        if let Some((uid, gid)) = owner {
+            chown_path(&tmp, uid, gid);
+        }
+        std::fs::rename(&tmp, path).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+        if let Some(d) = path.parent().and_then(|d| std::fs::File::open(d).ok()) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
-    if let Some(d) = path.parent().and_then(|d| std::fs::File::open(d).ok()) {
-        let _ = d.sync_all();
-    }
-    Ok(())
+    res
 }
 
 /// temp + rename (for files rewritten every few seconds whose loss costs nothing).
 pub fn write_atomic_nosync(path: &Path, data: &[u8]) -> Result<()> {
     let tmp = tmp_path(path);
-    std::fs::write(&tmp, data).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
-    Ok(())
+    let res = (|| -> Result<()> {
+        std::fs::write(&tmp, data).with_context(|| format!("write {}", tmp.display()))?;
+        std::fs::rename(&tmp, path).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// Appends one JSON line `{"ts", "t", "pid", "event", ...fields}` to `<store>/maintenance.log`,
@@ -868,6 +1122,8 @@ pub fn log_event(store: &Path, event: &str, fields: serde_json::Value) -> Result
 }
 
 pub fn log_event_to(path: &Path, rotate_bytes: u64, event: &str, fields: serde_json::Value) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
     let t = now_secs();
     let mut obj = serde_json::Map::new();
     obj.insert("ts".into(), iso8601(t).into());
@@ -879,6 +1135,20 @@ pub fn log_event_to(path: &Path, rotate_bytes: u64, event: &str, fields: serde_j
     }
     let mut line = serde_json::to_string(&obj)?;
     line.push('\n');
+    let mut lock_os = path.as_os_str().to_owned();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let _lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .ok()
+        .inspect(|lf| {
+            unsafe { libc::flock(lf.as_raw_fd(), libc::LOCK_EX) };
+        });
     if std::fs::metadata(path).is_ok_and(|m| m.len() > rotate_bytes) {
         let mut rotated = path.as_os_str().to_owned();
         rotated.push(".1");
@@ -949,15 +1219,35 @@ fn cstr_field(buf: &[libc::c_char]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// The kernel mount table (`getmntinfo(MNT_NOWAIT)`: never contacts a file server).
+/// The kernel mount table (`getfsstat(MNT_NOWAIT)`: thread-safe, never contacts a file server).
 pub fn mounts() -> Vec<MountEntry> {
-    let mut p: *mut libc::statfs = std::ptr::null_mut();
-    let n = unsafe { libc::getmntinfo(&mut p, libc::MNT_NOWAIT) };
-    if n <= 0 || p.is_null() {
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    if count <= 0 {
         return vec![];
     }
-    let list = unsafe { std::slice::from_raw_parts(p, n as usize) };
-    list.iter().map(|s| MountEntry { from: cstr_field(&s.f_mntfromname), on: PathBuf::from(cstr_field(&s.f_mntonname)), fstype: cstr_field(&s.f_fstypename), fsid: fsid_val(&s.f_fsid) }).collect()
+    let mut cap = count as usize + 16;
+    for attempt in 0..3 {
+        let mut buf: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; cap];
+        let byte_len = (buf.len() * std::mem::size_of::<libc::statfs>()).min(libc::c_int::MAX as usize) as libc::c_int;
+        let n = unsafe { libc::getfsstat(buf.as_mut_ptr(), byte_len, libc::MNT_NOWAIT) };
+        if n <= 0 {
+            return vec![];
+        }
+        if (n as usize) < cap || attempt == 2 {
+            buf.truncate((n as usize).min(cap));
+            return buf
+                .iter()
+                .map(|s| MountEntry {
+                    from: cstr_field(&s.f_mntfromname),
+                    on: PathBuf::from(cstr_field(&s.f_mntonname)),
+                    fstype: cstr_field(&s.f_fstypename),
+                    fsid: fsid_val(&s.f_fsid),
+                })
+                .collect();
+        }
+        cap *= 2;
+    }
+    vec![]
 }
 
 /// `path` with its parent resolved (symlinks such as /tmp → /private/tmp) without touching
@@ -1001,8 +1291,12 @@ pub fn disk_mounted_at(path: &Path) -> bool {
 
 pub fn mount_volume(cfg: &DiskConfig) -> Result<()> {
     let mnt = cfg.mountpoint_path()?;
+    mount_volume_at(cfg, &mnt)
+}
+
+fn mount_volume_at(cfg: &DiskConfig, mnt: &Path) -> Result<()> {
     let out = output_with_timeout(
-        Command::new("/sbin/mount_nfs").arg("-o").arg(mount_options(cfg.port)).arg(mount_spec(&cfg.name)).arg(&mnt),
+        Command::new("/sbin/mount_nfs").arg("-o").arg(mount_options(cfg.port)).arg(mount_spec(&cfg.name)).arg(mnt),
         // Measured: a first mount_nfs right after a server restart occasionally hangs while an
         // immediate second one succeeds at once — retry quickly instead of waiting.
         Duration::from_secs(10),
@@ -1164,8 +1458,13 @@ pub fn processes_using(dir: &Path) -> Result<Vec<String>> {
         }
         let mut cwd: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
         let sz = std::mem::size_of::<libc::proc_vnodepathinfo>() as i32;
-        if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, &mut cwd as *mut _ as *mut _, sz) } == sz && inside(&vip_path(&cwd.pvi_cdir)) {
-            found.push(format!("{} cwd: {}", proc_label(pid), vip_path(&cwd.pvi_cdir)));
+        if unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, &mut cwd as *mut _ as *mut _, sz) } == sz {
+            for (what, v) in [("cwd", &cwd.pvi_cdir), ("root", &cwd.pvi_rdir)] {
+                let vp = vip_path(v);
+                if !vp.is_empty() && inside(&vp) {
+                    found.push(format!("{} {what}: {vp}", proc_label(pid)));
+                }
+            }
         }
     }
     Ok(found)
@@ -1241,6 +1540,11 @@ pub fn locate_nfs_bin(exe: &Path) -> Result<PathBuf> {
 
 pub fn plist_path(label: &str) -> Result<PathBuf> {
     service::plist_path(label)
+}
+
+fn plist_path_for_home(home: &Path, label: &str) -> Result<PathBuf> {
+    service::validate_label(label)?;
+    Ok(home.join("Library/LaunchAgents").join(format!("{label}.plist")))
 }
 
 pub fn render_plist(label: &str, program: &Path, config: &Path, log: &Path) -> String {
@@ -1322,24 +1626,46 @@ fn write_plist_and_bootstrap(paths: &DiskPaths, label: &str, program: &Path) -> 
         }
     }
     std::fs::rename(&tmp, &plist)?;
+    let _ = service::launchctl(&["enable", &format!("{}/{label}", service::gui_domain())]);
     service::launchctl(&["bootstrap", &service::gui_domain(), &plist.to_string_lossy()])?;
     ensure!(service::launchctl_print(label).is_some(), "launchctl bootstrap succeeded but {label} is not loaded");
     Ok(plist)
 }
 
 fn log_tail(path: &Path, lines: usize) -> String {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    use std::io::Seek;
+    let Ok(mut f) = std::fs::File::open(path) else { return String::new() };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(65536);
+    if start > 0 && f.seek(std::io::SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    let _ = f.read_to_end(&mut buf);
+    let slice = if start > 0 {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(pos) => &buf[pos + 1..],
+            None => &buf[..],
+        }
+    } else {
+        &buf[..]
+    };
+    let text = String::from_utf8_lossy(slice);
     let v: Vec<&str> = text.lines().collect();
     v[v.len().saturating_sub(lines)..].join("\n")
 }
 
 /// Waits until the supervisor reports the volume mounted and the mount table agrees.
 pub fn wait_mounted(paths: &DiskPaths, cfg: &DiskConfig, timeout: Duration) -> Result<()> {
-    let mnt = cfg.mountpoint_path()?;
+    let mnt = paths.mountpoint_path(cfg)?;
+    wait_mounted_at(paths, &mnt, timeout)
+}
+
+fn wait_mounted_at(paths: &DiskPaths, mnt: &Path, timeout: Duration) -> Result<()> {
     let t0 = Instant::now();
     loop {
         let st = SupervisorState::load(&paths.state);
-        if st.mounted && st.pid.is_some_and(pid_alive) && disk_mounted_at(&mnt) {
+        if st.mounted && st.pid.is_some_and(pid_alive) && disk_mounted_at(mnt) {
             return Ok(());
         }
         if t0.elapsed() > timeout {
@@ -1379,7 +1705,8 @@ pub fn light_settings() -> crate::profile::Settings {
 }
 
 fn abs(p: &Path) -> Result<String> {
-    let p = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir()?.join(p) };
+    let expanded = expand_tilde(&p.to_string_lossy())?;
+    let p = if expanded.is_absolute() { expanded } else { std::env::current_dir()?.join(expanded) };
     Ok(p.to_string_lossy().into_owned())
 }
 
@@ -1415,12 +1742,15 @@ pub fn merge_setup(existing: Option<&DiskConfig>, opts: &SetupOptions) -> Result
 /// installs the binaries and the LaunchAgent, and waits for the volume to be mounted.
 /// `progress` receives a short stage name before each step (the CLI prints `progress: <stage>`).
 pub fn setup(paths: &DiskPaths, label: &str, opts: &SetupOptions, exe: &Path, wait: Duration, progress: &dyn Fn(&str)) -> Result<SetupReport> {
+    if let Some(bl) = boot_daemon_for(paths, label) {
+        bail!("Kraken Disk is managed by boot LaunchDaemon {bl}; manage it with `sudo kraken disk boot-daemon ...` (or run `sudo kraken disk boot-daemon uninstall` to switch back to a per-user LaunchAgent)");
+    }
     ensure!(unsafe { libc::geteuid() } != 0, "set up Kraken Disk as your own user, without sudo");
     service::validate_label(label)?;
     progress("checking configuration");
-    let existing = if paths.config.exists() { Some(DiskConfig::load(&paths.config)?) } else { None };
+    let existing = if paths.config.exists() { Some(paths.load_config()?) } else { None };
     let cfg = merge_setup(existing.as_ref(), opts)?;
-    let (store, mnt) = (cfg.store_path()?, cfg.mountpoint_path()?);
+    let (store, mnt) = (paths.store_path(&cfg)?, paths.mountpoint_path(&cfg)?);
     if mnt.starts_with("/Volumes") && unsafe { libc::geteuid() } != 0 {
         eprintln!("note: mounting under /Volumes normally needs root; ~/{} is user-mountable", cfg.name);
     }
@@ -1441,10 +1771,16 @@ pub fn setup(paths: &DiskPaths, label: &str, opts: &SetupOptions, exe: &Path, wa
     if let Some(m) = mount_at(&mnt) {
         bail!("{} is already a mount point ({} from {}); choose another mountpoint", mnt.display(), m.fstype, m.from);
     }
-    if mnt.is_dir() && std::fs::read_dir(&mnt)?.next().is_some() {
-        bail!("mountpoint {} is a non-empty directory (mounting would hide its contents)", mnt.display());
+    match std::fs::symlink_metadata(&mnt) {
+        Ok(m) if !m.file_type().is_dir() => bail!("mountpoint {} exists and is not a directory", mnt.display()),
+        Ok(_) => {
+            if std::fs::read_dir(&mnt)?.filter_map(|e| e.ok()).any(|e| e.file_name() != ".DS_Store") {
+                bail!("mountpoint {} is a non-empty directory (mounting would hide its contents)", mnt.display());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("stat {}", mnt.display())),
     }
-    ensure!(!mnt.exists() || mnt.is_dir(), "mountpoint {} exists and is not a directory", mnt.display());
 
     progress("preparing the store");
     let created_store = if store.join("kraken.redb").exists() {
@@ -1457,7 +1793,7 @@ pub fn setup(paths: &DiskPaths, label: &str, opts: &SetupOptions, exe: &Path, wa
         drop(Store::create(&store, light_settings()).with_context(|| format!("create store at {}", store.display()))?);
         true
     };
-    if port_listening(cfg.port) {
+    if cfg.disk_frontend().resolve().0 == Frontend::Nfs && port_listening(cfg.port) {
         bail!("port {} on 127.0.0.1 is already in use by another program; pass --port", cfg.port);
     }
     progress("writing the configuration");
@@ -1474,10 +1810,38 @@ pub fn setup(paths: &DiskPaths, label: &str, opts: &SetupOptions, exe: &Path, wa
 
 /// Loads the agent again after `stop` (or after the volume was ejected).
 pub fn start(paths: &DiskPaths, label: &str, exe: &Path, wait: Duration, progress: &dyn Fn(&str)) -> Result<String> {
+    if let Some(bl) = boot_daemon_for(paths, label) {
+        ensure!(
+            unsafe { libc::geteuid() } == 0,
+            "Kraken Disk is managed by boot LaunchDaemon {bl}; start it with `sudo kraken disk start` (or `sudo kraken disk boot-daemon install`)"
+        );
+        progress("checking configuration");
+        let cfg = paths.load_config().context("not set up (run `kraken disk setup`)")?;
+        let sup = SupervisorState::load(&paths.state);
+        let mnt = paths.mountpoint_path(&cfg)?;
+        if system_launchctl_print(&bl).is_some() {
+            if sup.supervisor_alive() && disk_mounted_at(&mnt) {
+                return Ok(format!("already running: {} mounted at {}", cfg.name, mnt.display()));
+            }
+            progress("starting the daemon");
+            service::launchctl(&["kickstart", &format!("system/{bl}")])?;
+        } else {
+            progress("starting the daemon");
+            let plist = boot_daemon_plist_path(&bl)?;
+            let _ = service::launchctl(&["enable", &format!("system/{bl}")]);
+            service::launchctl(&["bootstrap", "system", &plist.to_string_lossy()])?;
+            ensure!(system_launchctl_print(&bl).is_some(), "launchctl bootstrap succeeded but system/{bl} is not loaded");
+        }
+        progress("waiting for the volume");
+        wait_mounted(paths, &cfg, wait)?;
+        progress("mounted");
+        return Ok(format!("started: {} mounted at {}", cfg.name, mnt.display()));
+    }
+    ensure!(unsafe { libc::geteuid() } != 0, "start Kraken Disk as your own user, without sudo");
     progress("checking configuration");
-    let cfg = DiskConfig::load(&paths.config).context("not set up (run `kraken disk setup`)")?;
+    let cfg = paths.load_config().context("not set up (run `kraken disk setup`)")?;
     let sup = SupervisorState::load(&paths.state);
-    let mnt = cfg.mountpoint_path()?;
+    let mnt = paths.mountpoint_path(&cfg)?;
     if service::launchctl_print(label).is_some() {
         if sup.supervisor_alive() && disk_mounted_at(&mnt) {
             return Ok(format!("already running: {} mounted at {}", cfg.name, mnt.display()));
@@ -1503,10 +1867,80 @@ pub fn start(paths: &DiskPaths, label: &str, exe: &Path, wait: Duration, progres
 /// stopped. A volume served by the kext front-end cannot be handed over (its mount ends with its
 /// server): the disk is stopped and started, which `force` allows while files on it are open.
 pub fn upgrade(paths: &DiskPaths, label: &str, exe: &Path, wait: Duration, force: bool, progress: &dyn Fn(&str)) -> Result<String> {
+    if let Some(bl) = boot_daemon_for(paths, label) {
+        ensure!(
+            unsafe { libc::geteuid() } == 0,
+            "Kraken Disk is managed by boot LaunchDaemon {bl}; upgrade it with `sudo kraken disk upgrade`"
+        );
+        progress("checking configuration");
+        let cfg = paths.load_config().context("not set up (run `kraken disk setup`)")?;
+        let mnt = paths.mountpoint_path(&cfg)?;
+        progress("installing binaries");
+        let rec = boot_daemon_user_record(&bl, &paths.config);
+        let bin_dir = paths.agent_bin_dir(&bl);
+        let created_bin_parent = !paths.bin_dir.exists();
+        let created_bin_dir = !bin_dir.exists();
+        if let Some(ref r) = rec {
+            create_dirs_owned_under(&bin_dir, &r.home, r.uid, r.gid)?;
+        }
+        let program = install_binaries(paths, &bl, exe)?;
+        if let Some(ref r) = rec {
+            if created_bin_parent || is_strictly_under(&paths.bin_dir, &r.home) {
+                chown_path(&paths.bin_dir, r.uid, r.gid);
+            }
+            if created_bin_dir || is_strictly_under(&bin_dir, &r.home) {
+                chown_path(&bin_dir, r.uid, r.gid);
+            }
+            chown_path(&program, r.uid, r.gid);
+            chown_path(&bin_dir.join("kraken-nfs"), r.uid, r.gid);
+        }
+        if kfs_mounted_at(&mnt) {
+            refuse_if_busy(&mnt, force, "updating the kext front-end restarts the volume", "the new version starts with the next reboot or `sudo kraken disk start`; `sudo kraken disk upgrade --force` restarts now")?;
+            progress("restarting the disk");
+            stop(paths, label)?;
+            let started = start(paths, label, exe, wait, progress)?;
+            return Ok(format!("updated {}: {started}", cfg.name));
+        }
+        let sup = SupervisorState::load(&paths.state);
+        let store = paths.store_path(&cfg)?;
+        let old_server = ServerStatus::load(&store).filter(|s| s.server_alive_for(&store)).map(|s| s.pid);
+        match sup.pid.filter(|_| sup.supervisor_alive()) {
+            Some(pid) => {
+                progress("handing over to the new version");
+                ensure!(unsafe { libc::kill(pid as i32, libc::SIGUSR1) } == 0, "signal supervisor {pid}: {}", std::io::Error::last_os_error());
+                let t0 = Instant::now();
+                loop {
+                    let now = SupervisorState::load(&paths.state);
+                    let new_sup = now.pid.is_some_and(|p| p != pid) && now.supervisor_alive();
+                    let server = ServerStatus::load(&store).filter(|s| s.server_alive_for(&store) && Some(s.pid) != old_server);
+                    let mounted_ok = match cfg.disk_frontend() {
+                        Frontend::Nfs => nfs_mounted_at(&mnt),
+                        Frontend::Kext | Frontend::Auto => kfs_mounted_at(&mnt) || nfs_mounted_at(&mnt),
+                    };
+                    if new_sup && server.is_some() && mounted_ok {
+                        break;
+                    }
+                    ensure!(t0.elapsed() < wait, "the new version did not take over within {:.0}s (see {})", wait.as_secs_f64(), paths.log.display());
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            None => {
+                if system_launchctl_print(&bl).is_none() {
+                    return Ok(format!("updated {}: the boot daemon is stopped and stays stopped until `sudo kraken disk start`", cfg.name));
+                }
+                progress("restarting the disk");
+                service::launchctl(&["kickstart", &format!("system/{bl}")])?;
+                wait_mounted(paths, &cfg, wait)?;
+            }
+        }
+        progress("mounted");
+        return Ok(format!("updated {}: new version running, mounted at {}", cfg.name, mnt.display()));
+    }
+    ensure!(unsafe { libc::geteuid() } != 0, "upgrade Kraken Disk as your own user, without sudo");
     service::validate_label(label)?;
     progress("checking configuration");
-    let cfg = DiskConfig::load(&paths.config).context("not set up (run `kraken disk setup`)")?;
-    let mnt = cfg.mountpoint_path()?;
+    let cfg = paths.load_config().context("not set up (run `kraken disk setup`)")?;
+    let mnt = paths.mountpoint_path(&cfg)?;
     progress("installing binaries");
     let program = install_binaries(paths, label, exe)?;
     if !plist_path(label)?.exists() {
@@ -1529,18 +1963,22 @@ pub fn upgrade(paths: &DiskPaths, label: &str, exe: &Path, wait: Duration, force
     // keeps the mount. A supervisor built before SIGUSR1 existed dies of it (unsuccessful too);
     // the new one stops its orphaned server as stale.
     let sup = SupervisorState::load(&paths.state);
-    let old_server = ServerStatus::load(&cfg.store_path()?).filter(|s| s.server_alive_for(&cfg.store_path().unwrap_or_default())).map(|s| s.pid);
+    let store = paths.store_path(&cfg)?;
+    let old_server = ServerStatus::load(&store).filter(|s| s.server_alive_for(&store)).map(|s| s.pid);
     match sup.pid.filter(|_| sup.supervisor_alive()) {
         Some(pid) => {
             progress("handing over to the new version");
             ensure!(unsafe { libc::kill(pid as i32, libc::SIGUSR1) } == 0, "signal supervisor {pid}: {}", std::io::Error::last_os_error());
-            let store = cfg.store_path()?;
             let t0 = Instant::now();
             loop {
                 let now = SupervisorState::load(&paths.state);
                 let new_sup = now.pid.is_some_and(|p| p != pid) && now.supervisor_alive();
                 let server = ServerStatus::load(&store).filter(|s| s.server_alive_for(&store) && Some(s.pid) != old_server);
-                if new_sup && server.is_some() && nfs_mounted_at(&mnt) {
+                let mounted_ok = match cfg.disk_frontend() {
+                    Frontend::Nfs => nfs_mounted_at(&mnt),
+                    Frontend::Kext | Frontend::Auto => kfs_mounted_at(&mnt) || nfs_mounted_at(&mnt),
+                };
+                if new_sup && server.is_some() && mounted_ok {
                     break;
                 }
                 ensure!(t0.elapsed() < wait, "the new version did not take over within {:.0}s (see {})", wait.as_secs_f64(), paths.log.display());
@@ -1575,20 +2013,41 @@ fn refuse_if_busy(mnt: &Path, force: bool, what: &str, hint: &str) -> Result<()>
 /// server unmounts the volume itself on the supervisor's SIGTERM; programs keeping it busy are
 /// reported.
 pub fn stop(paths: &DiskPaths, label: &str) -> Result<String> {
+    if let Some(bl) = boot_daemon_for(paths, label) {
+        ensure!(
+            unsafe { libc::geteuid() } == 0,
+            "Kraken Disk is managed by boot LaunchDaemon {bl}; stop it with `sudo kraken disk stop` (or `sudo kraken disk boot-daemon uninstall`)"
+        );
+        if let Some(m) = paths.load_config().ok().and_then(|c| paths.mountpoint_path(&c).ok()).filter(|m| nfs_mounted_at(m)) {
+            let _ = sys_unmount(&m, 0, Duration::from_secs(10));
+        }
+        let kext = paths.load_config().ok().and_then(|c| paths.mountpoint_path(&c).ok()).filter(|m| kfs_mounted_at(m));
+        let busy = kext.as_ref().and_then(|m| processes_using(m).ok()).unwrap_or_default();
+        let was_loaded = system_bootout_and_wait(&bl)?;
+        let mnt = paths.load_config().ok().and_then(|c| paths.mountpoint_path(&c).ok());
+        let still = mnt.as_ref().is_some_and(|m| if kext.is_some() { disk_mounted_at(m) } else { nfs_mounted_at(m) });
+        let busy = if busy.is_empty() { String::new() } else { format!(" (in use by: {})", busy.iter().take(8).cloned().collect::<Vec<_>>().join(", ")) };
+        return Ok(format!(
+            "{bl}: {}{}",
+            if was_loaded { "stopped (boot daemon unloaded)" } else { "was not running" },
+            if still { format!("; WARNING: {} is still mounted{busy}", mnt.unwrap().display()) } else { String::new() }
+        ));
+    }
+    ensure!(unsafe { libc::geteuid() } != 0, "stop Kraken Disk as your own user, without sudo");
     service::validate_label(label)?;
     // Unmount from THIS process (the user's Terminal, the Kraken app, the uninstaller) before
     // the agent is unloaded: done by the LaunchAgent itself, the unmount waits on a TCC prompt
     // for its ad-hoc identity (see `upgrade`). The supervisor then sees an eject and stops its
     // server; if this unmount fails (busy), the supervisor still unmounts on SIGTERM.
-    if let Some(m) = DiskConfig::load(&paths.config).ok().and_then(|c| c.mountpoint_path().ok()).filter(|m| nfs_mounted_at(m)) {
+    if let Some(m) = paths.load_config().ok().and_then(|c| paths.mountpoint_path(&c).ok()).filter(|m| nfs_mounted_at(m)) {
         let _ = sys_unmount(&m, 0, Duration::from_secs(10));
     }
-    let kext = DiskConfig::load(&paths.config).ok().and_then(|c| c.mountpoint_path().ok()).filter(|m| kfs_mounted_at(m));
+    let kext = paths.load_config().ok().and_then(|c| paths.mountpoint_path(&c).ok()).filter(|m| kfs_mounted_at(m));
     let busy = kext.as_ref().and_then(|m| processes_using(m).ok()).unwrap_or_default();
     let was_loaded = service::bootout_and_wait(label)?;
     let plist = plist_path(label)?;
     let removed = std::fs::remove_file(&plist).is_ok();
-    let mnt = DiskConfig::load(&paths.config).ok().and_then(|c| c.mountpoint_path().ok());
+    let mnt = paths.load_config().ok().and_then(|c| paths.mountpoint_path(&c).ok());
     let still = mnt.as_ref().is_some_and(|m| if kext.is_some() { disk_mounted_at(m) } else { nfs_mounted_at(m) });
     let busy = if busy.is_empty() { String::new() } else { format!(" (in use by: {})", busy.iter().take(8).cloned().collect::<Vec<_>>().join(", ")) };
     Ok(format!("{label}: {}{}{}", if was_loaded { "stopped" } else { "was not running" }, if removed { ", will not start at login" } else { "" },
@@ -1601,8 +2060,8 @@ pub fn stop(paths: &DiskPaths, label: &str) -> Result<String> {
 /// mountpoint folder's name, the new name is used from the next start.
 pub fn rename(paths: &DiskPaths, name: &str) -> Result<String> {
     validate_name(name)?;
-    let mut cfg = DiskConfig::load(&paths.config).context("not set up (run `kraken disk setup`)")?;
-    let mnt = cfg.mountpoint_path()?;
+    let mut cfg = paths.load_config().context("not set up (run `kraken disk setup`)")?;
+    let mnt = paths.mountpoint_path(&cfg)?;
     let old = std::mem::replace(&mut cfg.name, name.to_string());
     cfg.save(&paths.config)?;
     let sup = SupervisorState::load(&paths.state);
@@ -1642,34 +2101,81 @@ fn set_volume_name(root: &Path, name: &str) -> Result<()> {
 }
 
 /// Removes the (read-only, see `seal_mountpoint`) mountpoint folder if nothing is mounted there
-/// and it is empty. Best effort.
+/// and it is empty (ignoring Finder's `.DS_Store`). Best effort.
 pub fn remove_bare_mountpoint(m: &Path) {
     if mount_at(m).is_some() {
         return;
     }
     let dir = m.to_path_buf();
     let _ = with_deadline(Duration::from_secs(3), move || {
-        if std::fs::read_dir(&dir).map(|mut d| d.next().is_none()).unwrap_or(false) {
-            let _ = std::fs::remove_dir(&dir);
+        let Ok(md) = std::fs::symlink_metadata(&dir) else { return };
+        if !md.file_type().is_dir() {
+            return;
         }
+        let Ok(rd) = std::fs::read_dir(&dir) else { return };
+        let mut has_ds_store = false;
+        for e in rd {
+            let Ok(e) = e else { return };
+            if e.file_name() == ".DS_Store" {
+                has_ds_store = true;
+            } else {
+                return;
+            }
+        }
+        if has_ds_store {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+            let _ = std::fs::remove_file(dir.join(".DS_Store"));
+        }
+        let _ = std::fs::remove_dir(&dir);
     });
 }
 
 /// Err while programs use files on the mounted disk ("in use by: …"); Ok when it is idle or not
 /// mounted. The same check `upgrade` makes before a kext-mode restart.
 pub fn ensure_idle(paths: &DiskPaths) -> Result<()> {
-    let Some(mnt) = DiskConfig::load(&paths.config).ok().and_then(|c| c.mountpoint_path().ok()) else { return Ok(()) };
+    let Some(mnt) = paths.load_config().ok().and_then(|c| paths.mountpoint_path(&c).ok()) else { return Ok(()) };
     if mount_at(&mnt).is_none() {
         return Ok(());
     }
     refuse_if_busy(&mnt, false, "not stopping the disk", "quit those programs and try again")
 }
 
-/// Removes the LaunchAgent and the binary copies. Config, store and logs stay.
+/// Removes the LaunchAgent (or boot LaunchDaemon when run as root) and the binary copies. Config,
+/// store and logs stay.
 pub fn uninstall(paths: &DiskPaths, label: &str) -> Result<String> {
+    if let Some(bl) = boot_daemon_for(paths, label) {
+        ensure!(
+            unsafe { libc::geteuid() } == 0,
+            "Kraken Disk is managed by boot LaunchDaemon {bl}; uninstall it with `sudo kraken disk uninstall` or `sudo kraken disk boot-daemon uninstall`"
+        );
+        let msg = stop(paths, label)?;
+        if let Some(m) = paths.load_config().ok().and_then(|c| paths.mountpoint_path(&c).ok()) {
+            remove_bare_mountpoint(&m);
+        }
+        let plist = boot_daemon_plist_path(&bl)?;
+        match std::fs::remove_file(&plist) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("remove {}", plist.display())),
+        }
+        let dir = paths.agent_bin_dir(&bl);
+        let removed_bin = dir.exists();
+        if removed_bin {
+            std::fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
+            let _ = std::fs::remove_dir(&paths.bin_dir);
+        }
+        ensure!(!plist.exists() && system_launchctl_print(&bl).is_none(), "system/{bl} is still installed");
+        return Ok(format!(
+            "{msg}; uninstalled (plist {}, binaries {}); kept config {} and the store",
+            plist.display(),
+            if removed_bin { "removed" } else { "not present" },
+            paths.config.display()
+        ));
+    }
     ensure!(unsafe { libc::geteuid() } != 0, "uninstall as your own user, without sudo");
     let msg = stop(paths, label)?;
-    if let Some(m) = DiskConfig::load(&paths.config).ok().and_then(|c| c.mountpoint_path().ok()) {
+    if let Some(m) = paths.load_config().ok().and_then(|c| paths.mountpoint_path(&c).ok()) {
         remove_bare_mountpoint(&m);
     }
     let dir = paths.agent_bin_dir(label);
@@ -1685,41 +2191,61 @@ pub fn uninstall(paths: &DiskPaths, label: &str) -> Result<String> {
 
 /// Updates the config and tells a running supervisor (SIGHUP).
 pub fn set_profile(paths: &DiskPaths, profile: DiskProfile) -> Result<String> {
-    let old = DiskConfig::load(&paths.config).context("not set up (run `kraken disk setup`)")?;
-    let cfg = set_profile_in_config(&paths.config, profile)?;
+    let mut cfg = paths.load_config().context("not set up (run `kraken disk setup`)")?;
+    let old_profile = std::mem::replace(&mut cfg.profile, profile.as_str().into());
+    cfg.save(&paths.config)?;
     let sup = SupervisorState::load(&paths.state);
     if !sup.supervisor_alive() {
-        return Ok(format!("profile {} -> {} (disk not running; applies at next start)", old.profile, cfg.profile));
+        return Ok(format!("profile {} -> {} (disk not running; applies at next start)", old_profile, cfg.profile));
     }
     let pid = sup.pid.unwrap();
     ensure!(unsafe { libc::kill(pid as i32, libc::SIGHUP) } == 0, "signal supervisor {pid}: {}", std::io::Error::last_os_error());
-    Ok(format!("profile {} -> {} (sent to running disk, supervisor pid {pid}): applied live, no restart", old.profile, cfg.profile))
+    Ok(format!("profile {} -> {} (sent to running disk, supervisor pid {pid}): applied live, no restart", old_profile, cfg.profile))
 }
 
 /// Sets the front-end in the config. A running disk served by another front-end than the new
 /// setting resolves to is stopped and started again at the same mountpoint (links into it keep
 /// working); refused while files on it are open unless `force`.
 pub fn set_frontend(paths: &DiskPaths, label: &str, frontend: Frontend, exe: &Path, wait: Duration, force: bool, progress: &dyn Fn(&str)) -> Result<String> {
+    let boot_label = boot_daemon_for(paths, label);
+    if let Some(ref bl) = boot_label {
+        ensure!(
+            unsafe { libc::geteuid() } == 0,
+            "Kraken Disk is managed by boot LaunchDaemon {bl}; change front-end with `sudo kraken disk set-frontend {}`",
+            frontend.as_str()
+        );
+    } else {
+        ensure!(unsafe { libc::geteuid() } != 0, "change front-end as your own user, without sudo");
+    }
     service::validate_label(label)?;
-    let mut cfg = DiskConfig::load(&paths.config).context("not set up (run `kraken disk setup`)")?;
+    let mut cfg = paths.load_config().context("not set up (run `kraken disk setup`)")?;
     let old = cfg.frontend.clone();
-    let mnt = cfg.mountpoint_path()?;
+    let mnt = paths.mountpoint_path(&cfg)?;
     let (want, why) = frontend.resolve();
     let why = why.map(|w| format!("; {w}")).unwrap_or_default();
+    let save_cfg = |cfg: &DiskConfig| -> Result<()> {
+        cfg.save(&paths.config)?;
+        if let Some(ref bl) = boot_label {
+            if let Some(r) = boot_daemon_user_record(bl, &paths.config) {
+                chown_path(&paths.config, r.uid, r.gid);
+            }
+        }
+        Ok(())
+    };
     let serving = serving_frontend(&mnt).filter(|_| SupervisorState::load(&paths.state).supervisor_alive());
     let Some(serving) = serving else {
         cfg.frontend = frontend.as_str().into();
-        cfg.save(&paths.config)?;
+        save_cfg(&cfg)?;
         return Ok(format!("front-end {old} -> {} (disk not running; {} at next start{why})", cfg.frontend, want.as_str()));
     };
     if serving == want {
         cfg.frontend = frontend.as_str().into();
-        cfg.save(&paths.config)?;
+        save_cfg(&cfg)?;
         return Ok(format!("front-end {old} -> {}: already served by {}{why}", cfg.frontend, want.as_str()));
     }
     refuse_if_busy(&mnt, force, &format!("switching from {} to {} remounts the volume", serving.as_str(), want.as_str()), "close them, or pass --force")?;
     cfg.frontend = frontend.as_str().into();
-    cfg.save(&paths.config)?;
+    save_cfg(&cfg)?;
     progress("stopping the disk");
     stop(paths, label)?;
     start(paths, label, exe, wait, progress)?;
@@ -1729,13 +2255,13 @@ pub fn set_frontend(paths: &DiskPaths, label: &str, frontend: Frontend, exe: &Pa
 
 /// Options `kraken disk set-option` knows: (CLI name, disk.toml / control-socket name); also
 /// `kext-<feature>` for every `KEXT_FEATURES` entry.
-pub const OPTIONS: &[(&str, &str)] = &[("jpeg-xl", "jpeg_xl")];
+pub const OPTIONS: &[(&str, &str)] = &[("jpeg-xl", "jpeg_xl"), ("fast-unpack", "fast_unpack")];
 
 /// `kraken disk set-option kext-<feature> on|off`: edits disk.toml `kext_features`. The kext takes
 /// mount options only at mount time, so a running disk keeps what it has until it is mounted
 /// again (`kraken disk stop --if-idle` + `kraken disk start`, a restart, a login).
 fn set_kext_feature(paths: &DiskPaths, feature: &str, on: bool) -> Result<String> {
-    let mut cfg = DiskConfig::load(&paths.config).context("not set up (run `kraken disk setup`)")?;
+    let mut cfg = paths.load_config().context("not set up (run `kraken disk setup`)")?;
     let old = effective_kext_features(&cfg.kext_features).iter().any(|f| f == feature);
     let neg = format!("no-{feature}");
     cfg.kext_features.retain(|f| *f != feature && *f != neg);
@@ -1751,33 +2277,81 @@ fn set_kext_feature(paths: &DiskPaths, feature: &str, on: bool) -> Result<String
 }
 
 /// `kraken disk set-option NAME on|off`: writes the config, then tells a running server over its
-/// control socket (`{"cmd":"set_option","name":"jpeg_xl","value":true}`), which applies it live
-/// (JPEG XL on: existing JPEGs are converted in the background; off: restored).
+/// control socket (`{"cmd":"set_option","name":"...","value":...}`), which applies it live.
 pub fn set_option(paths: &DiskPaths, name: &str, value: &str) -> Result<String> {
-    let on = |v: &str| match v.to_ascii_lowercase().as_str() {
+    let parse_bool = |v: &str| match v.to_ascii_lowercase().as_str() {
         "on" | "true" | "yes" | "1" => Ok(true),
         "off" | "false" | "no" | "0" => Ok(false),
         v => Err(anyhow::anyhow!("{name}: expected on or off, got {v}")),
     };
     if let Some(f) = name.strip_prefix("kext-").and_then(|f| KEXT_FEATURES.iter().find(|k| k.0 == f)) {
-        return set_kext_feature(paths, f.0, on(value)?);
+        return set_kext_feature(paths, f.0, parse_bool(value)?);
     }
-    let key = OPTIONS.iter().find(|(cli, key)| *cli == name || *key == name).map(|o| o.1).with_context(|| format!("unknown option {name} (known: {})", OPTIONS.iter().map(|o| o.0.to_string()).chain(KEXT_FEATURES.iter().map(|k| format!("kext-{}", k.0))).collect::<Vec<_>>().join(", ")))?;
-    let on = match value.to_ascii_lowercase().as_str() {
-        "on" | "true" | "yes" | "1" => true,
-        "off" | "false" | "no" | "0" => false,
-        v => bail!("{name}: expected on or off, got {v}"),
-    };
-    let mut cfg = DiskConfig::load(&paths.config).context("not set up (run `kraken disk setup`)")?;
-    let old = cfg.jpeg_xl;
-    cfg.jpeg_xl = on;
-    cfg.save(&paths.config)?;
+    let key = OPTIONS
+        .iter()
+        .find(|(cli, key)| *cli == name || *key == name)
+        .map(|o| o.1)
+        .with_context(|| {
+            format!(
+                "unknown option {name} (known: {})",
+                OPTIONS
+                    .iter()
+                    .map(|o| o.0.to_string())
+                    .chain(KEXT_FEATURES.iter().map(|k| format!("kext-{}", k.0)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })?;
+    let mut cfg = paths.load_config().context("not set up (run `kraken disk setup`)")?;
+    let store = paths.store_path(&cfg)?;
     let state = |b: bool| if b { "on" } else { "off" };
-    let store = cfg.store_path()?;
-    match send_control(&store, &serde_json::json!({"cmd": "set_option", "name": key, "value": on})) {
-        Ok(_) => Ok(format!("{name} {} -> {} (applied live by the running disk{})", state(old), state(on), if on { ": JPEGs are converted in the background while the disk is idle" } else { ": converted JPEGs are restored in the background" })),
-        Err(e) if ServerStatus::load(&store).is_some_and(|s| s.server_alive_for(&store)) => Err(e.context(format!("{name} saved in {}, but the running server did not take it", paths.config.display()))),
-        Err(_) => Ok(format!("{name} {} -> {} (disk not running; applies at next start)", state(old), state(on))),
+    match key {
+        "jpeg_xl" => {
+            let on = parse_bool(value)?;
+            let old = cfg.jpeg_xl;
+            cfg.jpeg_xl = on;
+            cfg.save(&paths.config)?;
+            match send_control(&store, &serde_json::json!({"cmd": "set_option", "name": key, "value": on})) {
+                Ok(_) => Ok(format!(
+                    "{name} {} -> {} (applied live by the running disk{})",
+                    state(old),
+                    state(on),
+                    if on { ": JPEGs are converted in the background while the disk is idle" } else { ": converted JPEGs are restored in the background" }
+                )),
+                Err(e) if ServerStatus::load(&store).is_some_and(|s| s.server_alive_for(&store)) => {
+                    Err(e.context(format!("{name} saved in {}, but the running server did not take it", paths.config.display())))
+                }
+                Err(_) => Ok(format!("{name} {} -> {} (disk not running; applies at next start)", state(old), state(on))),
+            }
+        }
+        "fast_unpack" => {
+            let new_val: Option<bool> = match value.to_ascii_lowercase().as_str() {
+                "on" | "true" | "yes" | "1" => Some(true),
+                "off" | "false" | "no" | "0" => Some(false),
+                "auto" | "default" => None,
+                v => bail!("{name}: expected on, off, or auto, got {v}"),
+            };
+            let opt_str = |v: Option<bool>| match v {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "auto",
+            };
+            let old = cfg.fast_unpack;
+            cfg.fast_unpack = new_val;
+            cfg.save(&paths.config)?;
+            let json_val = match new_val {
+                Some(b) => serde_json::json!(b),
+                None => serde_json::Value::Null,
+            };
+            match send_control(&store, &serde_json::json!({"cmd": "set_option", "name": key, "value": json_val})) {
+                Ok(_) => Ok(format!("{name} {} -> {} (applied live by the running disk)", opt_str(old), opt_str(new_val))),
+                Err(e) if ServerStatus::load(&store).is_some_and(|s| s.server_alive_for(&store)) => {
+                    Err(e.context(format!("{name} saved in {}, but the running server did not take it", paths.config.display())))
+                }
+                Err(_) => Ok(format!("{name} {} -> {} (disk not running; applies at next start)", opt_str(old), opt_str(new_val))),
+            }
+        }
+        _ => bail!("unknown option {name}"),
     }
 }
 
@@ -1797,11 +2371,26 @@ pub fn send_control(store: &Path, req: &serde_json::Value) -> Result<serde_json:
 
 /// Collects the status without disturbing a running server.
 pub fn status(paths: &DiskPaths, label: &str) -> Result<DiskStatus> {
+    let boot_label = boot_daemon_for(paths, label);
+    let is_boot_daemon = boot_label.is_some();
+    let (eff_label, installed, agent_loaded) = match &boot_label {
+        Some(bl) => (bl.as_str(), true, system_launchctl_print(bl).is_some()),
+        None => (
+            label,
+            plist_path_for_home(&paths.home, label).is_ok_and(|p| p.exists()),
+            service::validate_label(label).is_ok()
+                && match &paths.target_user {
+                    Some(u) => lookup_user_by_name(u).ok().is_some_and(|r| gui_launchctl_print(r.uid, label).is_some()),
+                    None => service::launchctl_print(label).is_some(),
+                },
+        ),
+    };
     let mut st = DiskStatus {
         config: paths.config.to_string_lossy().into_owned(),
-        label: label.into(),
-        installed: plist_path(label).is_ok_and(|p| p.exists()),
-        agent_loaded: service::validate_label(label).is_ok() && service::launchctl_print(label).is_some(),
+        label: eff_label.into(),
+        installed,
+        boot_daemon: is_boot_daemon,
+        agent_loaded,
         health: HEALTH_OK.into(),
         source: "none".into(),
         realtime: true,
@@ -1810,7 +2399,7 @@ pub fn status(paths: &DiskPaths, label: &str) -> Result<DiskStatus> {
     if !paths.config.exists() {
         return Ok(st);
     }
-    let cfg = match DiskConfig::load(&paths.config) {
+    let cfg = match paths.load_config() {
         Ok(c) => c,
         Err(e) => {
             st.error = Some(format!("{e:#}"));
@@ -1819,7 +2408,7 @@ pub fn status(paths: &DiskPaths, label: &str) -> Result<DiskStatus> {
         }
     };
     st.configured = true;
-    let (store, mnt) = (cfg.store_path()?, cfg.mountpoint_path()?);
+    let (store, mnt) = (paths.store_path(&cfg)?, paths.mountpoint_path(&cfg)?);
     st.mountpoint = mnt.to_string_lossy().into_owned();
     st.store = store.to_string_lossy().into_owned();
     st.name = cfg.name.clone();
@@ -1830,27 +2419,45 @@ pub fn status(paths: &DiskPaths, label: &str) -> Result<DiskStatus> {
     let serving = serving_frontend(&mnt);
     st.mounted = serving.is_some();
     st.frontend = serving.map(|f| f.as_str().to_string());
+    let is_nfs = match serving {
+        Some(f) => f == Frontend::Nfs,
+        None => cfg.disk_frontend().resolve().0 == Frontend::Nfs,
+    };
+    st.fast_unpack = cfg.fast_unpack_enabled(is_nfs);
     let sup = SupervisorState::load(&paths.state);
+    let lock_holder = service::RunLock::holder(&paths.lock);
     if sup.supervisor_alive() {
         st.supervisor_pid = sup.pid;
         st.error = sup.last_error.clone();
         st.frontend_fallback = sup.frontend_fallback.clone();
+    } else if let Some(ref holder) = lock_holder {
+        if let Ok(pid) = holder.parse::<u32>() {
+            if pid != 0 && pid != std::process::id() && pid_alive(pid) {
+                st.supervisor_pid = Some(pid);
+            }
+        }
     }
     let server = ServerStatus::load(&store);
-    let fill_from_server = |st: &mut DiskStatus, s: &ServerStatus| {
+    let fill_from_server = |st: &mut DiskStatus, s: &ServerStatus, alive: bool| {
         st.space = s.space.clone();
         st.active_profile = Some(s.active_profile.clone()).filter(|p| !p.is_empty());
         st.status_age_s = Some((s.age_s() * 10.0).round() / 10.0);
-        st.sealing = s.sealing;
-        st.compacting = s.compacting;
-        st.scrubbing = s.scrubbing;
-        st.recompressing = s.recompressing;
-        st.restart_pending = s.restart_needed;
+        st.sealing = alive && s.sealing;
+        st.compacting = alive && s.compacting;
+        st.scrubbing = alive && s.scrubbing;
+        st.recompressing = alive && s.recompressing;
+        st.restart_pending = alive && s.restart_needed;
         // Servers before the real-time engine did not publish a backlog: their pending tier is it.
         (st.ingest_backlog_files, st.ingest_backlog_bytes) = if s.realtime { (s.ingest_backlog_files, s.ingest_backlog_bytes) } else { (s.space.pending_files, s.space.pending_bytes) };
         fill_maintenance(st, &s.maintenance);
         if !s.media.job.is_empty() {
             st.media = s.media.clone();
+        }
+        if alive {
+            if let Some(ref fu) = s.fast_unpack {
+                st.fast_unpack = fu.enabled;
+                st.fast_unpack_stats = Some(fu.clone());
+            }
         }
     };
     match &server {
@@ -1858,13 +2465,14 @@ pub fn status(paths: &DiskPaths, label: &str) -> Result<DiskStatus> {
             st.server_running = true;
             st.server_pid = Some(s.pid);
             st.source = "server".into();
-            fill_from_server(&mut st, s);
+            fill_from_server(&mut st, s, true);
         }
-        _ if st.supervisor_pid.is_some() => {
-            // The supervisor is (re)starting the server: do not compete for the store lock.
+        _ if st.supervisor_pid.is_some() || lock_holder.is_some() => {
+            // The supervisor holds the lock (starting / waiting for kext / restarting the server):
+            // never open Store directly and compete with kraken-nfs for kraken.redb.
             if let Some(s) = &server {
                 st.source = "stale".into();
-                fill_from_server(&mut st, s);
+                fill_from_server(&mut st, s, false);
             }
         }
         _ if !store.join("kraken.redb").exists() => {
@@ -1887,7 +2495,7 @@ pub fn status(paths: &DiskPaths, label: &str) -> Result<DiskStatus> {
                 let locked = format!("{e:#}").contains("already open");
                 if let Some(s) = &server {
                     st.source = "stale".into();
-                    fill_from_server(&mut st, s);
+                    fill_from_server(&mut st, s, false);
                 }
                 if !locked {
                     st.error = Some(format!("open store: {e:#}"));
@@ -1944,7 +2552,14 @@ pub fn print_status(st: &DiskStatus) {
     println!("  health:   {}; last check: {}{}", st.health, st.last_scrub.as_deref().unwrap_or("never"), st.last_scrub_result.as_ref().map(|r| format!(" ({r})")).unwrap_or_default());
     println!("  server:   {}; supervisor: {}; data from {}{}", st.server_pid.map(|p| format!("pid {p}")).unwrap_or_else(|| "not running".into()),
         st.supervisor_pid.map(|p| format!("pid {p}")).unwrap_or_else(|| "not running".into()), st.source, st.status_age_s.map(|a| format!(" ({a:.1}s old)")).unwrap_or_default());
-    println!("  agent:    {} {}{}", st.label, if st.agent_loaded { "loaded" } else { "not loaded" }, if st.installed { ", starts at login" } else { "" });
+    let when = if st.boot_daemon {
+        ", starts at Mac startup (before login)"
+    } else if st.installed {
+        ", starts at login"
+    } else {
+        ""
+    };
+    println!("  agent:    {} {}{when}", st.label, if st.agent_loaded { "loaded" } else { "not loaded" });
     println!("  store:    {} (port {}); config {}", st.store, st.port, st.config);
     if let Some(e) = &st.error {
         println!("  error:    {e}");
@@ -1968,8 +2583,117 @@ extern "C" fn on_usr1(_: libc::c_int) {
     HANDOFF.store(true, Relaxed);
 }
 
-fn say(msg: impl AsRef<str>) {
-    eprintln!("{} kraken disk[{}]: {}", iso8601(now_secs()), std::process::id(), msg.as_ref());
+const DISK_LOG_ROTATE_BYTES: u64 = 8 << 20;
+
+fn same_fd_file(fd: libc::c_int, file: &std::fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(md) = file.metadata() else { return false };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    unsafe { libc::fstat(fd, &mut st) == 0 && st.st_dev as u64 == md.dev() && st.st_ino == md.ino() }
+}
+
+/// Shared, self-rotating log sink for both the supervisor and its piped `kraken-nfs` child.
+/// Because `kraken-nfs` writes to pipes drained into `LogSink` instead of inheriting the log file
+/// FD directly, rotating `disk.log` -> `disk.log.1` immediately moves both supervisor and server
+/// output onto the fresh `disk.log` inode (neither ever writes to a rotated/unlinked inode).
+struct LogSink {
+    path: PathBuf,
+    max_bytes: u64,
+    file: Mutex<Option<std::fs::File>>,
+    mirror_stderr: bool,
+}
+
+impl LogSink {
+    fn open(path: PathBuf, max_bytes: u64) -> Self {
+        if let Some(d) = path.parent() {
+            let _ = create_dirs(d);
+        }
+        let file = Self::open_append(&path);
+        let mirror_stderr = match &file {
+            Some(f) => !same_fd_file(libc::STDERR_FILENO, f),
+            None => true,
+        };
+        let sink = Self {
+            path,
+            max_bytes,
+            file: Mutex::new(file),
+            mirror_stderr,
+        };
+        sink.maybe_rotate();
+        sink
+    }
+
+    fn open_append(path: &Path) -> Option<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .ok()
+    }
+
+    fn rotate_locked(&self, guard: &mut Option<std::fs::File>) {
+        use std::os::unix::fs::MetadataExt;
+        let cur_md = guard.as_ref().and_then(|f| f.metadata().ok());
+        let disk_md = std::fs::symlink_metadata(&self.path).ok();
+        match (cur_md, disk_md) {
+            (Some(fmd), Some(dmd)) if dmd.file_type().is_file() && fmd.dev() == dmd.dev() && fmd.ino() == dmd.ino() => {
+                if fmd.len() > self.max_bytes {
+                    let mut rotated = self.path.as_os_str().to_owned();
+                    rotated.push(".1");
+                    if std::fs::rename(&self.path, PathBuf::from(rotated)).is_ok() {
+                        *guard = Self::open_append(&self.path);
+                        reopen_rotated_stdio(&self.path, fmd.dev(), fmd.ino());
+                    }
+                }
+            }
+            (Some(fmd), _) => {
+                // External rotation or deletion: reopen the live path and keep stdio synced.
+                *guard = Self::open_append(&self.path);
+                reopen_rotated_stdio(&self.path, fmd.dev(), fmd.ino());
+            }
+            (None, Some(dmd)) if dmd.file_type().is_file() && dmd.len() > self.max_bytes => {
+                let mut rotated = self.path.as_os_str().to_owned();
+                rotated.push(".1");
+                if std::fs::rename(&self.path, PathBuf::from(rotated)).is_ok() {
+                    *guard = Self::open_append(&self.path);
+                    reopen_rotated_stdio(&self.path, dmd.dev(), dmd.ino());
+                }
+            }
+            (None, _) => {
+                *guard = Self::open_append(&self.path);
+            }
+        }
+    }
+
+    fn maybe_rotate(&self) {
+        let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        self.rotate_locked(&mut guard);
+    }
+
+    fn write_all(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        {
+            let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
+            self.rotate_locked(&mut guard);
+            if let Some(f) = guard.as_mut() {
+                let _ = f.write_all(bytes);
+            }
+        }
+        if self.mirror_stderr {
+            let _ = std::io::stderr().write_all(bytes);
+        }
+    }
+
+    fn write_line(&self, msg: &str) {
+        let line = format!("{} kraken disk[{}]: {msg}\n", iso8601(now_secs()), std::process::id());
+        self.write_all(line.as_bytes());
+    }
 }
 
 struct Supervisor<'a> {
@@ -1986,6 +2710,10 @@ struct Supervisor<'a> {
     frontend: Frontend,
     /// Kext starts that failed in a row.
     kext_failures: u32,
+    /// Shared rotating log sink (supervisor + piped `kraken-nfs` stdout/stderr).
+    log: Arc<LogSink>,
+    /// Number of active `kraken-nfs` pipe-relay threads (signaled on exit to flush logs cleanly).
+    active_relays: Arc<(Mutex<usize>, Condvar)>,
 }
 
 /// A kext start that retrying cannot fix (the server has no kext front-end, the mountpoint holds
@@ -2001,6 +2729,58 @@ impl std::fmt::Display for NoKext {
 impl std::error::Error for NoKext {}
 
 impl Supervisor<'_> {
+    fn say(&self, msg: impl AsRef<str>) {
+        self.log.write_line(msg.as_ref());
+    }
+
+    fn spawn_log_relay<R: Read + Send + 'static>(&self, mut reader: R) {
+        let sink = self.log.clone();
+        let active = self.active_relays.clone();
+        {
+            let mut n = active.0.lock().unwrap_or_else(|e| e.into_inner());
+            *n += 1;
+        }
+        let spawned = std::thread::Builder::new().name("disk-log-relay".into()).spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => sink.write_all(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let mut n = active.0.lock().unwrap_or_else(|e| e.into_inner());
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                active.1.notify_all();
+            }
+        });
+        if spawned.is_err() {
+            let mut n = self.active_relays.0.lock().unwrap_or_else(|e| e.into_inner());
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.active_relays.1.notify_all();
+            }
+        }
+    }
+
+    fn drain_log_relays(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut n = self.active_relays.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *n > 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (guard, res) = self.active_relays.1.wait_timeout(n, rem).unwrap_or_else(|e| e.into_inner());
+            n = guard;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+
     fn event(&self, event: &str, fields: serde_json::Value) {
         let _ = log_event(&self.store, event, fields);
     }
@@ -2009,7 +2789,7 @@ impl Supervisor<'_> {
         self.state.server_pid = self.server.as_ref().map(|c| c.id());
         self.state.mounted = self.mounted();
         if let Err(e) = self.state.save(&self.paths.state) {
-            say(format!("cannot write {}: {e:#}", self.paths.state.display()));
+            self.say(format!("cannot write {}: {e:#}", self.paths.state.display()));
         }
     }
 
@@ -2022,7 +2802,7 @@ impl Supervisor<'_> {
     }
 
     fn fail(&mut self, msg: String) {
-        say(&msg);
+        self.say(&msg);
         self.state.last_error = Some(msg);
         self.save();
     }
@@ -2045,13 +2825,16 @@ impl Supervisor<'_> {
         if !s.server_alive_for(&self.store) || Some(s.pid) == self.server.as_ref().map(|c| c.id()) {
             return;
         }
-        say(format!("stopping stale kraken-nfs pid {} of {}", s.pid, self.store.display()));
+        self.say(format!("stopping stale kraken-nfs pid {} of {}", s.pid, self.store.display()));
         unsafe { libc::kill(s.pid as i32, libc::SIGTERM) };
         let t0 = Instant::now();
-        while pid_alive(s.pid) && t0.elapsed() < Duration::from_secs(110) {
+        while pid_alive(s.pid) && t0.elapsed() < Duration::from_secs(110) && !TERM.load(Relaxed) {
             std::thread::sleep(Duration::from_millis(100));
         }
-        if pid_alive(s.pid) {
+        if TERM.load(Relaxed) {
+            return;
+        }
+        if is_process_named(s.pid, "kraken-nfs") {
             unsafe { libc::kill(s.pid as i32, libc::SIGKILL) };
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -2061,7 +2844,10 @@ impl Supervisor<'_> {
         let profile = self.cfg.disk_profile();
         let mut cmd = Command::new(&self.nfs_bin);
         cmd.arg(&self.store).arg("--auto").arg("--port").arg(self.cfg.port.to_string()).arg("--profile").arg(profile.as_str())
-            .arg("--config").arg(&self.paths.config).arg("--export-name").arg(&self.cfg.name).stdin(Stdio::null());
+            .arg("--config").arg(&self.paths.config).arg("--export-name").arg(&self.cfg.name)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         if self.frontend == Frontend::Kext {
             // It mounts the volume itself (no TCP listener) and unmounts it on SIGTERM.
             cmd.arg("--frontend").arg("kfs").arg("--mountpoint").arg(&self.mnt).arg("--volname").arg(&self.cfg.name);
@@ -2069,10 +2855,16 @@ impl Supervisor<'_> {
         if let Ok(extra) = std::env::var("KRAKEN_DISK_SERVER_ARGS") {
             cmd.args(extra.split_whitespace());
         }
-        let child = cmd.spawn().with_context(|| format!("start {}", self.nfs_bin.display()))?;
+        let mut child = cmd.spawn().with_context(|| format!("start {}", self.nfs_bin.display()))?;
+        if let Some(out) = child.stdout.take() {
+            self.spawn_log_relay(out);
+        }
+        if let Some(err) = child.stderr.take() {
+            self.spawn_log_relay(err);
+        }
         match self.frontend {
-            Frontend::Kext => say(format!("started kraken-nfs pid {} (profile {}, kext front-end at {})", child.id(), profile.as_str(), self.mnt.display())),
-            _ => say(format!("started kraken-nfs pid {} (profile {}, port {})", child.id(), profile.as_str(), self.cfg.port)),
+            Frontend::Kext => self.say(format!("started kraken-nfs pid {} (profile {}, kext front-end at {})", child.id(), profile.as_str(), self.mnt.display())),
+            _ => self.say(format!("started kraken-nfs pid {} (profile {}, port {})", child.id(), profile.as_str(), self.cfg.port)),
         }
         self.state.server_profile = Some(profile.as_str().into());
         self.state.restart_pending = None;
@@ -2093,6 +2885,7 @@ impl Supervisor<'_> {
             if let Some(child) = self.server.as_mut() {
                 if let Some(status) = child.try_wait()? {
                     self.server = None;
+                    self.drain_log_relays(Duration::from_millis(500));
                     bail!("kraken-nfs exited during startup ({status})");
                 }
             }
@@ -2120,17 +2913,17 @@ impl Supervisor<'_> {
         self.seal_mountpoint();
         let t0 = Instant::now();
         loop {
-            match mount_volume(&self.cfg) {
+            match mount_volume_at(&self.cfg, &self.mnt) {
                 Ok(()) => break,
                 Err(_) if nfs_mounted_at(&self.mnt) => break, // the timed-out attempt got through
                 Err(e) if t0.elapsed() < Duration::from_secs(30) && !TERM.load(Relaxed) && !nfs_mounted_at(&self.mnt) => {
-                    say(format!("mount failed, retrying: {e:#}"));
+                    self.say(format!("mount failed, retrying: {e:#}"));
                     std::thread::sleep(Duration::from_millis(500));
                 }
                 Err(e) => return Err(e),
             }
         }
-        say(format!("mounted {} at {}", mount_spec(&self.cfg.name), self.mnt.display()));
+        self.say(format!("mounted {} at {}", mount_spec(&self.cfg.name), self.mnt.display()));
         self.event("mounted", serde_json::json!({"mountpoint": self.mnt, "spec": mount_spec(&self.cfg.name)}));
         self.state.mount_spec = mount_spec(&self.cfg.name);
         self.state.last_error = None;
@@ -2160,19 +2953,22 @@ impl Supervisor<'_> {
             if let Some(child) = self.server.as_mut() {
                 if let Some(status) = child.try_wait()? {
                     self.server = None;
+                    self.drain_log_relays(Duration::from_millis(500));
                     bail!("kraken-nfs exited before mounting {} ({status})", self.mnt.display());
                 }
             }
             if let Some(m) = mount_at(&self.mnt).filter(|m| m.fstype == KFS_FSTYPE) {
-                say(format!("mounted {} at {} (kext front-end, {:.1}s)", m.from, self.mnt.display(), t0.elapsed().as_secs_f64()));
+                self.say(format!("mounted {} at {} (kext front-end, {:.1}s)", m.from, self.mnt.display(), t0.elapsed().as_secs_f64()));
                 self.event("mounted", serde_json::json!({"mountpoint": self.mnt, "spec": m.from, "frontend": "kext"}));
                 self.state.mount_spec = m.from;
                 self.state.last_error = None;
                 self.save();
                 return Ok(());
             }
-            // A kraken-nfs without the kext front-end ignores --frontend and serves NFS.
-            if port_listening(self.cfg.port) && ServerStatus::load(&self.store).is_some_and(|s| Some(s.pid) == self.server.as_ref().map(|c| c.id())) {
+            // A kraken-nfs without the kext front-end ignores --frontend and serves NFS (publishes port != 0).
+            if ServerStatus::load(&self.store).is_some_and(|s| Some(s.pid) == self.server.as_ref().map(|c| c.id()) && s.port != 0)
+                && port_listening(self.cfg.port)
+            {
                 return Err(NoKext(format!("{} has no kext front-end (it serves NFS on port {})", self.nfs_bin.display(), self.cfg.port)).into());
             }
             ensure!(t0.elapsed() < KEXT_MOUNT_TIMEOUT, "kraken-nfs did not mount {} within {:.0}s", self.mnt.display(), KEXT_MOUNT_TIMEOUT.as_secs_f64());
@@ -2201,7 +2997,10 @@ impl Supervisor<'_> {
         let r = with_deadline(Duration::from_secs(5), move || -> std::io::Result<Vec<String>> {
             // A mount there after all (the mount table can lag): its root is on another device.
             use std::os::unix::fs::MetadataExt;
-            let md = std::fs::metadata(&dir)?;
+            let md = std::fs::symlink_metadata(&dir)?;
+            if !md.file_type().is_dir() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "mountpoint is not a real directory"));
+            }
             if let Some(parent) = dir.parent() {
                 if md.dev() != std::fs::metadata(parent)?.dev() {
                     return Ok(vec![]);
@@ -2215,13 +3014,13 @@ impl Supervisor<'_> {
         match r {
             Some(Ok(hidden)) if !hidden.is_empty() => {
                 let names: Vec<&str> = hidden.iter().take(5).map(String::as_str).collect();
-                say(format!("{} item(s) in the bare mountpoint directory {} will be hidden by the mount (written while the disk was not mounted): {}{}",
+                self.say(format!("{} item(s) in the bare mountpoint directory {} will be hidden by the mount (written while the disk was not mounted): {}{}",
                     hidden.len(), self.mnt.display(), names.join(", "), if hidden.len() > 5 { ", …" } else { "" }));
                 self.event("hidden_under_mountpoint", serde_json::json!({"count": hidden.len(), "examples": names}));
             }
             Some(Ok(_)) => {}
-            Some(Err(e)) => say(format!("mountpoint {}: could not make it read-only: {e}", self.mnt.display())),
-            None => say(format!("mountpoint {}: chmod did not return within 5s", self.mnt.display())),
+            Some(Err(e)) => self.say(format!("mountpoint {}: could not make it read-only: {e}", self.mnt.display())),
+            None => self.say(format!("mountpoint {}: chmod did not return within 5s", self.mnt.display())),
         }
     }
 
@@ -2234,18 +3033,18 @@ impl Supervisor<'_> {
         // Forced at once: every file still open on it keeps a plain unmount busy (it was retried
         // for 10 s, the volume unusable meanwhile), and its vnodes can only fail anyway.
         if sys_unmount(&self.mnt, libc::MNT_FORCE, Duration::from_secs(15)).is_ok() || !kfs_mounted_at(&self.mnt) {
-            say(format!("unmounted a dead krakenfs mount at {}", self.mnt.display()));
+            self.say(format!("unmounted a dead krakenfs mount at {}", self.mnt.display()));
             return;
         }
         match unmount_volume(&self.mnt, true) {
-            Ok(_) => say(format!("unmounted a dead krakenfs mount at {}", self.mnt.display())),
-            Err(e) => say(format!("dead krakenfs mount at {}: {e:#}", self.mnt.display())),
+            Ok(_) => self.say(format!("unmounted a dead krakenfs mount at {}", self.mnt.display())),
+            Err(e) => self.say(format!("dead krakenfs mount at {}: {e:#}", self.mnt.display())),
         }
     }
 
     /// The kext front-end cannot serve this session: NFS from now on.
     fn fall_back_to_nfs(&mut self, why: String) {
-        say(format!("kext front-end unavailable ({why}): serving over NFS for this session"));
+        self.say(format!("kext front-end unavailable ({why}): serving over NFS for this session"));
         self.event("frontend_fallback", serde_json::json!({"from": "kext", "to": "nfs", "reason": why}));
         self.frontend = Frontend::Nfs;
         self.state.frontend = Some(Frontend::Nfs.as_str().into());
@@ -2255,25 +3054,44 @@ impl Supervisor<'_> {
 
     /// SIGTERM, wait (the server finishes a seal batch and checkpoints), SIGKILL as last resort.
     fn stop_server(&mut self, timeout: Duration) {
+        self.stop_server_inner(timeout, false);
+    }
+
+    fn stop_server_inner(&mut self, timeout: Duration, log_busy_after_3s: bool) {
         let Some(mut child) = self.server.take() else { return };
         let pid = child.id();
         unsafe { libc::kill(pid as i32, libc::SIGTERM) };
         let t0 = Instant::now();
+        let mut logged_busy = false;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    say(format!("kraken-nfs pid {pid} stopped ({status}) in {:.1}s", t0.elapsed().as_secs_f64()));
+                    self.say(format!("kraken-nfs pid {pid} stopped ({status}) in {:.1}s", t0.elapsed().as_secs_f64()));
                     break;
                 }
-                Ok(None) if t0.elapsed() < timeout => std::thread::sleep(Duration::from_millis(100)),
+                Ok(None) if t0.elapsed() < timeout => {
+                    if log_busy_after_3s && !logged_busy && t0.elapsed() >= Duration::from_secs(3) {
+                        logged_busy = true;
+                        if kfs_mounted_at(&self.mnt) {
+                            let mnt = self.mnt.clone();
+                            let busy = with_deadline(Duration::from_secs(3), move || processes_using(&mnt).unwrap_or_default()).unwrap_or_default();
+                            if !busy.is_empty() {
+                                self.say(format!("{} is in use by: {}", self.mnt.display(), busy.join(", ")));
+                                self.event("busy", serde_json::json!({"processes": busy}));
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
                 _ => {
-                    say(format!("kraken-nfs pid {pid} did not stop within {:.0}s: killing it", timeout.as_secs_f64()));
+                    self.say(format!("kraken-nfs pid {pid} did not stop within {:.0}s: killing it", timeout.as_secs_f64()));
                     let _ = child.kill();
                     let _ = child.wait();
                     break;
                 }
             }
         }
+        self.drain_log_relays(Duration::from_millis(500));
         self.server_started = None;
         self.save();
     }
@@ -2282,24 +3100,36 @@ impl Supervisor<'_> {
     /// name only; the mountpoint stays.
     fn apply_volname_request(&mut self) {
         let p = self.store.join(VOLNAME_PENDING);
-        let Ok(name) = std::fs::read_to_string(&p) else { return };
-        let _ = std::fs::remove_file(&p);
-        let name = name.trim().to_string();
+        let bytes = match std::fs::read(&p) {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        let Ok(raw) = String::from_utf8(bytes) else {
+            let _ = std::fs::remove_file(&p);
+            return;
+        };
+        let name = raw.trim().to_string();
         if validate_name(&name).is_err() || name == self.cfg.name {
+            let _ = std::fs::remove_file(&p);
             return;
         }
-        match DiskConfig::load(&self.paths.config) {
+        match self.paths.load_config() {
             Ok(mut cfg) => {
                 let old = std::mem::replace(&mut cfg.name, name.clone());
                 if let Err(e) = cfg.save(&self.paths.config) {
+                    let _ = std::fs::remove_file(&p);
                     return self.fail(format!("rename to {name:?}: {e:#}"));
                 }
-                say(format!("renamed {old:?} to {name:?} in Finder; the disk stays at {}", self.mnt.display()));
+                let _ = std::fs::remove_file(&p);
+                self.say(format!("renamed {old:?} to {name:?} in Finder; the disk stays at {}", self.mnt.display()));
                 self.event("renamed", serde_json::json!({"from": old, "to": name, "by": "finder"}));
                 self.cfg.name = name;
                 self.save();
             }
-            Err(e) => self.fail(format!("rename to {name:?}: {e:#}")),
+            Err(e) => {
+                let _ = std::fs::remove_file(&p);
+                self.fail(format!("rename to {name:?}: {e:#}"));
+            }
         }
     }
 
@@ -2308,25 +3138,25 @@ impl Supervisor<'_> {
     /// volume to become idle; if the server cannot apply it live it exits with `EXIT_RESTART`
     /// and `serve` starts it again at once with the new profile.
     fn reload(&mut self) {
-        let cfg = match DiskConfig::load(&self.paths.config) {
+        let cfg = match self.paths.load_config() {
             Ok(c) => c,
             Err(e) => return self.fail(format!("reload config: {e:#}")),
         };
         let new = cfg.disk_profile();
-        if cfg.store_path().ok() != Some(self.store.clone()) || cfg.mountpoint_path().ok() != Some(self.mnt.clone()) || cfg.port != self.cfg.port {
-            say("store, mountpoint or port changed: run `kraken disk setup` to apply them (only the profile and the name are applied live)");
+        if self.paths.store_path(&cfg).ok() != Some(self.store.clone()) || self.paths.mountpoint_path(&cfg).ok() != Some(self.mnt.clone()) || cfg.port != self.cfg.port {
+            self.say("store, mountpoint or port changed: run `kraken disk setup` to apply them (only the profile and the name are applied live)");
         }
         // `disk rename` renamed the mounted volume itself; the next start mounts with this name.
         self.cfg.name = cfg.name.clone();
         if cfg.frontend != self.cfg.frontend {
-            say(format!("front-end set to {}: applies at the next start (`kraken disk set-frontend` remounts)", cfg.frontend));
+            self.say(format!("front-end set to {}: applies at the next start (`kraken disk set-frontend` remounts)", cfg.frontend));
         }
         self.cfg.profile = new.as_str().into();
         if let Some(child) = &self.server {
             unsafe { libc::kill(child.id() as i32, libc::SIGHUP) };
         }
         let running = self.state.server_profile.clone();
-        say(format!("profile set to {} (server ran {}): applied live", new.as_str(), running.as_deref().unwrap_or("-")));
+        self.say(format!("profile set to {} (server ran {}): applied live", new.as_str(), running.as_deref().unwrap_or("-")));
         if self.server.is_some() {
             self.state.server_profile = Some(new.as_str().into());
         }
@@ -2337,34 +3167,28 @@ impl Supervisor<'_> {
     }
 
     fn shutdown(&mut self, reason: &str) {
-        say(format!("stopping ({reason})"));
+        self.say(format!("stopping ({reason})"));
         self.event("disk_stop", serde_json::json!({"reason": reason}));
         if self.frontend == Frontend::Kext {
-            // The server unmounts on SIGTERM; report who keeps the volume busy if it cannot.
-            if kfs_mounted_at(&self.mnt) {
-                let busy = processes_using(&self.mnt).unwrap_or_default();
-                if !busy.is_empty() {
-                    say(format!("{} is in use by: {}", self.mnt.display(), busy.join(", ")));
-                    self.event("busy", serde_json::json!({"processes": busy}));
-                }
-            }
-            self.stop_server(Duration::from_secs(110));
+            // Signal kraken-nfs immediately so clean shutdown never stalls on `processes_using` /
+            // `canonicalize`; only log open holders if it fails to unmount/exit within 3 s.
+            self.stop_server_inner(Duration::from_secs(110), true);
             self.clear_dead_kext_mount();
         } else if nfs_mounted_at(&self.mnt) {
             let t0 = Instant::now();
             match unmount_volume(&self.mnt, true) {
                 Ok((n, first)) => {
-                    say(format!("unmounted {} in {:.1}s ({n} attempt(s){})", self.mnt.display(), t0.elapsed().as_secs_f64(), first.as_ref().map(|f| format!("; first failure: {f}")).unwrap_or_default()));
+                    self.say(format!("unmounted {} in {:.1}s ({n} attempt(s){})", self.mnt.display(), t0.elapsed().as_secs_f64(), first.as_ref().map(|f| format!("; first failure: {f}")).unwrap_or_default()));
                     self.event("unmounted", serde_json::json!({"secs": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0, "attempts": n, "first_failure": first}));
                 }
                 Err(e) => {
-                    say(format!("{e:#}"));
+                    self.say(format!("{e:#}"));
                     self.event("unmount_failed", serde_json::json!({"error": format!("{e:#}")}));
                 }
             }
         }
         self.stop_server(Duration::from_secs(110));
-        if mount_at(&self.mnt).is_none() && self.mnt.is_dir() {
+        if mount_at(&self.mnt).is_none() && std::fs::symlink_metadata(&self.mnt).is_ok_and(|m| m.file_type().is_dir()) {
             // Kept, read-only: while the disk is stopped, a program writing through a link into it
             // gets EACCES instead of recreating the folder and writing files the next mount hides.
             // `disk uninstall` and a mountpoint change remove it.
@@ -2377,11 +3201,59 @@ impl Supervisor<'_> {
     }
 }
 
+fn reopen_rotated_stdio(log_path: &Path, old_dev: u64, old_ino: u64) {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let points_to_old = |fd: libc::c_int| -> bool {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        unsafe { libc::fstat(fd, &mut st) == 0 && st.st_dev as u64 == old_dev && st.st_ino == old_ino }
+    };
+    let need_stdout = points_to_old(libc::STDOUT_FILENO);
+    let need_stderr = points_to_old(libc::STDERR_FILENO);
+    if !need_stdout && !need_stderr {
+        return;
+    }
+    let Ok(f) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(log_path)
+    else {
+        return;
+    };
+    let raw = f.as_raw_fd();
+    if need_stdout {
+        unsafe { libc::dup2(raw, libc::STDOUT_FILENO) };
+    }
+    if need_stderr {
+        unsafe { libc::dup2(raw, libc::STDERR_FILENO) };
+    }
+}
+
 /// `kraken disk serve`: runs until SIGTERM/SIGINT (clean unmount + server stop, exit 0) or until
 /// the user ejects the volume (exit 0, so launchd does not restart it).
 pub fn serve(paths: &DiskPaths) -> Result<()> {
-    let cfg = DiskConfig::load(&paths.config)?;
+    TERM.store(false, Relaxed);
+    HUP.store(false, Relaxed);
+    HANDOFF.store(false, Relaxed);
+    let cfg = paths.load_config()?;
     let _lock = service::RunLock::acquire(&paths.lock).map_err(|e| anyhow::anyhow!("another `kraken disk serve` is running for {}: {e:#}", paths.config.display()))?;
+    let prev = SupervisorState::load(&paths.state);
+    // Write initial supervisor state IMMEDIATELY after acquiring `paths.lock` (before wait_for_kext)
+    // so `disk status` / Kraken.app sees the live supervisor and never competes for `kraken.redb`.
+    {
+        let mut init_state = SupervisorState {
+            pid: Some(std::process::id()),
+            started_at: Some(now_secs()),
+            mounted: false,
+            restarts: prev.restarts,
+            ..Default::default()
+        };
+        let _ = init_state.save(&paths.state);
+    }
+    let log = Arc::new(LogSink::open(paths.log.clone(), DISK_LOG_ROTATE_BYTES));
     unsafe {
         libc::signal(libc::SIGTERM, on_term as extern "C" fn(libc::c_int) as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_term as extern "C" fn(libc::c_int) as libc::sighandler_t);
@@ -2390,13 +3262,12 @@ pub fn serve(paths: &DiskPaths) -> Result<()> {
     }
     let exe = std::env::current_exe()?;
     let nfs_bin = locate_nfs_bin(&exe)?;
-    let (store, mnt) = (cfg.store_path()?, cfg.mountpoint_path()?);
+    let (store, mnt) = (paths.store_path(&cfg)?, paths.mountpoint_path(&cfg)?);
     ensure!(store.join("kraken.redb").exists(), "no Kraken store at {} (run `kraken disk setup`)", store.display());
-    let prev = SupervisorState::load(&paths.state);
     // A volume still mounted over NFS (handed over by `disk upgrade`) is kept served as it is, so
     // there is nothing to wait for: waiting would leave it unserved (hung) meanwhile.
     if !nfs_mounted_at(&mnt) {
-        wait_for_kext(cfg.disk_frontend(), &mut |m| say(m));
+        wait_for_kext(cfg.disk_frontend(), &mut |m| log.write_line(&m));
     }
     let (mut frontend, mut fallback) = cfg.disk_frontend().resolve();
     if frontend == Frontend::Kext && nfs_mounted_at(&mnt) {
@@ -2422,14 +3293,16 @@ pub fn serve(paths: &DiskPaths) -> Result<()> {
         server_started: None,
         frontend,
         kext_failures: 0,
+        log,
+        active_relays: Arc::new((Mutex::new(0), Condvar::new())),
     };
-    say(format!("serving {} at {} ({})", sv.store.display(), sv.mnt.display(), sv.nfs_bin.display()));
+    sv.say(format!("serving {} at {} ({})", sv.store.display(), sv.mnt.display(), sv.nfs_bin.display()));
     sv.event("disk_start", serde_json::json!({"mountpoint": sv.mnt, "profile": sv.cfg.profile, "port": sv.cfg.port}));
     if let Some(why) = &fallback {
-        say(format!("front-end {}: serving over NFS ({why})", sv.cfg.frontend));
+        sv.say(format!("front-end {}: serving over NFS ({why})", sv.cfg.frontend));
         sv.event("frontend_fallback", serde_json::json!({"from": "kext", "to": "nfs", "reason": why}));
     } else if frontend == Frontend::Kext {
-        say("front-end: kext");
+        sv.say("front-end: kext");
     }
     sv.save();
     sv.stop_stale_server();
@@ -2438,6 +3311,7 @@ pub fn serve(paths: &DiskPaths) -> Result<()> {
     let mut backoff = Duration::from_millis(500);
     let mut was_mounted = false;
     let mut last_save = Instant::now();
+    let mut last_log_check = Instant::now();
     loop {
         if TERM.load(Relaxed) {
             sv.shutdown("stopped");
@@ -2447,13 +3321,17 @@ pub fn serve(paths: &DiskPaths) -> Result<()> {
             sv.reload();
         }
         sv.apply_volname_request();
+        if last_log_check.elapsed() >= Duration::from_secs(60) {
+            last_log_check = Instant::now();
+            sv.log.maybe_rotate();
+        }
         if HANDOFF.load(Relaxed) {
             // `disk upgrade`: the binaries were replaced in place; stop the server and exit
             // unsuccessfully so launchd starts the job again — the new supervisor keeps the
             // existing mount (`ensure_mounted`) and starts the new server on it. No unmount, so
             // no TCC "Network Volumes" prompt (see `upgrade`); open files survive, as they do a
             // server restart.
-            say("update: handing the mounted volume over to the new binaries");
+            sv.say("update: handing the mounted volume over to the new binaries");
             sv.event("handoff", serde_json::json!({}));
             sv.stop_server(Duration::from_secs(110));
             sv.state.pid = None;
@@ -2465,9 +3343,9 @@ pub fn serve(paths: &DiskPaths) -> Result<()> {
             match sv.start_kext() {
                 Ok(()) => {
                     was_mounted = true;
-                    sv.kext_failures = 0;
                 }
                 Err(e) => {
+                    was_mounted = false;
                     if TERM.load(Relaxed) {
                         continue;
                     }
@@ -2496,6 +3374,7 @@ pub fn serve(paths: &DiskPaths) -> Result<()> {
                     was_mounted = true;
                 }
                 Err(e) => {
+                    was_mounted = false;
                     if TERM.load(Relaxed) {
                         continue;
                     }
@@ -2519,11 +3398,13 @@ pub fn serve(paths: &DiskPaths) -> Result<()> {
                     // now (the mount stays; file handles are valid across server processes).
                     let pid = child.id();
                     sv.server = None;
+                    sv.drain_log_relays(Duration::from_millis(500));
                     sv.server_started = None;
+                    was_mounted = false;
                     sv.state.restarts += 1;
                     sv.state.last_restart = Some(iso8601(now_secs()));
                     sv.state.last_restart_reason = Some(format!("profile {} could not be applied live", sv.cfg.profile));
-                    say(format!("kraken-nfs pid {pid} stopped to apply profile {}: restarting it now", sv.cfg.profile));
+                    sv.say(format!("kraken-nfs pid {pid} stopped to apply profile {}: restarting it now", sv.cfg.profile));
                     sv.event("restart", serde_json::json!({"reason": "profile", "profile": sv.cfg.profile, "server_pid": pid}));
                     sv.save();
                     continue;
@@ -2531,41 +3412,134 @@ pub fn serve(paths: &DiskPaths) -> Result<()> {
                 Ok(Some(status)) if sv.frontend == Frontend::Kext && status.success() && was_mounted && !kfs_mounted_at(&sv.mnt) => {
                     // The kext server unmounts and exits cleanly when the volume is ejected.
                     sv.server = None;
+                    sv.drain_log_relays(Duration::from_millis(500));
                     sv.shutdown("ejected");
                     return Ok(());
                 }
                 Ok(Some(status)) => {
                     let pid = child.id();
+                    let ran = sv.server_started.map(|t| t.elapsed()).unwrap_or_default();
                     sv.server = None;
+                    sv.drain_log_relays(Duration::from_millis(500));
                     sv.server_started = None;
+                    was_mounted = false;
                     sv.state.restarts += 1;
                     sv.state.last_restart = Some(iso8601(now_secs()));
                     sv.state.last_restart_reason = Some(format!("kraken-nfs pid {pid} exited: {status}"));
                     if status.code() == Some(EXIT_STORE_REOPEN) {
-                        sv.fail(format!("kraken-nfs pid {pid}: its metadata database failed on I/O (volume full?): restarting to reopen it"));
+                        sv.fail(format!("kraken-nfs pid {pid}: its metadata database failed on I/O (volume full?): restarting to reopen it in {:.1}s", backoff.as_secs_f64()));
                     } else {
-                        sv.fail(format!("kraken-nfs pid {pid} exited unexpectedly ({status}): restarting"));
+                        sv.fail(format!("kraken-nfs pid {pid} exited unexpectedly ({status}): restarting in {:.1}s", backoff.as_secs_f64()));
                     }
-                    sv.event("server_exited", serde_json::json!({"server_pid": pid, "status": status.to_string()}));
+                    sv.event("server_exited", serde_json::json!({"server_pid": pid, "status": status.to_string(), "ran_s": (ran.as_secs_f64() * 10.0).round() / 10.0}));
+                    if sv.frontend == Frontend::Kext {
+                        sv.clear_dead_kext_mount();
+                        if ran < Duration::from_secs(60) {
+                            sv.kext_failures += 1;
+                            if sv.kext_failures >= KEXT_ATTEMPTS {
+                                sv.fall_back_to_nfs(format!("kext front-end crashed {} time(s) shortly after mounting, last: {status}", sv.kext_failures));
+                                continue;
+                            }
+                        }
+                    }
+                    sv.pause(backoff);
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
                     continue;
                 }
                 Ok(None) => {}
-                Err(e) => say(format!("wait for kraken-nfs: {e}")),
+                Err(e) => sv.say(format!("wait for kraken-nfs: {e}")),
             }
         }
         if sv.server_started.is_some_and(|t| t.elapsed() > Duration::from_secs(60)) {
             backoff = Duration::from_millis(500);
+            sv.kext_failures = 0;
         }
         let mounted = sv.mounted();
         if was_mounted && !mounted && sv.server.is_some() {
-            // Unmounted from outside while the server was healthy: the user ejected the volume.
+            // In kext mode, a crashing or restarting server drops its mount before the process
+            // finishes exiting (checkpointing / closing redb can take several seconds). Wait up to
+            // 60 s (polling every 100 ms, checking TERM) so EXIT_RESTART, EXIT_STORE_REOPEN, or a
+            // non-zero exit is restarted instead of misclassified as a user eject. In NFS mode,
+            // check immediately whether the server has exited non-zero on the same tick.
+            let wait_for_exit = if sv.frontend == Frontend::Kext { Duration::from_secs(60) } else { Duration::ZERO };
+            let mut restart = false;
+            let t0 = Instant::now();
+            loop {
+                if TERM.load(Relaxed) {
+                    restart = true;
+                    break;
+                }
+                if let Some(child) = sv.server.as_mut() {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        if status.code() == Some(EXIT_RESTART) {
+                            let pid = child.id();
+                            sv.server = None;
+                            sv.drain_log_relays(Duration::from_millis(500));
+                            sv.server_started = None;
+                            was_mounted = false;
+                            sv.state.restarts += 1;
+                            sv.state.last_restart = Some(iso8601(now_secs()));
+                            sv.state.last_restart_reason = Some(format!("profile {} could not be applied live", sv.cfg.profile));
+                            sv.say(format!("kraken-nfs pid {pid} stopped to apply profile {}: restarting it now", sv.cfg.profile));
+                            sv.event("restart", serde_json::json!({"reason": "profile", "profile": sv.cfg.profile, "server_pid": pid}));
+                            sv.save();
+                            restart = true;
+                        } else if !status.success() {
+                            let pid = child.id();
+                            let ran = sv.server_started.map(|t| t.elapsed()).unwrap_or_default();
+                            sv.server = None;
+                            sv.drain_log_relays(Duration::from_millis(500));
+                            sv.server_started = None;
+                            was_mounted = false;
+                            sv.state.restarts += 1;
+                            sv.state.last_restart = Some(iso8601(now_secs()));
+                            sv.state.last_restart_reason = Some(format!("kraken-nfs pid {pid} exited: {status}"));
+                            if status.code() == Some(EXIT_STORE_REOPEN) {
+                                sv.fail(format!("kraken-nfs pid {pid}: its metadata database failed on I/O (volume full?): restarting to reopen it in {:.1}s", backoff.as_secs_f64()));
+                            } else {
+                                sv.fail(format!("kraken-nfs pid {pid} exited unexpectedly ({status}): restarting in {:.1}s", backoff.as_secs_f64()));
+                            }
+                            sv.event("server_exited", serde_json::json!({"server_pid": pid, "status": status.to_string(), "ran_s": (ran.as_secs_f64() * 10.0).round() / 10.0}));
+                            let mut fell_back = false;
+                            if sv.frontend == Frontend::Kext {
+                                sv.clear_dead_kext_mount();
+                                if ran < Duration::from_secs(60) {
+                                    sv.kext_failures += 1;
+                                    if sv.kext_failures >= KEXT_ATTEMPTS {
+                                        sv.fall_back_to_nfs(format!("kext front-end crashed {} time(s) shortly after mounting, last: {status}", sv.kext_failures));
+                                        fell_back = true;
+                                    }
+                                }
+                            }
+                            if !fell_back {
+                                sv.pause(backoff);
+                                backoff = (backoff * 2).min(Duration::from_secs(30));
+                            }
+                            restart = true;
+                        } else {
+                            sv.server = None;
+                            sv.drain_log_relays(Duration::from_millis(500));
+                        }
+                        break;
+                    }
+                }
+                if t0.elapsed() >= wait_for_exit {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if restart {
+                continue;
+            }
+            // Unmounted from outside while the server was healthy (or exited 0): user ejected the volume.
             sv.shutdown("ejected");
             return Ok(());
         }
         if !mounted && sv.frontend == Frontend::Kext {
             // Only the server mounts a kext volume: one that runs without it is restarted.
-            say("kext volume not mounted while its server runs: restarting the server");
+            sv.say("kext volume not mounted while its server runs: restarting the server");
             sv.stop_server(Duration::from_secs(30));
+            was_mounted = false;
             continue;
         }
         if !mounted {
@@ -2586,25 +3560,46 @@ pub fn serve(paths: &DiskPaths) -> Result<()> {
 
 /// Reads at most `max` bytes of a text file (log excerpts).
 pub fn read_head(path: &Path, max: usize) -> String {
-    let mut s = String::new();
+    let mut buf = Vec::new();
     if let Ok(f) = std::fs::File::open(path) {
-        let _ = f.take(max as u64).read_to_string(&mut s);
+        let _ = f.take(max as u64).read_to_end(&mut buf);
     }
-    s
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 // ---------------------------------------------------------------------------------------------
 // Space map ("where does the space go, how well is it compressed")
 
 /// Unix socket on which `kraken-nfs` answers space-map queries: `<store>/kraken.sock`, or a
-/// per-user path in /tmp when that would exceed the 104-byte `sun_path` limit.
+/// deterministic `TMPDIR`-independent per-user private directory `/tmp/kraken-<uid>/<hash>.sock`
+/// when that would exceed the 104-byte `sun_path` limit (so LaunchDaemon and Kraken.app agree).
 pub fn control_socket_path(store: &Path) -> PathBuf {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let store = std::fs::canonicalize(store).unwrap_or_else(|_| store.to_path_buf());
     let p = store.join("kraken.sock");
     if p.as_os_str().len() < 100 {
         return p;
     }
     let h = blake3::hash(store.as_os_str().as_bytes()).to_hex();
-    PathBuf::from(format!("/tmp/kraken-{}-{}.sock", unsafe { libc::getuid() }, &h[..12]))
+    let euid = unsafe { libc::geteuid() };
+    let store_md = std::fs::metadata(&store).ok();
+    let uid = store_md.as_ref().map(|m| m.uid()).unwrap_or(euid);
+    let dir = PathBuf::from(format!("/tmp/kraken-{uid}"));
+    if std::fs::DirBuilder::new().mode(0o700).create(&dir).is_ok() && euid == 0 && uid != 0 {
+        let gid = store_md.as_ref().map(|m| m.gid()).unwrap_or(0);
+        chown_path(&dir, uid, gid);
+    }
+    let dir_ok = std::fs::symlink_metadata(&dir).is_ok_and(|md| {
+        !md.file_type().is_symlink()
+            && md.is_dir()
+            && md.uid() == uid
+            && md.permissions().mode() & 0o077 == 0
+    });
+    if dir_ok {
+        return dir.join(format!("{}.sock", &h[..16]));
+    }
+    // Never fall back to divergent $TMPDIR (differs between LaunchDaemon, sudo, and user GUI).
+    p
 }
 
 /// A space-map query: `{"cmd":"usage","path":"/KiCad","depth":2,"limit":30}`.
@@ -2617,6 +3612,12 @@ pub struct UsageRequest {
     pub depth: u32,
     #[serde(default = "thirty")]
     pub limit: usize,
+    #[serde(default)]
+    pub sort_by: Option<String>,
+    #[serde(default)]
+    pub refresh: bool,
+    #[serde(default)]
+    pub progress: bool,
 }
 fn root_path() -> String {
     "/".into()
@@ -2633,7 +3634,8 @@ pub fn answer_usage(store: &crate::store::StoreInner, map: &crate::store::UsageM
     let path = if req.path.is_empty() { "/".to_string() } else { req.path.clone() };
     let ino = store.lookup(&path)?.with_context(|| format!("{path}: not on the disk"))?;
     let name = if path == "/" { String::new() } else { path.rsplit('/').next().unwrap_or("").to_string() };
-    let tree = map.tree(store, ino, &name, &path, req.depth.min(8), req.limit.clamp(1, 500))?;
+    let by_stored = req.sort_by.as_deref() == Some("stored");
+    let tree = map.tree_sorted(store, ino, &name, &path, req.depth.min(8), req.limit.clamp(1, 500), by_stored)?;
     let mut v = serde_json::to_value(tree)?;
     v["map_secs"] = serde_json::json!((map.secs * 100.0).round() / 100.0);
     Ok(v)
@@ -2641,24 +3643,67 @@ pub fn answer_usage(store: &crate::store::StoreInner, map: &crate::store::UsageM
 
 /// `kraken disk usage`: asks the running server (it keeps the map in memory), or, when the
 /// disk is stopped, opens the store itself.
-pub fn usage(paths: &DiskPaths, path: &str, depth: u32, limit: usize) -> Result<serde_json::Value> {
-    let cfg = DiskConfig::load(&paths.config).context("not set up (run `kraken disk setup`)")?;
-    let store = cfg.store_path()?;
-    let req = UsageRequest { cmd: "usage".into(), path: path.to_string(), depth, limit };
+pub fn usage(paths: &DiskPaths, path: &str, depth: u32, limit: usize, sort_by: Option<&str>, refresh: bool) -> Result<serde_json::Value> {
+    usage_with_progress(paths, path, depth, limit, sort_by, refresh, None)
+}
+
+/// Like [`usage`], streaming `(stage, percent)` updates to `on_progress` while the map builds.
+pub fn usage_with_progress(
+    paths: &DiskPaths,
+    path: &str,
+    depth: u32,
+    limit: usize,
+    sort_by: Option<&str>,
+    refresh: bool,
+    on_progress: Option<&dyn Fn(&str, u8)>,
+) -> Result<serde_json::Value> {
+    use std::io::{BufRead, BufReader};
+    let cfg = paths.load_config().context("not set up (run `kraken disk setup`)")?;
+    let store = paths.store_path(&cfg)?;
+    let req = UsageRequest {
+        cmd: "usage".into(),
+        path: path.to_string(),
+        depth,
+        limit,
+        sort_by: sort_by.map(str::to_owned),
+        refresh,
+        progress: on_progress.is_some(),
+    };
     if let Ok(mut s) = std::os::unix::net::UnixStream::connect(control_socket_path(&store)) {
-        s.set_read_timeout(Some(Duration::from_secs(120)))?;
+        s.set_read_timeout(Some(Duration::from_secs(180)))?;
         s.write_all(format!("{}\n", serde_json::to_string(&req)?).as_bytes())?;
-        let mut reply = String::new();
-        s.read_to_string(&mut reply)?;
-        let v: serde_json::Value = serde_json::from_str(reply.trim()).context("reply from kraken-nfs")?;
-        if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
-            bail!("{e}");
+        let mut reader = BufReader::new(s);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line)?;
+            if n == 0 {
+                bail!("kraken-nfs closed the connection before answering");
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_str(trimmed).context("reply from kraken-nfs")?;
+            if let Some(pct) = v.get("progress").and_then(|p| p.as_u64()) {
+                if let Some(cb) = on_progress {
+                    let stage = v.get("stage").and_then(|s| s.as_str()).unwrap_or("Reading the disk map…");
+                    cb(stage, pct.min(100) as u8);
+                }
+                continue;
+            }
+            if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
+                bail!("{e}");
+            }
+            return Ok(v);
         }
-        return Ok(v);
     }
     ensure!(!ServerStatus::load(&store).is_some_and(|s| s.server_alive_for(&store)), "the server runs but does not answer on {}", control_socket_path(&store).display());
     let st = Store::open(&store, light_settings())?;
-    let map = st.usage_map()?;
+    let map = match on_progress {
+        Some(cb) => st.usage_map_progress(|stage, pct| cb(stage, pct))?,
+        None => st.usage_map()?,
+    };
     answer_usage(&st, &map, &req)
 }
 
@@ -2689,11 +3734,87 @@ pub const JXL_ESTIMATE_CMD: &str = "jpeg_xl_estimate";
 /// What turning the JPEG XL option on would free / turning it off would cost, from the running
 /// disk (the store has one writer).
 pub fn jpeg_xl_estimate(paths: &DiskPaths) -> Result<crate::store::JxlEstimate> {
-    let cfg = DiskConfig::load(&paths.config).context("not set up (run `kraken disk setup`)")?;
-    let store = cfg.store_path()?;
+    let cfg = paths.load_config().context("not set up (run `kraken disk setup`)")?;
+    let store = paths.store_path(&cfg)?;
     let v = control_request(&store, &serde_json::json!({"cmd": JXL_ESTIMATE_CMD}), Duration::from_secs(600))?
         .context("Kraken Disk is not running (start it to estimate)")?;
     serde_json::from_value(v).context("estimate reply")
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CleanBackupsReport {
+    pub files: Vec<(PathBuf, u64)>,
+    pub total_bytes: u64,
+    pub removed: u64,
+    pub applied: bool,
+}
+
+/// Finds (and with `apply`, deletes) obsolete format-upgrade and snapshot backup files in `store`:
+/// `kraken.redb.format-*`, `kraken.log.format-*`, `kraken.redb.snap-*`.
+pub fn clean_backups(store: &Path, apply: bool) -> Result<CleanBackupsReport> {
+    ensure!(store.is_dir(), "store directory {} does not exist", store.display());
+    let mut rep = CleanBackupsReport { applied: apply, ..Default::default() };
+    for e in std::fs::read_dir(store).with_context(|| format!("read {}", store.display()))? {
+        let e = e?;
+        let name = e.file_name();
+        let s = name.to_string_lossy();
+        let is_backup = s.starts_with("kraken.redb.format-")
+            || s.starts_with("kraken.log.format-")
+            || s.starts_with("kraken.redb.snap-");
+        if !is_backup {
+            continue;
+        }
+        let p = e.path();
+        let Ok(md) = std::fs::symlink_metadata(&p) else { continue };
+        if !md.file_type().is_file() {
+            continue;
+        }
+        let sz = md.len();
+        rep.files.push((p, sz));
+        rep.total_bytes = rep.total_bytes.saturating_add(sz);
+    }
+    rep.files.sort_by(|a, b| a.0.cmp(&b.0));
+    if apply {
+        for (p, _) in &rep.files {
+            std::fs::remove_file(p).with_context(|| format!("remove {}", p.display()))?;
+            rep.removed += 1;
+        }
+    }
+    Ok(rep)
+}
+
+/// Offline redb compaction for a stopped store: opens the store (replaying/checkpointing any
+/// pending intent log), compacts `kraken.redb` in place via `Store::compact_db`, and shuts down cleanly.
+pub fn compact_db(store: &Path) -> Result<crate::store::CompactDbReport> {
+    let db_path = store.join("kraken.redb");
+    ensure!(db_path.is_file(), "no Kraken store at {}", store.display());
+    ensure!(
+        !ServerStatus::load(store).is_some_and(|s| s.server_alive_for(store)),
+        "store {} is currently served by kraken-nfs; stop the disk first before compacting kraken.redb",
+        store.display()
+    );
+    let st = Store::open(store, light_settings()).with_context(|| format!("open store {}", store.display()))?;
+    let rep = st.compact_db()?;
+    st.shutdown()?;
+    Ok(rep)
+}
+
+/// `kraken disk compact-db`: refuses while the disk is running or mounted, then compacts `kraken.redb`.
+pub fn disk_compact_db(paths: &DiskPaths) -> Result<crate::store::CompactDbReport> {
+    let cfg = paths.load_config().context("not set up (run `kraken disk setup`)")?;
+    let (store, mnt) = (paths.store_path(&cfg)?, paths.mountpoint_path(&cfg)?);
+    if unsafe { libc::geteuid() } == 0 {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::metadata(&store).is_ok_and(|md| md.uid() != 0) {
+            bail!("store {} is owned by a non-root user; run kraken disk compact-db as your own user, without sudo", store.display());
+        }
+    }
+    ensure!(!disk_mounted_at(&mnt), "Kraken Disk is mounted at {}; run `kraken disk stop` before compacting its database", mnt.display());
+    ensure!(
+        !SupervisorState::load(&paths.state).supervisor_alive() && service::RunLock::holder(&paths.lock).is_none(),
+        "Kraken Disk supervisor is running; run `kraken disk stop` before compacting its database"
+    );
+    compact_db(&store)
 }
 
 /// `kraken absorb-appledouble`: through the running server of `store` (the store has one
@@ -2730,4 +3851,555 @@ pub fn print_usage(v: &serde_json::Value) {
         }
     }
     walk(v, 0, total, &gb);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Boot-time LaunchDaemon (mounts Kraken Disk before user login)
+
+pub fn boot_daemon_label(user: &str) -> Result<String> {
+    ensure!(!user.is_empty() && user.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')), "invalid user name {user:?}");
+    let label = format!("{DEFAULT_LABEL}.{user}");
+    service::validate_label(&label)?;
+    Ok(label)
+}
+
+pub fn boot_daemon_plist_path(label: &str) -> Result<PathBuf> {
+    service::validate_label(label)?;
+    Ok(PathBuf::from("/Library/LaunchDaemons").join(format!("{label}.plist")))
+}
+
+/// Returns the active boot LaunchDaemon label (`com.kraken.disk.<user>`) if its plist exists
+/// in `/Library/LaunchDaemons/` for the current user (or `SUDO_USER` under `sudo`, never `root`).
+pub fn active_boot_daemon_label() -> Option<String> {
+    let rec = lookup_user(None).ok()?;
+    if rec.uid == 0 {
+        return None;
+    }
+    let label = boot_daemon_label(&rec.name).ok()?;
+    let plist = boot_daemon_plist_path(&label).ok()?;
+    plist.exists().then_some(label)
+}
+
+/// Returns the active boot LaunchDaemon label corresponding to `label` (`DEFAULT_LABEL` resolves
+/// the target user's boot daemon using `paths.target_user` / `paths.config` / `paths.home` /
+/// `SUDO_USER` / current user, never `root`; an explicit label checks `/Library/LaunchDaemons/<label>.plist`).
+fn boot_daemon_for(paths: &DiskPaths, label: &str) -> Option<String> {
+    if label == DEFAULT_LABEL {
+        let rec = resolve_target_user(paths.target_user.as_deref(), label, Some(&paths.config))
+            .ok()
+            .filter(|r| r.uid != 0)
+            .or_else(|| {
+                use std::os::unix::fs::MetadataExt;
+                if let Ok(md) = std::fs::metadata(&paths.home) {
+                    if md.uid() != 0 {
+                        if let Ok(r) = lookup_user_by_uid(md.uid()) {
+                            return Some(r);
+                        }
+                    }
+                }
+                paths
+                    .home
+                    .strip_prefix("/Users")
+                    .ok()
+                    .and_then(|rest| rest.components().next())
+                    .and_then(|c| lookup_user_by_name(&c.as_os_str().to_string_lossy()).ok())
+                    .filter(|r| r.uid != 0)
+            })?;
+        let bl = boot_daemon_label(&rec.name).ok()?;
+        let plist = boot_daemon_plist_path(&bl).ok()?;
+        plist.exists().then_some(bl)
+    } else {
+        boot_daemon_plist_path(label).ok().filter(|p| p.exists()).map(|_| label.to_string())
+    }
+}
+
+/// Resolves the target user for a `disk` command when `--user`, `--label com.kraken.disk.<user>`,
+/// or `--config` (owned by a non-root user or inside `/Users/<user>/...`) is supplied — critical
+/// when running as `root` (e.g. `.pkg` postinstall) without `SUDO_USER`.
+pub fn resolve_target_user(user: Option<&str>, label: &str, config: Option<&Path>) -> Result<UserRecord> {
+    if let Some(u) = user {
+        return lookup_user_by_name(u);
+    }
+    let prefix = format!("{DEFAULT_LABEL}.");
+    if let Some(u) = label.strip_prefix(&prefix) {
+        if let Ok(rec) = lookup_user_by_name(u) {
+            if rec.uid != 0 {
+                return Ok(rec);
+            }
+        }
+    }
+    if unsafe { libc::geteuid() } == 0 {
+        if let Some(cfg_path) = config {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(md) = std::fs::metadata(cfg_path) {
+                if md.uid() != 0 {
+                    if let Ok(rec) = lookup_user_by_uid(md.uid()) {
+                        return Ok(rec);
+                    }
+                }
+            }
+            if let Some(parent) = cfg_path.parent() {
+                if let Ok(md) = std::fs::metadata(parent) {
+                    if md.uid() != 0 {
+                        if let Ok(rec) = lookup_user_by_uid(md.uid()) {
+                            return Ok(rec);
+                        }
+                    }
+                }
+            }
+            if let Ok(rest) = cfg_path.strip_prefix("/Users") {
+                if let Some(first) = rest.components().next() {
+                    let uname = first.as_os_str().to_string_lossy();
+                    if let Ok(rec) = lookup_user_by_name(&uname) {
+                        if rec.uid != 0 {
+                            return Ok(rec);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(u) = std::env::var("SUDO_USER") {
+            if !u.is_empty() {
+                return lookup_user_by_name(&u);
+            }
+        }
+    }
+    lookup_user(None)
+}
+
+fn boot_daemon_user_record(boot_label: &str, config: &Path) -> Option<UserRecord> {
+    let prefix = format!("{DEFAULT_LABEL}.");
+    if let Some(u) = boot_label.strip_prefix(&prefix) {
+        if let Ok(rec) = lookup_user_by_name(u) {
+            return Some(rec);
+        }
+    }
+    if let Ok(rec) = lookup_user(None) {
+        if rec.uid != 0 {
+            return Some(rec);
+        }
+    }
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata(config).ok()?.uid();
+    lookup_user_by_uid(uid).ok()
+}
+
+pub struct UserRecord {
+    pub name: String,
+    pub group: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub home: PathBuf,
+}
+
+fn lookup_group_name(gid: u32) -> String {
+    let mut size = 4096usize;
+    loop {
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut buf = vec![0u8; size];
+        let mut res: *mut libc::group = std::ptr::null_mut();
+        let rc = unsafe { libc::getgrgid_r(gid, &mut grp, buf.as_mut_ptr().cast(), buf.len(), &mut res) };
+        if rc == libc::ERANGE && size < 262144 {
+            size *= 2;
+            continue;
+        }
+        if rc == 0 && !res.is_null() && !grp.gr_name.is_null() {
+            return unsafe { std::ffi::CStr::from_ptr(grp.gr_name) }.to_string_lossy().into_owned();
+        }
+        return "staff".to_string();
+    }
+}
+
+/// Validates that `group` exists on this system via `getgrnam_r` and returns its gid.
+pub fn validate_group(group: &str) -> Result<u32> {
+    ensure!(!group.is_empty(), "group name is empty");
+    let cname = std::ffi::CString::new(group).context("invalid group name")?;
+    let mut size = 4096usize;
+    loop {
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut buf = vec![0u8; size];
+        let mut res: *mut libc::group = std::ptr::null_mut();
+        let rc = unsafe { libc::getgrnam_r(cname.as_ptr(), &mut grp, buf.as_mut_ptr().cast(), buf.len(), &mut res) };
+        if rc == libc::ERANGE && size < 262144 {
+            size *= 2;
+            continue;
+        }
+        ensure!(rc == 0 && !res.is_null(), "group {group:?} not found");
+        return Ok(grp.gr_gid);
+    }
+}
+
+fn lookup_user_by_name(user: &str) -> Result<UserRecord> {
+    let cname = std::ffi::CString::new(user).context("invalid user name")?;
+    let mut size = 4096usize;
+    loop {
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut buf = vec![0u8; size];
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe { libc::getpwnam_r(cname.as_ptr(), &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut res) };
+        if rc == libc::ERANGE && size < 65536 {
+            size *= 2;
+            continue;
+        }
+        ensure!(rc == 0 && !res.is_null() && !pwd.pw_name.is_null() && !pwd.pw_dir.is_null(), "user {user:?} not found");
+        let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }.to_string_lossy().into_owned();
+        let home = PathBuf::from(std::ffi::OsStr::from_bytes(unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) }.to_bytes()));
+        let group = lookup_group_name(pwd.pw_gid);
+        return Ok(UserRecord { name, group, uid: pwd.pw_uid, gid: pwd.pw_gid, home });
+    }
+}
+
+fn lookup_user_by_uid(uid: u32) -> Result<UserRecord> {
+    let mut size = 4096usize;
+    loop {
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut buf = vec![0u8; size];
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut res) };
+        if rc == libc::ERANGE && size < 65536 {
+            size *= 2;
+            continue;
+        }
+        ensure!(rc == 0 && !res.is_null() && !pwd.pw_name.is_null() && !pwd.pw_dir.is_null(), "user for uid {uid} not found");
+        let name = unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }.to_string_lossy().into_owned();
+        let home = PathBuf::from(std::ffi::OsStr::from_bytes(unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) }.to_bytes()));
+        let group = lookup_group_name(pwd.pw_gid);
+        return Ok(UserRecord { name, group, uid: pwd.pw_uid, gid: pwd.pw_gid, home });
+    }
+}
+
+/// Resolves the target user (`Some(name)`, else `SUDO_USER` when running as root, else current uid).
+pub fn lookup_user(user: Option<&str>) -> Result<UserRecord> {
+    if let Some(u) = user {
+        return lookup_user_by_name(u);
+    }
+    if unsafe { libc::geteuid() } == 0 {
+        if let Ok(u) = std::env::var("SUDO_USER") {
+            if !u.is_empty() {
+                return lookup_user_by_name(&u);
+            }
+        }
+    }
+    lookup_user_by_uid(unsafe { libc::getuid() })
+}
+
+/// Invoking user's `(user, group)` (under `sudo`, resolves `SUDO_USER`).
+pub fn current_user_and_group() -> Result<(String, String)> {
+    let rec = lookup_user(None)?;
+    Ok((rec.name, rec.group))
+}
+
+/// Renders a `/Library/LaunchDaemons/com.kraken.disk.<user>.plist` running
+/// `kraken --config <config> disk serve` at system boot as `<user>:<group>` so the volume mounts
+/// before user login.
+pub fn render_boot_daemon_plist(label: &str, user: &str, group: &str, home: &Path, program: &Path, config: &Path, log: &Path) -> String {
+    let x = |s: &str| service::xml_escape(s);
+    let args = [program.to_string_lossy().into_owned(), "--config".into(), config.to_string_lossy().into_owned(), "disk".into(), "serve".into()];
+    let args: String = args.iter().map(|a| format!("\t\t<string>{}</string>\n", x(a))).collect();
+    let home = x(&home.to_string_lossy());
+    let log = x(&log.to_string_lossy());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>{label}</string>
+	<key>UserName</key>
+	<string>{user}</string>
+	<key>GroupName</key>
+	<string>{group}</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>{home}</string>
+	</dict>
+	<key>ProgramArguments</key>
+	<array>
+{args}	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>ExitTimeOut</key>
+	<integer>120</integer>
+	<key>StandardOutPath</key>
+	<string>{log}</string>
+	<key>StandardErrorPath</key>
+	<string>{log}</string>
+</dict>
+</plist>
+"#,
+        label = x(label),
+        user = x(user),
+        group = x(group),
+    )
+}
+
+fn system_launchctl_print(label: &str) -> Option<String> {
+    let out = Command::new("/bin/launchctl").arg("print").arg(format!("system/{label}")).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn system_bootout_and_wait(label: &str) -> Result<bool> {
+    if system_launchctl_print(label).is_none() {
+        return Ok(false);
+    }
+    let _ = service::launchctl(&["bootout", &format!("system/{label}")]);
+    let t0 = Instant::now();
+    while system_launchctl_print(label).is_some() {
+        ensure!(t0.elapsed() < Duration::from_secs(150), "launchd daemon system/{label} did not unload");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(true)
+}
+
+fn gui_launchctl_print(uid: u32, label: &str) -> Option<String> {
+    let out = Command::new("/bin/launchctl").arg("print").arg(format!("gui/{uid}/{label}")).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn chown_path(p: &Path, uid: u32, gid: u32) {
+    if let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) {
+        unsafe { libc::lchown(c.as_ptr(), uid, gid) };
+    }
+}
+
+fn is_strictly_under(p: &Path, root: &Path) -> bool {
+    if p.starts_with(root) && p != root {
+        return true;
+    }
+    if let (Ok(cr), Ok(cp)) = (std::fs::canonicalize(root), std::fs::canonicalize(p)) {
+        return cp.starts_with(&cr) && cp != cr;
+    }
+    false
+}
+
+fn create_dirs_owned_under(dir: &Path, home: &Path, uid: u32, gid: u32) -> Result<()> {
+    let mut missing = vec![];
+    let mut d = dir;
+    while !d.exists() {
+        missing.push(d.to_path_buf());
+        match d.parent() {
+            Some(p) => d = p,
+            None => break,
+        }
+    }
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let canon_home = std::fs::canonicalize(home).ok();
+    for m in missing {
+        let under_home = m.starts_with(home)
+            || canon_home.as_ref().is_some_and(|ch| std::fs::canonicalize(&m).is_ok_and(|cm| cm.starts_with(ch)));
+        if under_home {
+            chown_path(&m, uid, gid);
+        }
+    }
+    Ok(())
+}
+
+fn expand_tilde_for(p: &str, home: &Path) -> Result<PathBuf> {
+    if p == "~" {
+        return Ok(home.to_path_buf());
+    }
+    if let Some(rest) = p.strip_prefix("~/") {
+        return Ok(home.join(rest));
+    }
+    ensure!(!p.starts_with('~'), "{p:?}: only ~/ is supported, not ~user");
+    Ok(PathBuf::from(p))
+}
+
+/// Human-readable status of the boot-time LaunchDaemon for `user`.
+pub fn boot_daemon_status(paths: &DiskPaths, user: &str, agent_label: &str) -> Result<String> {
+    let label = boot_daemon_label(user)?;
+    let plist = boot_daemon_plist_path(&label)?;
+    let print = system_launchctl_print(&label);
+    let daemon = match (&print, plist.exists()) {
+        (Some(p), _) => {
+            let field = |k: &str| {
+                let prefix = format!("{k} = ");
+                p.lines().map(str::trim).find_map(|l| l.strip_prefix(&prefix).map(|v| v.trim().to_string()))
+            };
+            let mut parts = vec![];
+            for k in ["state", "pid", "runs", "last exit code"] {
+                if let Some(v) = field(k) {
+                    parts.push(format!("{k} = {v}"));
+                }
+            }
+            format!("loaded ({})", parts.join(", "))
+        }
+        (None, true) => format!("installed at {} but NOT loaded", plist.display()),
+        (None, false) => "not installed".into(),
+    };
+    let mut out = String::new();
+    out += &format!("boot daemon: {label}: {daemon}\n");
+    out += &format!("plist:       {}\n", plist.display());
+    out += &format!("config:      {}\n", paths.config.display());
+    if let Ok(rec) = lookup_user_by_name(user) {
+        let agent_plist = rec.home.join("Library/LaunchAgents").join(format!("{agent_label}.plist"));
+        let agent_loaded = gui_launchctl_print(rec.uid, agent_label).is_some();
+        out += &format!("user agent:  {agent_label}: {}{}\n",
+            if agent_loaded { "loaded" } else { "not loaded" },
+            if agent_plist.exists() { format!(" (plist present at {})", agent_plist.display()) } else { String::new() });
+        if plist.exists() && (agent_loaded || agent_plist.exists()) {
+            out += "warning:     both the boot LaunchDaemon and per-user LaunchAgent are present; disable the user LaunchAgent so they do not conflict\n";
+        }
+    }
+    Ok(out)
+}
+
+/// Installs `/Library/LaunchDaemons/com.kraken.disk.<user>.plist` (requires root) and disables
+/// the per-user LaunchAgent so both never run at once.
+pub fn boot_daemon_install(paths: &DiskPaths, user: &str, group: &str, agent_label: &str, exe: &Path, wait: Duration, force: bool) -> Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    ensure!(unsafe { libc::geteuid() } == 0, "installing a boot LaunchDaemon requires root (run with sudo)");
+    service::validate_label(agent_label)?;
+    let rec = lookup_user_by_name(user)?;
+    ensure!(rec.uid != 0, "refusing to run boot LaunchDaemon as root (pass --user <username>)");
+    let gid = validate_group(group)?;
+    let cfg = paths.load_config().context("not set up (run `kraken disk setup` first)")?;
+    let mnt = expand_tilde_for(&cfg.mountpoint, &rec.home)?;
+    let label = boot_daemon_label(&rec.name)?;
+    let plist = boot_daemon_plist_path(&label)?;
+
+    // If a live kext volume is mounted, refuse to disrupt open files unless `--force`.
+    if kfs_mounted_at(&mnt) {
+        refuse_if_busy(
+            &mnt,
+            force,
+            "installing the boot LaunchDaemon restarts the kext volume",
+            "close those programs, or pass --force",
+        )?;
+    }
+    // Pre-unmount active NFS volume from this process before launchctl bootout so the LaunchAgent
+    // does not hang waiting on a TCC Network Volumes prompt.
+    if nfs_mounted_at(&mnt) {
+        let _ = sys_unmount(&mnt, 0, Duration::from_secs(10));
+    }
+
+    // Disable the per-user LaunchAgent cleanly so the agent and daemon never fight.
+    let agent_plist = rec.home.join("Library/LaunchAgents").join(format!("{agent_label}.plist"));
+    let mut disabled_agent = false;
+    if gui_launchctl_print(rec.uid, agent_label).is_some() {
+        let _ = service::launchctl(&["bootout", &format!("gui/{}/{agent_label}", rec.uid)]);
+        let t0 = Instant::now();
+        while gui_launchctl_print(rec.uid, agent_label).is_some() {
+            ensure!(
+                t0.elapsed() < Duration::from_secs(150),
+                "per-user LaunchAgent gui/{}/{agent_label} did not unload within 150s",
+                rec.uid
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        disabled_agent = true;
+    }
+    ensure!(
+        gui_launchctl_print(rec.uid, agent_label).is_none(),
+        "per-user LaunchAgent gui/{}/{agent_label} is still loaded",
+        rec.uid
+    );
+    if agent_plist.exists() {
+        std::fs::remove_file(&agent_plist).with_context(|| format!("remove {}", agent_plist.display()))?;
+        disabled_agent = true;
+    }
+
+    let replaced = system_bootout_and_wait(&label)?;
+    let bin_dir = paths.agent_bin_dir(&label);
+    let created_bin_parent = !paths.bin_dir.exists();
+    let created_bin_dir = !bin_dir.exists();
+    create_dirs_owned_under(&bin_dir, &rec.home, rec.uid, gid)?;
+    let program = install_binaries(paths, &label, exe)?;
+    if created_bin_parent || is_strictly_under(&paths.bin_dir, &rec.home) {
+        chown_path(&paths.bin_dir, rec.uid, gid);
+    }
+    if created_bin_dir || is_strictly_under(&bin_dir, &rec.home) {
+        chown_path(&bin_dir, rec.uid, gid);
+    }
+    chown_path(&program, rec.uid, gid);
+    chown_path(&bin_dir.join("kraken-nfs"), rec.uid, gid);
+    if let Some(d) = paths.log.parent() {
+        create_dirs_owned_under(d, &rec.home, rec.uid, gid)?;
+    }
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&paths.log)
+        .with_context(|| format!("create log {}", paths.log.display()))?;
+    chown_path(&paths.log, rec.uid, gid);
+    let config = std::fs::canonicalize(&paths.config).with_context(|| format!("config {}", paths.config.display()))?;
+    let body = render_boot_daemon_plist(&label, &rec.name, group, &rec.home, &program, &config, &paths.log);
+
+    let tmp = plist.with_extension(format!("plist.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, &body).with_context(|| format!("write {}", tmp.display()))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+    }
+    chown_path(&tmp, 0, 0);
+    if let Ok(o) = Command::new("/usr/bin/plutil").arg("-lint").arg(&tmp).output() {
+        if !o.status.success() {
+            let _ = std::fs::remove_file(&tmp);
+            bail!("generated plist is invalid: {}", String::from_utf8_lossy(&o.stdout));
+        }
+    }
+    std::fs::rename(&tmp, &plist).with_context(|| format!("install {}", plist.display()))?;
+    let _ = service::launchctl(&["enable", &format!("system/{label}")]);
+    service::launchctl(&["bootstrap", "system", &plist.to_string_lossy()])?;
+    ensure!(system_launchctl_print(&label).is_some(), "launchctl bootstrap succeeded but system/{label} is not loaded");
+    wait_mounted_at(paths, &mnt, wait)?;
+    Ok(format!(
+        "{} {} -> {} (runs at boot as {}:{}; mounted at {}{})",
+        if replaced { "replaced" } else { "installed" },
+        label,
+        plist.display(),
+        rec.name,
+        group,
+        mnt.display(),
+        if disabled_agent { format!("; disabled user LaunchAgent {agent_label}") } else { String::new() }
+    ))
+}
+
+/// Unloads and removes `/Library/LaunchDaemons/com.kraken.disk.<user>.plist` (requires root).
+pub fn boot_daemon_uninstall(paths: &DiskPaths, user: &str) -> Result<String> {
+    ensure!(unsafe { libc::geteuid() } == 0, "uninstalling a boot LaunchDaemon requires root (run with sudo)");
+    let label = boot_daemon_label(user)?;
+    let plist = boot_daemon_plist_path(&label)?;
+    let target_home = lookup_user_by_name(user).map(|r| r.home).unwrap_or_else(|_| paths.home.clone());
+    let mnt = paths.load_config().ok().and_then(|c| c.mountpoint_path_for(&target_home).ok());
+    if let Some(ref m) = mnt {
+        if nfs_mounted_at(m) {
+            let _ = sys_unmount(m, 0, Duration::from_secs(10));
+        }
+    }
+    let was_loaded = system_bootout_and_wait(&label)?;
+    if let Some(ref m) = mnt {
+        remove_bare_mountpoint(m);
+    }
+    let removed_plist = match std::fs::remove_file(&plist) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e).with_context(|| format!("remove {}", plist.display())),
+    };
+    let dir = paths.agent_bin_dir(&label);
+    let removed_bin = dir.exists();
+    if removed_bin {
+        std::fs::remove_dir_all(&dir).with_context(|| format!("remove {}", dir.display()))?;
+        let _ = std::fs::remove_dir(&paths.bin_dir);
+    }
+    ensure!(system_launchctl_print(&label).is_none(), "system/{label} is still loaded");
+    Ok(format!(
+        "{label}: {}, plist {}, binaries {} (run `kraken disk start` without sudo to re-enable the per-user LaunchAgent)",
+        if was_loaded { "unloaded" } else { "was not loaded" },
+        if removed_plist { "removed" } else { "not present" },
+        if removed_bin { "removed" } else { "not present" }
+    ))
 }

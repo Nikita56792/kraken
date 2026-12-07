@@ -51,7 +51,7 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -461,19 +461,77 @@ impl LogMap {
     }
 }
 
-/// End of the valid records of a log image (the append position after a restart).
-fn valid_end(buf: &[u8]) -> usize {
+/// Single-pass scan of a log image: returns `(valid_end, records_after)` where `valid_end` is the
+/// append position after a restart and `records_after` are the contiguous records with `seq > after`.
+fn scan_log(buf: &[u8], after: u64) -> (usize, Vec<(u64, Op)>) {
+    let mut out = vec![];
     let mut off = 0usize;
+    let mut gap = false;
     while off + REC_HDR <= buf.len() {
         let len = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+        if len == 0 {
+            break;
+        }
+        let seq = u64::from_le_bytes(buf[off + 4..off + 12].try_into().unwrap());
         let sum = u64::from_le_bytes(buf[off + 12..off + 20].try_into().unwrap());
         let Some(payload) = buf.get(off + REC_HDR..off + REC_HDR + len) else { break };
-        if xxhash_rust::xxh3::xxh3_64(payload) != sum || wire::decode(payload).is_err() {
+        if xxhash_rust::xxh3::xxh3_64(payload) != sum {
             break;
+        }
+        let Ok(op) = wire::decode(payload) else { break };
+        if !gap && seq > after {
+            if out.last().is_some_and(|(s, _)| *s + 1 != seq) {
+                gap = true;
+            } else {
+                out.push((seq, op));
+            }
         }
         off += REC_HDR + len;
     }
-    off
+    (off, out)
+}
+
+/// O(1) live space counters for STATFS (logical bytes of regular files, total inodes),
+/// maintained incrementally on every mutation and persisted into SUPER on checkpoints.
+pub struct StatfsCounters {
+    pub logical: AtomicU64,
+    pub inodes: AtomicU64,
+    /// True when opened from a store without matching `statfs_seq` (or after partial replay):
+    /// `compute_stats` calibrates exact totals and clears this flag.
+    pub needs_sync: AtomicBool,
+    /// True once exact totals are known and not yet persisted into SUPER.
+    pub dirty_persist: AtomicBool,
+    /// Signed deltas applied while a `compute_stats` snapshot is in flight (prevents drift or
+    /// clamping during calibration).
+    pub cal_logical: AtomicI64,
+    pub cal_inodes: AtomicI64,
+}
+
+impl StatfsCounters {
+    pub fn new(logical: u64, inodes: u64, needs_sync: bool, dirty_persist: bool) -> Self {
+        Self {
+            logical: AtomicU64::new(logical),
+            inodes: AtomicU64::new(inodes),
+            needs_sync: AtomicBool::new(needs_sync),
+            dirty_persist: AtomicBool::new(dirty_persist),
+            cal_logical: AtomicI64::new(0),
+            cal_inodes: AtomicI64::new(0),
+        }
+    }
+
+    /// Applies signed deltas (call under `Journal::wlock`).
+    pub fn apply(&self, delta_logical: i64, delta_inodes: i64) {
+        if delta_logical != 0 {
+            let cur = self.logical.load(SeqCst);
+            self.logical.store(cur.saturating_add_signed(delta_logical), SeqCst);
+            self.cal_logical.fetch_add(delta_logical, SeqCst);
+        }
+        if delta_inodes != 0 {
+            let cur = self.inodes.load(SeqCst);
+            self.inodes.store(cur.saturating_add_signed(delta_inodes), SeqCst);
+            self.cal_inodes.fetch_add(delta_inodes, SeqCst);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -641,6 +699,15 @@ impl Db {
         }
     }
 
+    /// Compacts the redb database file in place (requires no active read/write transactions).
+    pub fn compact(&self) -> Result<bool, redb::CompactionError> {
+        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(db) => db.compact(),
+            None => Err(redb::CompactionError::Storage(redb::StorageError::DatabaseClosed)),
+        }
+    }
+
     /// Drops the database: redb writes its clean-shutdown header (deferred until a write
     /// transaction still in flight ends). Idempotent.
     pub fn close(&self) {
@@ -687,25 +754,43 @@ pub struct Journal {
     pub committer: Mutex<Option<std::thread::Thread>>,
     pub shutdown: AtomicBool,
     stats: Mutex<CommitStats>,
+    /// Per-store space/poisoning tracker.
+    space: Arc<super::space::Space>,
+    /// O(1) STATFS counters persisted alongside `commit_seq`.
+    pub statfs: StatfsCounters,
+    /// Records decoded once during `Journal::new`, consumed by `replay_log` without a second read.
+    pending_replay: Mutex<Option<Vec<(u64, Op)>>>,
 }
 
 impl Journal {
     /// `commit_seq`: the sequence number of the last durable redb commit (from SUPER).
-    pub fn new(db: Database, mode: Arc<AtomicU8>, backend: Arc<BackendStats>, log_path: &Path, commit_seq: u64, segs: Arc<Segments>) -> Result<Self> {
+    pub fn new(db: Database, mode: Arc<AtomicU8>, backend: Arc<BackendStats>, log_path: &Path, commit_seq: u64, segs: Arc<Segments>, space: Arc<super::space::Space>, statfs: StatfsCounters) -> Result<Self> {
         let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(log_path)?;
-        let len = file.metadata()?.len();
+        let file_len = file.metadata()?.len();
+        // Fast path for a clean reopen: if the log is shorter than a header or starts
+        // with a zero-length sentinel (written by `after_durable_commit`), skip reading
+        // the full 16 MiB preallocated mapped region. Otherwise decode once for both
+        // `valid_end` and `replay_log`.
+        let (log_len, pending) = if file_len < REC_HDR as u64 {
+            (0u64, vec![])
+        } else {
+            let mut first = [0u8; 4];
+            file.read_exact_at(&mut first, 0)?;
+            if u32::from_le_bytes(first) == 0 {
+                (0u64, vec![])
+            } else {
+                let mut img = vec![0u8; file_len as usize];
+                file.read_exact_at(&mut img, 0)?;
+                let (end, recs) = scan_log(&img, commit_seq);
+                (end as u64, recs)
+            }
+        };
+        let map = LogMap::new(&file).map(Arc::new);
         Ok(Self {
             db: Db::new(db),
             mode,
             backend,
-            log: Mutex::new({
-                // (A mapped log is longer than its records: they end at the first invalid one.)
-                let mut img = vec![0u8; len as usize];
-                file.read_exact_at(&mut img, 0)?;
-                let len = valid_end(&img) as u64;
-                let map = LogMap::new(&file).map(Arc::new);
-                Log { file: Arc::new(file), len, synced_len: len, generation: 0, map }
-            }),
+            log: Mutex::new(Log { file: Arc::new(file), len: log_len, synced_len: log_len, generation: 0, map }),
             log_sync: Mutex::new(()),
             wlock: Mutex::new(()),
             applied: AtomicU64::new(commit_seq),
@@ -722,6 +807,9 @@ impl Journal {
             committer: Mutex::new(None),
             shutdown: AtomicBool::new(false),
             stats: Mutex::new(CommitStats::default()),
+            space,
+            statfs,
+            pending_replay: Mutex::new(Some(pending)),
         })
     }
 
@@ -794,32 +882,46 @@ impl Journal {
         Ok(())
     }
 
+    /// Consumes records decoded during `Journal::new` (avoids scanning the log a second time on open).
+    pub fn take_pending_replay(&self, after: u64) -> Result<Vec<(u64, Op)>> {
+        if let Some(records) = self.pending_replay.lock().unwrap().take() {
+            return Ok(records);
+        }
+        self.read_log(after)
+    }
+
+    /// Resets the log when open found only already-committed records (`seq <= commit_seq`), so
+    /// new records start at offset 0 and the next reopen sees the synced zero sentinel.
+    pub fn reset_empty_log(&self) {
+        let mut log = self.log.lock().unwrap();
+        if log.len > 0 && self.mode.load(Relaxed) != CRASHED {
+            let zero = [0u8; REC_HDR];
+            match &log.map {
+                Some(m) => {
+                    // SAFETY: [0, REC_HDR) lies inside the LOG_MAP mapping.
+                    unsafe { std::ptr::copy_nonoverlapping(zero.as_ptr(), m.ptr, REC_HDR) };
+                    let _ = m.sync(0, REC_HDR as u64);
+                    if log.len > LOG_MAP {
+                        let _ = log.file.set_len(LOG_MAP);
+                    }
+                }
+                None => {
+                    let _ = log.file.set_len(0);
+                }
+            }
+            log.len = 0;
+            log.synced_len = 0;
+            log.generation += 1;
+        }
+    }
+
     /// Records (seq, op) in the log beyond `after`, in order, up to the first torn/corrupt one.
     pub fn read_log(&self, after: u64) -> Result<Vec<(u64, Op)>> {
         let log = self.log.lock().unwrap();
         let mut buf = vec![0u8; log.len as usize];
         log.file.read_exact_at(&mut buf, 0)?;
         // (The unified buffer cache: a read sees what the mapping wrote.)
-        let mut out = vec![];
-        let mut off = 0usize;
-        while off + REC_HDR <= buf.len() {
-            let len = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
-            let seq = u64::from_le_bytes(buf[off + 4..off + 12].try_into().unwrap());
-            let sum = u64::from_le_bytes(buf[off + 12..off + 20].try_into().unwrap());
-            let Some(payload) = buf.get(off + REC_HDR..off + REC_HDR + len) else { break };
-            if xxhash_rust::xxh3::xxh3_64(payload) != sum {
-                break;
-            }
-            let Ok(op) = wire::decode(payload) else { break };
-            if seq > after {
-                if out.last().is_some_and(|(s, _)| *s + 1 != seq) {
-                    break; // gap: stop at the consistent prefix
-                }
-                out.push((seq, op));
-            }
-            off += REC_HDR + len;
-        }
-        Ok(out)
+        Ok(scan_log(&buf, after).1)
     }
 
     /// A periodic redb commit is due.
@@ -827,9 +929,9 @@ impl Journal {
         self.applied.load(SeqCst) > self.redb_durable.load(SeqCst)
     }
 
-    /// A mutation that the periodic flusher must make recoverable within `interval`.
-    pub fn log_dirty_critical(&self) -> bool {
-        self.applied_critical.load(SeqCst) > self.durable_at[0].load(SeqCst)
+    /// A mutation that the periodic flusher must make recoverable within `interval` at `mode` strength.
+    pub fn log_dirty_critical(&self, mode: SyncMode) -> bool {
+        self.applied_critical.load(SeqCst) > self.durable_at[mode as usize].load(SeqCst)
     }
 
     /// A periodic redb checkpoint is due for something other than `WriteMeta` records.
@@ -898,9 +1000,23 @@ impl Journal {
         }
         let mut log = self.log.lock().unwrap();
         if log.len > 0 && self.mode.load(Relaxed) != CRASHED {
-            // A mapped log keeps its preallocated region (records are reused from offset 0) and
-            // loses only a pwritten tail.
-            let _ = log.file.set_len(if log.map.is_some() { LOG_MAP } else { 0 });
+            // Write and flush a zero sentinel at offset 0 so a reopen detects an empty log in 4
+            // bytes instead of reading the full 16 MiB preallocated region; a mapped log keeps its
+            // preallocated region and loses only a pwritten tail.
+            let zero = [0u8; REC_HDR];
+            match &log.map {
+                Some(m) => {
+                    // SAFETY: [0, REC_HDR) lies inside the LOG_MAP mapping.
+                    unsafe { std::ptr::copy_nonoverlapping(zero.as_ptr(), m.ptr, REC_HDR) };
+                    let _ = m.sync(0, REC_HDR as u64);
+                    if log.len > LOG_MAP {
+                        let _ = log.file.set_len(LOG_MAP);
+                    }
+                }
+                None => {
+                    let _ = log.file.set_len(0);
+                }
+            }
         }
         log.len = 0;
         log.synced_len = 0;
@@ -910,6 +1026,10 @@ impl Journal {
     /// Queue `path` (the hot file of `ino`) for deletion once mutation `seq` is durable.
     pub fn defer_delete(&self, seq: u64, ino: u64, path: PathBuf) {
         self.deferred.lock().unwrap().push((seq, ino, path));
+    }
+
+    pub fn has_deferred_deletes(&self) -> bool {
+        !self.deferred.lock().unwrap().is_empty()
     }
 
     pub fn stats(&self) -> CommitStats {
@@ -924,16 +1044,16 @@ impl Journal {
     /// Periodic (or shutdown) durable redb commit of every mutation applied so far; truncates
     /// the intent log afterwards. Concurrent callers coalesce.
     pub fn sync(&self, mode: SyncMode, periodic: bool) -> Result<()> {
-        self.sync_inner(mode, periodic).inspect_err(super::space::note_error)
+        self.sync_inner(mode, periodic).inspect_err(|e| self.space.note_error(e))
     }
 
     fn sync_inner(&self, mode: SyncMode, periodic: bool) -> Result<()> {
         let target = self.applied.load(SeqCst);
-        if self.redb_durable.load(SeqCst) >= target {
+        if self.redb_durable.load(SeqCst) >= target && !self.statfs.dirty_persist.load(SeqCst) {
             return Ok(());
         }
         let _f = self.force.lock().unwrap();
-        if self.redb_durable.load(SeqCst) >= target {
+        if self.redb_durable.load(SeqCst) >= target && !self.statfs.dirty_persist.load(SeqCst) {
             return Ok(());
         }
         let t0 = Instant::now();
@@ -952,11 +1072,23 @@ impl Journal {
         // whole metadata file (~27–38 s for 2.4 GB, measured at login). Costs one more flush a
         // checkpoint, off the request path.
         tx.set_quick_repair(true);
-        tx.open_table(crate::meta::SUPER)?.insert("commit_seq", covered)?;
+        let persist_statfs = !self.statfs.needs_sync.load(SeqCst);
+        {
+            let mut sup = tx.open_table(crate::meta::SUPER)?;
+            sup.insert("commit_seq", covered)?;
+            if persist_statfs {
+                sup.insert("statfs_logical", self.statfs.logical.load(SeqCst))?;
+                sup.insert("statfs_inodes", self.statfs.inodes.load(SeqCst))?;
+                sup.insert("statfs_seq", covered)?;
+            }
+        }
         self.mode.compare_exchange(SyncMode::Full as u8, mode as u8, SeqCst, SeqCst).ok();
         let r = tx.commit();
         self.mode.compare_exchange(mode as u8, SyncMode::Full as u8, SeqCst, SeqCst).ok();
         r?;
+        if persist_statfs {
+            self.statfs.dirty_persist.store(false, SeqCst);
+        }
         self.after_durable_commit(covered);
         let mut st = self.stats.lock().unwrap();
         if periodic { st.periodic_commits += 1 } else { st.forced_commits += 1 }
@@ -966,7 +1098,7 @@ impl Journal {
 
     /// Hot-file deletions whose mutation is durable by now (the caller applies them).
     pub fn take_ready(&self) -> Vec<(u64, PathBuf)> {
-        let durable = self.durable_at[0].load(SeqCst);
+        let durable = self.durable_at[SyncMode::Barrier as usize].load(SeqCst);
         let mut d = self.deferred.lock().unwrap();
         let mut ready = vec![];
         let mut i = 0;

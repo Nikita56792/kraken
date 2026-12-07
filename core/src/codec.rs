@@ -496,7 +496,7 @@ thread_local! {
 
 /// Runs `f` with this thread's reusable zstd decompression context (creating a DCtx costs
 /// more than decoding a 4 KB inline file).
-fn with_dctx<R>(f: impl FnOnce(&mut zstd::bulk::Decompressor<'static>) -> Result<R>) -> Result<R> {
+pub(crate) fn with_dctx<R>(f: impl FnOnce(&mut zstd::bulk::Decompressor<'static>) -> Result<R>) -> Result<R> {
     DCTX.with(|d| {
         let mut d = d.borrow_mut();
         if d.is_none() {
@@ -597,25 +597,28 @@ pub fn decompress(codec: Codec, input: &[u8], out: &mut [u8]) -> Result<()> {
 /// id: decoding with a missing or wrong dictionary fails loudly instead of producing garbage.
 pub mod dict {
     use anyhow::{bail, ensure, Context, Result};
+    use std::cell::RefCell;
     use std::path::Path;
-    use std::sync::{Arc, Mutex, RwLock};
+    use std::sync::atomic::{AtomicBool, Ordering::{Acquire, Relaxed, Release}};
+    use std::sync::{Mutex, RwLock};
     use zstd::dict::{DecoderDictionary, EncoderDictionary};
 
     struct Loaded {
         bytes: Vec<u8>,
-        /// Prepared encoder dictionaries by compression level (built on first use).
-        cdicts: Mutex<Vec<(i8, Arc<EncoderDictionary<'static>>)>>,
+        /// Prepared encoder dictionaries by compression level (built on first use, leaked to
+        /// `'static` like `Loaded` itself so thread-local compressors can reference them).
+        cdicts: Mutex<Vec<(i8, &'static EncoderDictionary<'static>)>>,
         ddict: DecoderDictionary<'static>,
     }
 
     impl Loaded {
-        fn cdict(&self, level: i8) -> Arc<EncoderDictionary<'static>> {
+        fn cdict(&self, level: i8) -> &'static EncoderDictionary<'static> {
             let mut v = self.cdicts.lock().unwrap();
             if let Some((_, d)) = v.iter().find(|(l, _)| *l == level) {
-                return d.clone();
+                return *d;
             }
-            let d = Arc::new(EncoderDictionary::copy(&self.bytes, level as i32));
-            v.push((level, d.clone()));
+            let d: &'static EncoderDictionary<'static> = Box::leak(Box::new(EncoderDictionary::copy(&self.bytes, level as i32)));
+            v.push((level, d));
             d
         }
     }
@@ -623,6 +626,8 @@ pub mod dict {
     /// Loaded dictionaries are immutable and few (≤ 255 × ≤ 112 KB), so they are leaked to
     /// `'static`: a thread-local decompression context may then reference them safely.
     static REGISTRY: RwLock<Vec<Option<&'static Loaded>>> = RwLock::new(Vec::new());
+    /// Lock-free fast check for `any_loaded()` on every small chunk / inline file.
+    static ANY_LOADED: AtomicBool = AtomicBool::new(false);
 
     /// Content classes with well-known ids. Training and lookup use the same [`classify`],
     /// so a store can carry any subset; ids are stable on disk and must never be renumbered.
@@ -767,6 +772,7 @@ pub mod dict {
             reg.resize(256, None);
         }
         reg[id as usize] = Some(Box::leak(Box::new(loaded)));
+        ANY_LOADED.store(true, Release);
         Ok(())
     }
 
@@ -785,7 +791,9 @@ pub mod dict {
 
     /// Unregisters all dictionaries (tests; the memory stays leaked).
     pub fn clear() {
-        REGISTRY.write().unwrap().clear();
+        let mut reg = REGISTRY.write().unwrap();
+        reg.clear();
+        ANY_LOADED.store(false, Release);
     }
 
     pub fn is_loaded(id: u8) -> bool {
@@ -793,7 +801,7 @@ pub mod dict {
     }
 
     pub fn any_loaded() -> bool {
-        REGISTRY.read().unwrap().iter().any(|d| d.is_some())
+        ANY_LOADED.load(Acquire)
     }
 
     fn get(id: u8) -> Result<&'static Loaded> {
@@ -803,13 +811,29 @@ pub mod dict {
         }
     }
 
+    thread_local! {
+        /// Reused per-dictionary-and-level compressors, keyed by the `'static` `EncoderDictionary`
+        /// pointer address (immune to `clear()` + `install()` reuse of the same id in tests).
+        static DICT_CCTX: RefCell<Vec<(usize, zstd::bulk::Compressor<'static>)>> = const { RefCell::new(Vec::new()) };
+    }
+
     pub fn compress(id: u8, level: i8, data: &[u8]) -> Result<Vec<u8>> {
         let d = get(id)?;
         let cd = d.cdict(level);
-        // A compressor referencing a prepared CDict is cheap to set up; the level is baked
-        // into the CDict (calling set_compression_level would silently drop the dictionary).
-        let mut c = zstd::bulk::Compressor::with_prepared_dictionary(&cd)?;
-        Ok(c.compress(data)?)
+        let key = cd as *const EncoderDictionary<'static> as usize;
+        DICT_CCTX.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+                return Ok(cache[pos].1.compress(data)?);
+            }
+            let mut c = zstd::bulk::Compressor::with_prepared_dictionary(cd)?;
+            let out = c.compress(data)?;
+            if cache.len() >= 32 {
+                cache.remove(0);
+            }
+            cache.push((key, c));
+            Ok(out)
+        })
     }
 
     pub fn decompress(id: u8, input: &[u8], out: &mut [u8]) -> Result<usize> {
@@ -831,11 +855,18 @@ pub mod dict {
     /// 112 KB from ~300 files it can return a 4 KB dictionary that compresses far worse than
     /// a 32 KB one. So the target shrinks (÷4) until the trainer fills at least half of it.
     pub fn train<S: AsRef<[u8]>>(id: u8, samples: &[S], max_size: usize) -> Result<Vec<u8>> {
+        train_inner(id, samples, max_size, None)
+    }
+
+    fn train_inner<S: AsRef<[u8]>>(id: u8, samples: &[S], max_size: usize, cancel: Option<&AtomicBool>) -> Result<Vec<u8>> {
         ensure!(id != 0, "dictionary id 0 is reserved");
         ensure!(samples.len() >= 8, "need at least 8 samples, got {}", samples.len());
         let mut best: Option<Vec<u8>> = None;
         let mut target = max_size;
         while target >= 4096 {
+            if cancel.is_some_and(|c| c.load(Relaxed)) {
+                bail!("shutdown requested");
+            }
             if let Ok(d) = zstd::dict::from_samples(samples, target) {
                 let filled = d.len() * 2 >= target;
                 if best.as_ref().is_none_or(|b| d.len() > b.len()) {
@@ -860,11 +891,41 @@ pub mod dict {
     /// (dictionaries are immutable once written; files are fsynced before being linked into
     /// place). Returns `(class, samples, dictionary bytes)` for the newly written ones.
     pub fn train_tree(root: &Path, out_dir: &Path, max_files_per_class: usize, dict_size: usize) -> Result<Vec<(Class, usize, usize)>> {
+        train_tree_inner(root, out_dir, max_files_per_class, dict_size, None)
+    }
+
+    /// Like [`train_tree`], aborting cooperatively when `cancel` becomes true.
+    pub fn train_tree_cancellable(
+        root: &Path,
+        out_dir: &Path,
+        max_files_per_class: usize,
+        dict_size: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<(Class, usize, usize)>> {
+        train_tree_inner(root, out_dir, max_files_per_class, dict_size, Some(cancel))
+    }
+
+    fn train_tree_inner(
+        root: &Path,
+        out_dir: &Path,
+        max_files_per_class: usize,
+        dict_size: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<(Class, usize, usize)>> {
+        let cancelled = || cancel.is_some_and(|c| c.load(Relaxed));
         let mut buckets: Vec<Vec<Vec<u8>>> = vec![Vec::new(); 256];
         let mut stack = vec![root.to_path_buf()];
+        let mut seen = 0usize;
         while let Some(dir) = stack.pop() {
+            if cancelled() {
+                bail!("shutdown requested");
+            }
             let Ok(rd) = std::fs::read_dir(&dir) else { continue };
             for e in rd.flatten() {
+                seen += 1;
+                if seen & 63 == 0 && cancelled() {
+                    bail!("shutdown requested");
+                }
                 let p = e.path();
                 let Ok(md) = e.metadata() else { continue };
                 if md.is_dir() {
@@ -883,6 +944,9 @@ pub mod dict {
         std::fs::create_dir_all(out_dir)?;
         let mut report = vec![];
         for c in Class::ALL {
+            if cancelled() {
+                bail!("shutdown requested");
+            }
             let samples = &buckets[c.id() as usize];
             let path = out_dir.join(format!("{}.zdict", c.id()));
             // Write-once: records reference a dictionary by id forever, so an existing file is
@@ -890,7 +954,7 @@ pub mod dict {
             if samples.len() < 64 || path.exists() {
                 continue;
             }
-            let d = train(c.id(), samples, dict_size)?;
+            let d = train_inner(c.id(), samples, dict_size, cancel)?;
             let tmp = out_dir.join(format!(".{}.zdict.tmp", c.id()));
             {
                 use std::io::Write;

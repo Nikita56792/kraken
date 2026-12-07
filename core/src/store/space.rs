@@ -26,7 +26,7 @@
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Kept free for metadata (redb commits, the intent log's pwritten tail, status files) and for
@@ -42,7 +42,8 @@ pub const RESERVE_RESTORE_ABOVE: u64 = 4 << 30;
 const CHECK_MS: u64 = 100;
 const CHECK_BYTES: u64 = 32 << 20;
 
-/// Set once a redb transaction failed on I/O (the database refuses everything after that).
+/// Legacy process-wide poison flag, kept only for external callers (e.g. test hooks calling the
+/// free function `space::note_error`). Normal store I/O errors poison only that store's `Space`.
 static POISONED: AtomicBool = AtomicBool::new(false);
 
 pub struct Space {
@@ -58,12 +59,16 @@ pub struct Space {
     meta_floor: AtomicU64,
     /// Tests: a fixed free-space value instead of statvfs (u64::MAX = none).
     fake_free: AtomicU64,
-    reserve: Mutex<()>,
+    reserve: Arc<Mutex<()>>,
+    /// Guard so at most one background thread builds the 256 MiB reserve file at a time.
+    reserve_building: Arc<AtomicBool>,
     /// The reserve file is kept only where the daemon asked for it (`Store::enable_space_reserve`).
     reserve_on: AtomicBool,
     /// `RESERVE_RESTORE_ABOVE`, or `KRAKEN_SPACE_RESERVE_ABOVE_MB` (tests on small volumes).
     restore_above: u64,
     warned: AtomicU64,
+    /// Set once a redb transaction on THIS store failed on I/O.
+    poisoned: AtomicBool,
 }
 
 fn enospc(what: String) -> anyhow::Error {
@@ -82,10 +87,12 @@ impl Space {
             ring_bytes: AtomicU64::new(0),
             meta_floor: AtomicU64::new(meta_floor),
             fake_free: AtomicU64::new(u64::MAX),
-            reserve: Mutex::new(()),
+            reserve: Arc::new(Mutex::new(())),
+            reserve_building: Arc::new(AtomicBool::new(false)),
             reserve_on: AtomicBool::new(false),
             restore_above: std::env::var("KRAKEN_SPACE_RESERVE_ABOVE_MB").ok().and_then(|v| v.parse::<u64>().ok()).map(|m| m << 20).unwrap_or(RESERVE_RESTORE_ABOVE),
             warned: AtomicU64::new(0),
+            poisoned: AtomicBool::new(false),
         }
     }
 
@@ -103,20 +110,31 @@ impl Space {
     /// Free bytes on the store's volume after `grow` more bytes (see the module doc).
     pub fn free(&self, grow: u64) -> u64 {
         let now = self.t0.elapsed().as_millis() as u64 + 1;
-        let since = self.since.fetch_add(grow, SeqCst) + grow;
+        let since = self.since.fetch_add(grow, SeqCst).saturating_add(grow);
         if now.saturating_sub(self.checked_ms.load(SeqCst)) >= CHECK_MS || since >= CHECK_BYTES {
             self.refresh();
         }
         self.free.load(SeqCst).saturating_sub(self.since.load(SeqCst))
     }
 
-    /// Looks the free space up now (and keeps the reserve file in step with it).
+    fn sub_since(&self, bytes: u64) {
+        let _ = self.since.try_update(SeqCst, SeqCst, |cur| Some(cur.saturating_sub(bytes)));
+    }
+
+    /// Looks the free space up now (and keeps the reserve file in step with it without blocking
+    /// client writes on 256 MiB preallocation + sync).
     pub fn refresh(&self) -> u64 {
+        self.refresh_with_reserve(false)
+    }
+
+    /// Looks the free space up now; when `sync_reserve` is true, creates the reserve synchronously
+    /// (explicit startup / test calls), otherwise delegates creation to a guarded background thread.
+    fn refresh_with_reserve(&self, sync_reserve: bool) -> u64 {
         let f = self.statvfs().unwrap_or(u64::MAX);
         self.free.store(f, SeqCst);
         self.since.store(0, SeqCst);
         self.checked_ms.store(self.t0.elapsed().as_millis() as u64 + 1, SeqCst);
-        self.reserve_upkeep(f);
+        self.reserve_upkeep(f, sync_reserve);
         f
     }
 
@@ -152,7 +170,7 @@ impl Space {
     pub fn check_client(&self, bytes: u64) -> Result<()> {
         let (free, floor) = (self.free(bytes), self.client_floor());
         if free < floor {
-            self.since.fetch_sub(bytes.min(self.since.load(SeqCst)), SeqCst);
+            self.sub_since(bytes);
             self.warn("writes", free, floor);
             return Err(enospc(format!("low space: {} MiB free, {} MiB kept for the disk's own work", free >> 20, floor >> 20)));
         }
@@ -176,7 +194,7 @@ impl Space {
         }
         let (free, floor) = (self.free(bytes), self.meta_floor());
         if free < floor {
-            self.since.fetch_sub(bytes.min(self.since.load(SeqCst)), SeqCst);
+            self.sub_since(bytes);
             self.warn("compression into segments (data stays in place)", free, floor);
             return Err(enospc(format!("low space: {} MiB free, {} MiB kept for metadata", free >> 20, floor >> 20)));
         }
@@ -187,13 +205,13 @@ impl Space {
         self.root.join(RESERVE_FILE)
     }
 
-    /// Keeps the reserve file from now on (made at the next lookup with enough room).
+    /// Keeps the reserve file from now on (made immediately if enough room is available).
     pub fn enable_reserve(&self) {
         self.reserve_on.store(true, SeqCst);
-        self.refresh();
+        self.refresh_with_reserve(true);
     }
 
-    fn reserve_upkeep(&self, free: u64) {
+    fn reserve_upkeep(&self, free: u64, sync_create: bool) {
         if !self.reserve_on.load(SeqCst) {
             return;
         }
@@ -205,16 +223,58 @@ impl Space {
                 eprintln!("kraken: low space: released the {} MiB space reserve ({} MiB were free)", RESERVE_BYTES >> 20, free >> 20);
             }
         } else if !exists && free != u64::MAX && free > self.restore_above && self.fake_free.load(SeqCst) == u64::MAX {
-            if let Err(e) = make_reserve(&p) {
-                let _ = std::fs::remove_file(&p);
-                eprintln!("kraken: space reserve not made: {e:#}");
+            if sync_create {
+                if let Err(e) = make_reserve(&p) {
+                    let _ = std::fs::remove_file(&p);
+                    eprintln!("kraken: space reserve not made: {e:#}");
+                }
+            } else {
+                drop(_g);
+                if self.reserve_building.compare_exchange(false, true, SeqCst, SeqCst).is_ok() {
+                    let reserve = self.reserve.clone();
+                    let building = self.reserve_building.clone();
+                    let root = self.root.clone();
+                    let spawned = std::thread::Builder::new().name("kraken-reserve".into()).spawn(move || {
+                        struct Clear(Arc<AtomicBool>);
+                        impl Drop for Clear {
+                            fn drop(&mut self) {
+                                self.0.store(false, SeqCst);
+                            }
+                        }
+                        let _clear = Clear(building);
+                        let _g = reserve.lock().unwrap();
+                        if !root.exists() || p.exists() {
+                            return;
+                        }
+                        if let Err(e) = make_reserve(&p) {
+                            let _ = std::fs::remove_file(&p);
+                            eprintln!("kraken: space reserve not made: {e:#}");
+                        }
+                    });
+                    if spawned.is_err() {
+                        self.reserve_building.store(false, SeqCst);
+                    }
+                }
             }
         }
+    }
+
+    /// Notes `e` on this store: a poisoning error marks this `Space` for a reopen.
+    pub fn note_error(&self, e: &anyhow::Error) {
+        if is_poisoning(e) && !self.poisoned.swap(true, SeqCst) {
+            eprintln!("kraken: the metadata database failed on I/O and must be reopened: {e:#}");
+        }
+    }
+
+    /// True if this store's metadata database failed on I/O (or the legacy global hook fired).
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.load(SeqCst) || POISONED.load(SeqCst)
     }
 
     /// Frees the reserve now (a poisoned database is about to be reopened).
     pub fn release_reserve(&self) -> bool {
         let _g = self.reserve.lock().unwrap();
+        let _ = std::fs::remove_file(self.reserve_path().with_extension("tmp"));
         std::fs::remove_file(self.reserve_path()).is_ok()
     }
 
@@ -225,7 +285,7 @@ impl Space {
     /// Tests: pretend the volume has `free` bytes free (None: statvfs again).
     pub fn set_fake_free(&self, free: Option<u64>) {
         self.fake_free.store(free.unwrap_or(u64::MAX), SeqCst);
-        self.refresh();
+        self.refresh_with_reserve(true);
     }
 }
 
@@ -235,17 +295,21 @@ fn make_reserve(p: &Path) -> Result<()> {
     use std::os::unix::io::AsRawFd;
     let tmp = p.with_extension("tmp");
     let f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
-    let mut fst = libc::fstore_t { fst_flags: libc::F_ALLOCATEALL, fst_posmode: libc::F_PEOFPOSMODE, fst_offset: 0, fst_length: RESERVE_BYTES as libc::off_t, fst_bytesalloc: 0 };
-    if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_PREALLOCATE, &mut fst) } == -1 {
-        let e = std::io::Error::last_os_error();
+    let res = (|| -> Result<()> {
+        let mut fst = libc::fstore_t { fst_flags: libc::F_ALLOCATEALL, fst_posmode: libc::F_PEOFPOSMODE, fst_offset: 0, fst_length: RESERVE_BYTES as libc::off_t, fst_bytesalloc: 0 };
+        if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_PREALLOCATE, &mut fst) } == -1 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        f.set_len(RESERVE_BYTES)?;
+        f.sync_all()?;
         drop(f);
+        std::fs::rename(&tmp, p)?;
+        Ok(())
+    })();
+    if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
     }
-    f.set_len(RESERVE_BYTES)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, p)?;
-    Ok(())
+    res
 }
 
 /// The error comes from a redb transaction that failed on I/O: the database refuses every later
@@ -258,6 +322,7 @@ pub fn is_poisoning(e: &anyhow::Error) -> bool {
             || matches!(c.downcast_ref::<redb::TransactionError>(), Some(redb::TransactionError::Storage(s)) if st(s))
             || matches!(c.downcast_ref::<redb::CommitError>(), Some(redb::CommitError::Storage(s)) if st(s))
             || matches!(c.downcast_ref::<redb::TableError>(), Some(redb::TableError::Storage(s)) if st(s))
+            || matches!(c.downcast_ref::<redb::CompactionError>(), Some(redb::CompactionError::Storage(s)) if st(s))
             || matches!(c.downcast_ref::<redb::Error>(), Some(redb::Error::PreviousIo | redb::Error::Io(_)))
     }) || format!("{e:#}").contains("Previous I/O error occurred")
 }

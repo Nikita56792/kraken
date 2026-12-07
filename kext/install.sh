@@ -38,13 +38,16 @@ fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
 [ -d "$SRC_KEXT" ]   || fail "$SRC_KEXT not found - run ./build.sh first"
 [ -f "$SRC_HELPER" ] || fail "$SRC_HELPER not found - run ./build.sh first"
 
-# Refuse to replace a kext that is in use.
+# An already-loaded kext runs from kernel memory (the booted Auxiliary Kernel Collection), so
+# staging the new bundle on disk and registering it with kmutil is safe even while a krakenfs
+# volume is mounted — the running kext keeps serving the volume untouched until reboot.
 if /usr/bin/kmutil showloaded --bundle-identifier "$BUNDLE_ID" 2>/dev/null \
         | grep -q "$BUNDLE_ID"; then
     if /sbin/mount | grep -q '(krakenfs'; then
-        fail "a krakenfs volume is mounted; unmount it (and stop the daemon) first"
+        say "a krakenfs volume is mounted; staging the updated kext on disk (the current kext stays active until restart)"
+    else
+        say "an older KrakenFS kext is loaded; it keeps running until it is unloaded or the Mac restarts"
     fi
-    say "an older KrakenFS kext is loaded; it keeps running until it is unloaded or the Mac restarts"
 fi
 
 say "verifying the build"
@@ -56,9 +59,18 @@ say "verifying the build"
 
 say "installing $FSBUNDLE"
 /bin/mkdir -p "$FSBUNDLE/Contents/Extensions" "$FSBUNDLE/Contents/Resources"
+# Stage kext and helper atomically so a live mount never sees a half-written bundle or helper.
+STAGE_KEXT="$FSBUNDLE/Contents/Extensions/.KrakenFS.kext.new.$$"
+STAGE_HELPER="$FSBUNDLE/Contents/Resources/.mount_krakenfs.new.$$"
+/bin/rm -rf "$STAGE_KEXT" "$STAGE_HELPER"
+/usr/bin/ditto --noextattr --noqtn "$SRC_KEXT" "$STAGE_KEXT"   # no quarantine/provenance xattrs
+/usr/bin/install -m 0755 "$SRC_HELPER" "$STAGE_HELPER"
+/usr/sbin/chown -R root:wheel "$STAGE_KEXT" "$STAGE_HELPER"
+/bin/chmod -R go-w "$STAGE_KEXT"
+/bin/chmod 4755 "$STAGE_HELPER"
 /bin/rm -rf "$DST_KEXT"
-/usr/bin/ditto --noextattr --noqtn "$SRC_KEXT" "$DST_KEXT"   # no quarantine/provenance xattrs
-/usr/bin/install -m 0755 "$SRC_HELPER" "$DST_HELPER"
+/bin/mv "$STAGE_KEXT" "$DST_KEXT"
+/bin/mv -f "$STAGE_HELPER" "$DST_HELPER"
 
 cat > "$FSBUNDLE/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -119,25 +131,34 @@ set +e
 rc=$?
 set -e
 
-cat <<EOF
+case "$rc" in
+    0)
+        say "KrakenFS installed and loaded."
+        exit 0
+        ;;
+    27|28)
+        cat <<EOF
 
-KrakenFS installed.
-
-kmutil exit status: $rc
-(a non-zero status is expected on the first install: the kext has to be
-approved and the Auxiliary Kernel Collection rebuilt first)
+KrakenFS installed (kmutil exit status: $rc — approval and/or restart required).
 
 Next steps:
-  1. Open System Settings -> Privacy & Security. Near the bottom, allow the
-     system software from "KrakenFS" / "$BUNDLE_ID" (ad-hoc signed, allowed
-     because kext signing is disabled in your SIP configuration).
-     If macOS asks to rebuild/restart, confirm.
+  1. If prompted (exit 27), open System Settings -> Privacy & Security. Near
+     the bottom, allow the system software from "KrakenFS" / "$BUNDLE_ID"
+     (ad-hoc signed, allowed because kext signing is disabled in your SIP
+     configuration). If macOS asks to rebuild/restart, confirm.
   2. Restart the Mac.
   3. After the restart, verify:
        kmutil showloaded --collection aux | grep krakenfs
        ls /dev/krakenfs*
        sysctl vfs.generic.krakenfs
      If it is in the collection but not loaded yet:
-       sudo kmutil load -b $BUNDLE_ID
+       sudo kmutil load -p $DST_KEXT
   4. If the Mac does not boot (kernel panic): see README.md, "Recovery".
 EOF
+        exit "$rc"
+        ;;
+    *)
+        printf 'error: kmutil load failed (exit %d)\n' "$rc" >&2
+        exit "$rc"
+        ;;
+esac

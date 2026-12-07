@@ -1,5 +1,6 @@
 // Prefs.swift — Preferences: the disk's location and name (read-only, "Change…" runs setup again),
-// the profile, the JPEG XL option for photos, the engine in use, and "Start Kraken at login".
+// the profile, the JPEG XL option for photos, the engine in use & Fast Unpack (NFS), boot-time
+// mounting (LaunchDaemon vs LaunchAgent), and "Start Kraken at login".
 
 import AppKit
 
@@ -25,9 +26,18 @@ final class PreferencesWindow: NSObject, NSWindowDelegate {
     private let jxlEstimateButton = NSButton(title: "Estimate", target: nil, action: nil)
     private let jxlEstimate = NSTextField(wrappingLabelWithString: "")
     private var jxlEstimating = false
+    private var estimateGeneration = 0
+    private var estimateCmd: Command?
     private weak var grid: NSGridView?
+    private let jxlEstimateRow = 6
     private let engineValue = NSTextField(labelWithString: "—")
+    private let fastUnpackCheck = NSButton(checkboxWithTitle: "Fast unpack high-speed files on use (NFS)", target: nil, action: nil)
+    private let fastUnpackNote = NSTextField(wrappingLabelWithString: "")
+    private var fastUnpackBusy = false
     private var jxlBusy = false
+    private let bootDaemonCheck = NSButton(checkboxWithTitle: "Mount at Mac startup (before login)", target: nil, action: nil)
+    private let bootDaemonNote = NSTextField(wrappingLabelWithString: "")
+    private var bootDaemonBusy = false
     private let loginCheck = NSButton(checkboxWithTitle: "Start Kraken at login", target: nil, action: nil)
     private let loginNote = NSTextField(wrappingLabelWithString: "")
     private let versionLabel = NSTextField(labelWithString: "")
@@ -79,7 +89,13 @@ final class PreferencesWindow: NSObject, NSWindowDelegate {
         jxlEstimateButton.toolTip = "Measure how much space the option would free (or need when turned off). Photos are only read."
         jxlEstimate.preferredMaxLayoutWidth = 360
         jxlEstimate.font = .systemFont(ofSize: 11)
-        for n in [profileNote, loginNote, versionLabel, jxlNote] {
+        fastUnpackCheck.target = self
+        fastUnpackCheck.action = #selector(fastUnpackToggled)
+        fastUnpackNote.preferredMaxLayoutWidth = 360
+        bootDaemonCheck.target = self
+        bootDaemonCheck.action = #selector(bootDaemonToggled)
+        bootDaemonNote.preferredMaxLayoutWidth = 360
+        for n in [profileNote, loginNote, versionLabel, jxlNote, fastUnpackNote, bootDaemonNote] {
             n.font = .systemFont(ofSize: 11)
             n.textColor = .secondaryLabelColor
         }
@@ -101,6 +117,10 @@ final class PreferencesWindow: NSObject, NSWindowDelegate {
             [NSGridCell.emptyContentView, jxlNote],
             [NSGridCell.emptyContentView, jxlEstimate],
             [label("Engine:"), engineValue],
+            [NSGridCell.emptyContentView, fastUnpackCheck],
+            [NSGridCell.emptyContentView, fastUnpackNote],
+            [label("Startup:"), bootDaemonCheck],
+            [NSGridCell.emptyContentView, bootDaemonNote],
             [NSGridCell.emptyContentView, loginCheck],
             [NSGridCell.emptyContentView, loginNote],
         ])
@@ -111,9 +131,10 @@ final class PreferencesWindow: NSObject, NSWindowDelegate {
         grid.row(at: 2).topPadding = 10
         grid.row(at: 4).topPadding = 10
         grid.row(at: 7).topPadding = 10
-        grid.row(at: 8).topPadding = 10
+        grid.row(at: 10).topPadding = 10
+        grid.row(at: 12).topPadding = 6
         grid.row(at: 0).yPlacement = .center
-        grid.row(at: 6).isHidden = true
+        grid.row(at: jxlEstimateRow).isHidden = true
         self.grid = grid
 
         let stack = NSStackView(views: [grid, versionLabel])
@@ -173,9 +194,31 @@ final class PreferencesWindow: NSObject, NSWindowDelegate {
             jxlNote.stringValue = "About 20 % smaller, byte-for-byte identical when opened; a photo opens ~0.1 s slower the first time. Turning it on or off converts the photos already on the disk in the background."
         }
         engineValue.stringValue = st?.frontend == "kext" ? "Kernel extension (KrakenFS) — fastest" : st?.frontend == "nfs" ? "Compatibility (NFS) — kernel extension not loaded" : "—"
+        if !fastUnpackBusy {
+            fastUnpackCheck.state = st?.fastUnpackEffective == true ? .on : .off
+            fastUnpackCheck.isEnabled = setUp
+        }
+        if st?.frontend == "kext" {
+            fastUnpackNote.stringValue = "Not needed in KrakenFS kernel mode (reads already run at native speed). In NFS mode without kext, high-speed files are unpacked locally on first use and cleaned up when idle."
+        } else if let fus = st?.fastUnpackStats, fus.enabled, (fus.cachedFiles > 0 || fus.hits > 0 || fus.unpacks > 0) {
+            fastUnpackNote.stringValue = "In NFS mode without the kernel extension, high-speed files are unpacked locally on first use and cleaned up when idle. Cache: \(Fmt.count(fus.cachedFiles)) files (\(Fmt.short(fus.cachedBytes))), \(Fmt.count(fus.hits)) hits, \(Fmt.count(fus.unpacks)) unpacks."
+        } else {
+            fastUnpackNote.stringValue = "In NFS mode without the kernel extension, high-speed files are unpacked locally on first use and cleaned up automatically when idle."
+        }
+        if !bootDaemonBusy {
+            bootDaemonCheck.state = d.isBootDaemon ? .on : .off
+            bootDaemonCheck.isEnabled = setUp
+        }
+        if d.isBootDaemon {
+            let lbl = st?.label ?? "com.kraken.disk.\(NSUserName())"
+            bootDaemonNote.stringValue = "On: LaunchDaemon \(lbl) mounts the disk before login so links work right at boot."
+        } else {
+            bootDaemonNote.stringValue = "Off: LaunchAgent com.kraken.disk mounts the disk when you log in. Switching requires an administrator password."
+        }
         let cli = d.cliVersion ?? Paths.kraken.map { "kraken at " + Paths.tildify($0) } ?? "kraken CLI not found"
         let app = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
         versionLabel.stringValue = "\(cli) · app build \(app)"
+        fitWindow()
     }
 
     private func refreshLogin() {
@@ -194,7 +237,7 @@ final class PreferencesWindow: NSObject, NSWindowDelegate {
                 self.loginNote.stringValue = "On: LaunchAgent \(LoginItem.label) is registered; it takes effect at the next login."
             case .stale(let path):
                 self.loginCheck.state = .on
-                self.loginNote.stringValue = "Registered for a copy of Kraken at \(Paths.tildify(path)); it is updated to this copy."
+                self.loginNote.stringValue = "Registered for Kraken at \(Paths.tildify(path)). Turn off and on to point it at this copy."
             }
         }
     }
@@ -222,6 +265,7 @@ final class PreferencesWindow: NSObject, NSWindowDelegate {
         }
         jxlBusy = true
         jxlCheck.isEnabled = false
+        cancelEstimate()
         showEstimate(nil)
         Disk.shared.setJpegXL(on) { [weak self] ok, err in
             guard let self else { return }
@@ -231,14 +275,24 @@ final class PreferencesWindow: NSObject, NSWindowDelegate {
         }
     }
 
+    private func cancelEstimate() {
+        estimateGeneration += 1
+        estimateCmd?.cancel()
+        estimateCmd = nil
+        jxlEstimating = false
+    }
+
     /// Photos ▸ Estimate: runs `kraken disk estimate-jpeg-xl` (reads a sample of the photos and
     /// encodes it for real; nothing on the disk changes) and says what flipping the option would do.
     @objc private func estimateJxl() {
+        cancelEstimate()
+        let gen = estimateGeneration
         jxlEstimating = true
         jxlEstimateButton.isEnabled = false
         showEstimate("Measuring on a sample of the photos…", color: .secondaryLabelColor)
-        Disk.shared.estimateJpegXL { [weak self] e, err in
-            guard let self else { return }
+        estimateCmd = Disk.shared.estimateJpegXL { [weak self] e, err in
+            guard let self, gen == self.estimateGeneration else { return }
+            self.estimateCmd = nil
             self.jxlEstimating = false
             self.update()
             guard let e else {
@@ -247,7 +301,8 @@ final class PreferencesWindow: NSObject, NSWindowDelegate {
             }
             // The wording depends on the option: read it fresh, not from the last poll.
             Disk.shared.refresh { [weak self] in
-                self?.showEstimate(Self.estimateText(e, on: Disk.shared.status?.jpegXL == true), color: .labelColor)
+                guard let self, gen == self.estimateGeneration else { return }
+                self.showEstimate(Self.estimateText(e, on: Disk.shared.status?.jpegXL == true), color: .labelColor)
             }
         }
     }
@@ -279,8 +334,64 @@ final class PreferencesWindow: NSObject, NSWindowDelegate {
     private func showEstimate(_ text: String?, color: NSColor = .labelColor) {
         jxlEstimate.stringValue = text ?? ""
         jxlEstimate.textColor = color
-        grid?.row(at: 6).isHidden = text == nil
+        grid?.row(at: jxlEstimateRow).isHidden = text == nil
         fitWindow()
+    }
+
+    @objc private func fastUnpackToggled() {
+        let on = fastUnpackCheck.state == .on
+        fastUnpackBusy = true
+        fastUnpackCheck.isEnabled = false
+        Disk.shared.setFastUnpack(on) { [weak self] ok, err in
+            guard let self else { return }
+            self.fastUnpackBusy = false
+            if !ok { Alerts.error("Could not change Fast Unpack", err ?? "unknown error") }
+            self.update()
+        }
+    }
+
+    @objc private func bootDaemonToggled() {
+        let on = bootDaemonCheck.state == .on
+        let msg = on
+            ? "Install a system LaunchDaemon so Kraken Disk mounts automatically at Mac startup (before you log in). macOS will ask for your administrator password, and the per-user LaunchAgent will be replaced cleanly."
+            : "Switch back to a per-user LaunchAgent so Kraken Disk mounts when you log in instead of at Mac startup. macOS will ask for your administrator password."
+        guard Alerts.confirm(
+            title: on ? "Mount Kraken Disk at Mac startup?" : "Switch back to mounting at login?",
+            message: msg,
+            actionTitle: on ? "Enable at Startup" : "Switch to Login",
+            destructive: false
+        ) else {
+            bootDaemonCheck.state = on ? .off : .on
+            return
+        }
+        applyBootDaemon(on, force: false)
+    }
+
+    private func applyBootDaemon(_ on: Bool, force: Bool) {
+        bootDaemonBusy = true
+        bootDaemonCheck.isEnabled = false
+        bootDaemonNote.stringValue = on ? "Installing boot LaunchDaemon…" : "Switching to per-user LaunchAgent…"
+        Disk.shared.setBootDaemon(on, force: force) { [weak self] ok, cancelled, err in
+            guard let self else { return }
+            self.bootDaemonBusy = false
+            if !ok && !cancelled {
+                let reason = err ?? "unknown error"
+                if on && !force && (reason.contains("in use by") || reason.contains("--force")) {
+                    if Alerts.confirm(
+                        title: "Kraken Disk is currently in use",
+                        message: "\(reason)\n\nForce-restart the volume now to enable boot-time mounting?",
+                        actionTitle: "Restart Now",
+                        destructive: true
+                    ) {
+                        self.applyBootDaemon(true, force: true)
+                        return
+                    }
+                } else {
+                    Alerts.error("Could not change startup mounting", reason)
+                }
+            }
+            self.update()
+        }
     }
 
     @objc private func loginToggled() {
@@ -297,6 +408,7 @@ final class PreferencesWindow: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        cancelEstimate()
         Disk.shared.unobserve(observer)
         observer = nil
     }

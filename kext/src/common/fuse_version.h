@@ -35,7 +35,7 @@
 
 /* Version */
 
-/* 1.0.0 = osxfuse 3.8.3 kernel extension ported to arm64e / macOS 27 */
+/* 1.0.0 = osxfuse 3.8.3 kernel extension ported to arm64e / macOS 27 (KrakenFS build 12) */
 #define OSXFUSE_VERSION_LITERAL             1.0.0
 #ifdef KRAKENFS_BUILD_TIMESTAMP
     #define OSXFUSE_TIMESTAMP               KRAKENFS_BUILD_TIMESTAMP

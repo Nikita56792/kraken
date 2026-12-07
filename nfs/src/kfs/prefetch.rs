@@ -79,7 +79,7 @@ struct Block {
 
 impl Block {
     fn is_ready(&self) -> bool {
-        matches!(*self.state.lock().unwrap(), BState::Ready(_))
+        matches!(*self.state.lock().unwrap_or_else(|e| e.into_inner()), BState::Ready(_))
     }
 }
 
@@ -101,6 +101,8 @@ struct Inner {
     used: u64,
     tick: u64,
     next_epoch: u64,
+    /// Next `files.len()` threshold at which idle file entries are pruned (avoids O(N) per read).
+    prune_at: usize,
 }
 
 impl Inner {
@@ -109,17 +111,36 @@ impl Inner {
         self.used -= b.len as u64;
     }
 
-    /// Frees blocks of the least recently used files other than `except` until `need` more
-    /// bytes fit into `budget`. False if they still do not.
-    fn make_room(&mut self, need: u64, budget: u64, except: u64, evicted: &AtomicU64) -> bool {
+    /// Frees blocks of the least recently used files other than `except` (and if none remain,
+    /// older behind-the-reader blocks of `except`, or farthest-ahead blocks when already over
+    /// `budget` after a budget shrink such as Eco) until `need` more bytes fit into `budget`.
+    fn make_room(&mut self, need: u64, budget: u64, except: u64, min_keep_idx: u64, evicted: &AtomicU64) -> bool {
+        if need > budget {
+            return false;
+        }
         while self.used + need > budget {
             let victim = self.files.iter().filter(|(ino, f)| **ino != except && !f.blocks.is_empty()).min_by_key(|(_, f)| f.last_use).map(|(ino, _)| *ino);
-            let Some(v) = victim else { return false };
-            let blocks = std::mem::take(&mut self.files.get_mut(&v).unwrap().blocks);
-            for b in blocks.values() {
-                self.drop_block(b);
+            if let Some(v) = victim {
+                let blocks = std::mem::take(&mut self.files.get_mut(&v).unwrap().blocks);
+                for b in blocks.values() {
+                    self.drop_block(b);
+                }
+                evicted.fetch_add(blocks.len() as u64, Relaxed);
+                continue;
             }
-            evicted.fetch_add(blocks.len() as u64, Relaxed);
+            let over_budget = self.used > budget;
+            let popped = self.files.get_mut(&except).and_then(|f| {
+                if f.blocks.first_key_value().is_some_and(|(&k, _)| k < min_keep_idx) {
+                    f.blocks.pop_first().map(|(_, b)| b)
+                } else if over_budget {
+                    f.blocks.pop_last().map(|(_, b)| b)
+                } else {
+                    None
+                }
+            });
+            let Some(b) = popped else { return false };
+            self.drop_block(&b);
+            evicted.fetch_add(1, Relaxed);
         }
         true
     }
@@ -144,6 +165,7 @@ pub struct Prefetcher {
     /// Blocks dropped for the budget before they were read.
     pub evicted: AtomicU64,
     pub pressure_drops: AtomicU64,
+    pressure_watcher: Mutex<Option<pressure::Watcher>>,
 }
 
 impl Prefetcher {
@@ -161,6 +183,7 @@ impl Prefetcher {
             bytes_filled: AtomicU64::new(0),
             evicted: AtomicU64::new(0),
             pressure_drops: AtomicU64::new(0),
+            pressure_watcher: Mutex::new(None),
         })
     }
 
@@ -270,7 +293,7 @@ impl Prefetcher {
 
     /// The decoded bytes of `b` (see `serve` for `wait`); None if its decode failed.
     fn block_data(&self, ino: u64, epoch: u64, b: &Arc<Block>, wait: bool) -> Option<Arc<Vec<u8>>> {
-        let mut st = b.state.lock().unwrap();
+        let mut st = b.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             match &*st {
                 BState::Ready(d) => return Some(d.clone()),
@@ -279,9 +302,9 @@ impl Prefetcher {
                     *st = BState::Running;
                     drop(st);
                     self.fill(ino, epoch, b);
-                    st = b.state.lock().unwrap();
+                    st = b.state.lock().unwrap_or_else(|e| e.into_inner());
                 }
-                BState::Running if wait => st = b.cv.wait(st).unwrap(),
+                BState::Running if wait => st = b.cv.wait(st).unwrap_or_else(|e| e.into_inner()),
                 _ => return None,
             }
         }
@@ -307,9 +330,10 @@ impl Prefetcher {
                 if paused {
                     return;
                 }
-                if g.files.len() >= 4096 {
+                if g.files.len() >= g.prune_at.max(4096) {
                     // Forget idle files without blocks (their sequential state only).
-                    g.files.retain(|_, f| !f.blocks.is_empty() || tick - f.last_use < 1024);
+                    g.files.retain(|_, f| !f.blocks.is_empty() || tick.saturating_sub(f.last_use) < 1024);
+                    g.prune_at = (g.files.len() + 1024).max(4096);
                 }
                 g.next_epoch += 1;
                 let epoch = g.next_epoch;
@@ -326,11 +350,17 @@ impl Prefetcher {
             }
             let f = g.files.get_mut(&ino).unwrap();
             f.last_use = tick;
-            let seq = f.next != u64::MAX && offset <= f.next + len.max(b) && end + 4 * b >= f.next;
-            if seq {
+            let advance = f.next != u64::MAX
+                && offset >= f.next.saturating_sub(b)
+                && offset <= f.next + len.max(b)
+                && end > f.next;
+            let near = f.next != u64::MAX
+                && offset <= f.next + len.max(b)
+                && end + 2 * b >= f.next;
+            if advance {
                 f.streak = f.streak.saturating_add(1);
-                f.next = f.next.max(end);
-            } else {
+                f.next = end;
+            } else if !near {
                 f.streak = 0;
                 f.next = end;
             }
@@ -346,18 +376,22 @@ impl Prefetcher {
             for blk in &dropped {
                 g.drop_block(blk);
             }
-            if paused || streak == 0 || end >= size {
+            let min_keep_idx = end / b;
+            if g.used > budget {
+                g.make_room(0, budget, ino, min_keep_idx, &self.evicted);
+            }
+            if paused || !advance || streak == 0 || end >= size {
                 return;
             }
             let window = (b << streak.min(16)).min(ahead);
             let target = (end + window).min(size);
-            for idx in end / b..=(target - 1) / b {
+            for idx in min_keep_idx..=(target - 1) / b {
                 if g.files[&ino].blocks.contains_key(&idx) {
                     continue;
                 }
                 let off = idx * b;
                 let blen = b.min(size - off);
-                if !g.make_room(blen, budget, ino, &self.evicted) {
+                if !g.make_room(blen, budget, ino, min_keep_idx, &self.evicted) {
                     break;
                 }
                 let blk = Arc::new(Block { off, len: blen as usize, cancelled: AtomicBool::new(false), state: Mutex::new(BState::Queued), cv: Condvar::new() });
@@ -390,12 +424,38 @@ impl Prefetcher {
     }
 
     /// Decodes a block the caller moved to Running and publishes the result.
+    /// Uses an RAII drop guard so an unexpected panic never leaves `BState::Running` and deadlocks waiters.
     fn fill(&self, ino: u64, epoch: u64, b: &Arc<Block>) {
+        struct FillGuard<'a> {
+            block: &'a Block,
+            published: bool,
+        }
+        impl Drop for FillGuard<'_> {
+            fn drop(&mut self) {
+                if !self.published {
+                    let mut st = self.block.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if matches!(*st, BState::Running) {
+                        *st = BState::Failed;
+                    }
+                    self.block.cv.notify_all();
+                }
+            }
+        }
+        let mut guard = FillGuard { block: b, published: false };
+        if b.cancelled.load(Relaxed) {
+            *b.state.lock().unwrap_or_else(|e| e.into_inner()) = BState::Failed;
+            b.cv.notify_all();
+            guard.published = true;
+            return;
+        }
         let mut buf = vec![0u8; b.len];
         let mut done = 0;
         let ok = loop {
             if done == b.len {
                 break true;
+            }
+            if b.cancelled.load(Relaxed) {
+                break false;
             }
             match self.store.read_at(ino, b.off + done as u64, &mut buf[done..]) {
                 Ok(0) | Err(_) => break false, // shrank or vanished: the caller reads directly
@@ -406,10 +466,11 @@ impl Prefetcher {
             self.blocks_filled.fetch_add(1, Relaxed);
             self.bytes_filled.fetch_add(b.len as u64, Relaxed);
         }
-        *b.state.lock().unwrap() = if ok { BState::Ready(Arc::new(buf)) } else { BState::Failed };
+        *b.state.lock().unwrap_or_else(|e| e.into_inner()) = if ok { BState::Ready(Arc::new(buf)) } else { BState::Failed };
         b.cv.notify_all();
+        guard.published = true;
         if !ok {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(f) = g.files.get_mut(&ino) else { return };
             if f.epoch == epoch && f.blocks.get(&(b.off / self.cfg.block)).is_some_and(|x| Arc::ptr_eq(x, b)) {
                 f.blocks.remove(&(b.off / self.cfg.block));
@@ -419,9 +480,10 @@ impl Prefetcher {
     }
 
     /// Starts listening for the kernel's memory-pressure notifications (warning or critical →
-    /// `on_pressure`). Process-lifetime, like the engine's own watcher.
+    /// `on_pressure`). Cleaned up automatically when the `Prefetcher` is dropped.
     pub fn watch_memory_pressure(self: &Arc<Self>) {
-        pressure::watch(Arc::downgrade(self));
+        let watcher = pressure::watch(Arc::downgrade(self));
+        *self.pressure_watcher.lock().unwrap_or_else(|e| e.into_inner()) = watcher;
     }
 
     /// Diagnostics line (KRAKEN_TRACE).
@@ -470,6 +532,9 @@ mod pressure {
         static _dispatch_source_type_memorypressure: DispatchSourceType;
         fn dispatch_source_create(ty: *const DispatchSourceType, handle: usize, mask: usize, queue: DispatchQueue) -> DispatchSource;
         fn dispatch_source_set_event_handler_f(source: DispatchSource, handler: extern "C" fn(*mut libc::c_void));
+        fn dispatch_source_set_cancel_handler_f(source: DispatchSource, handler: extern "C" fn(*mut libc::c_void));
+        fn dispatch_source_cancel(source: DispatchSource);
+        fn dispatch_release(object: DispatchSource);
         fn dispatch_set_context(object: DispatchSource, context: *mut libc::c_void);
         fn dispatch_source_get_data(source: DispatchSource) -> usize;
         fn dispatch_resume(object: DispatchSource);
@@ -481,28 +546,59 @@ mod pressure {
         source: DispatchSource,
     }
 
-    extern "C" fn on_pressure(ctx: *mut libc::c_void) {
-        let ctx = unsafe { &*(ctx as *const Ctx) };
-        let level = unsafe { dispatch_source_get_data(ctx.source) };
-        if level & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL) != 0 {
-            if let Some(p) = ctx.prefetch.upgrade() {
-                p.on_pressure();
+    pub struct Watcher {
+        source: DispatchSource,
+    }
+
+    // SAFETY: GCD dispatch sources are thread-safe to cancel and release from any thread.
+    unsafe impl Send for Watcher {}
+    unsafe impl Sync for Watcher {}
+
+    impl Drop for Watcher {
+        fn drop(&mut self) {
+            unsafe {
+                dispatch_source_cancel(self.source);
+                dispatch_release(self.source);
             }
         }
     }
 
-    pub fn watch(prefetch: Weak<Prefetcher>) {
+    extern "C" fn on_pressure(ctx: *mut libc::c_void) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if ctx.is_null() {
+                return;
+            }
+            let ctx = unsafe { &*(ctx as *const Ctx) };
+            let level = unsafe { dispatch_source_get_data(ctx.source) };
+            if level & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL) != 0 {
+                if let Some(p) = ctx.prefetch.upgrade() {
+                    p.on_pressure();
+                }
+            }
+        }));
+    }
+
+    extern "C" fn on_cancel(ctx: *mut libc::c_void) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !ctx.is_null() {
+                unsafe { drop(Box::from_raw(ctx as *mut Ctx)) };
+            }
+        }));
+    }
+
+    pub fn watch(prefetch: Weak<Prefetcher>) -> Option<Watcher> {
         unsafe {
             let queue = dispatch_get_global_queue(libc::qos_class_t::QOS_CLASS_UTILITY as isize, 0);
             let source = dispatch_source_create(&_dispatch_source_type_memorypressure, 0, DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, queue);
             if source.is_null() {
-                return;
+                return None;
             }
-            // Lives for the process lifetime, like the dispatch source itself.
             let ctx = Box::into_raw(Box::new(Ctx { prefetch, source }));
             dispatch_set_context(source, ctx as *mut _);
             dispatch_source_set_event_handler_f(source, on_pressure);
+            dispatch_source_set_cancel_handler_f(source, on_cancel);
             dispatch_resume(source);
+            Some(Watcher { source })
         }
     }
 }

@@ -459,10 +459,13 @@ impl DirEntList {
     #[must_use]
     pub(crate) fn push<T: AsRef<Path>>(&mut self, ent: &DirEntry<T>) -> bool {
         let name = ent.name.as_ref().as_os_str().as_bytes();
+        let Ok(namelen) = u32::try_from(name.len()) else {
+            return true;
+        };
         let header = abi::fuse_dirent {
             ino: ent.ino.into(),
             off: ent.offset.0,
-            namelen: name.len().try_into().expect("Name too long"),
+            namelen,
             typ: mode_from_kind_and_perm(ent.kind, 0) >> 12,
         };
         self.0.push([header.as_bytes(), name])
@@ -523,6 +526,9 @@ impl DirEntPlusList {
     #[must_use]
     pub(crate) fn push<T: AsRef<Path>>(&mut self, x: &DirEntryPlus<T>) -> bool {
         let name = x.name.as_ref().as_os_str().as_bytes();
+        let Ok(namelen) = u32::try_from(name.len()) else {
+            return true;
+        };
         let header = abi::fuse_direntplus {
             entry_out: abi::fuse_entry_out {
                 nodeid: x.attr.attr.ino,
@@ -536,7 +542,7 @@ impl DirEntPlusList {
             dirent: abi::fuse_dirent {
                 ino: x.attr.attr.ino,
                 off: x.offset.0,
-                namelen: name.len().try_into().expect("Name too long"),
+                namelen,
                 typ: x.attr.attr.mode >> 12,
             },
         };

@@ -61,14 +61,19 @@ bitflags! {
         /// map_alignment field is valid
         const FUSE_MAP_ALIGNMENT = 1 << 26;
         /// filesystem supports submounts
+        #[cfg(not(target_os = "macos"))]
         const FUSE_SUBMOUNTS = 1 << 27;
         /// fs handles killing suid/sgid/cap on write/chown/trunc (v2)
+        #[cfg(not(target_os = "macos"))]
         const FUSE_HANDLE_KILLPRIV_V2 = 1 << 28;
         /// extended setxattr support
+        #[cfg(not(target_os = "macos"))]
         const FUSE_SETXATTR_EXT = 1 << 29;
         /// extended fuse_init_in request
+        #[cfg(not(target_os = "macos"))]
         const FUSE_INIT_EXT = 1 << 30;
         /// reserved, do not use
+        #[cfg(not(target_os = "macos"))]
         const FUSE_INIT_RESERVED = 1 << 31;
         /// add security context to create/mkdir/symlink/mknod
         const FUSE_SECURITY_CTX = 1 << 32;

@@ -13,6 +13,7 @@ use std::os::fd::BorrowedFd;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread::JoinHandle;
 use std::thread::{self};
 
@@ -190,7 +191,7 @@ impl<FS: Filesystem> Session<FS> {
             config: options.clone(),
         };
 
-        session.handshake()?;
+        session.handshake(None)?;
 
         Ok(session)
     }
@@ -202,6 +203,27 @@ impl<FS: Filesystem> Session<FS> {
         fd: OwnedFd,
         acl: SessionACL,
         config: Config,
+    ) -> io::Result<Self> {
+        Self::from_fd_inner(filesystem, fd, acl, config, None)
+    }
+
+    /// Like `from_fd`, but cancels the INIT handshake promptly if `cancel` is set, closing `fd`.
+    pub fn from_fd_cancellable(
+        filesystem: FS,
+        fd: OwnedFd,
+        acl: SessionACL,
+        config: Config,
+        cancel: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
+        Self::from_fd_inner(filesystem, fd, acl, config, Some(&cancel))
+    }
+
+    fn from_fd_inner(
+        filesystem: FS,
+        fd: OwnedFd,
+        acl: SessionACL,
+        config: Config,
+        cancel: Option<&AtomicBool>,
     ) -> io::Result<Self> {
         let ch = Channel::new(Arc::new(DevFuse(File::from(fd))));
         let mut session = Session {
@@ -218,7 +240,7 @@ impl<FS: Filesystem> Session<FS> {
             config,
         };
 
-        session.handshake()?;
+        session.handshake(cancel)?;
 
         Ok(session)
     }
@@ -342,13 +364,13 @@ impl<FS: Filesystem> Session<FS> {
         reply
     }
 
-    fn handshake(&mut self) -> io::Result<()> {
+    fn handshake(&mut self, cancel: Option<&AtomicBool>) -> io::Result<()> {
         let mut buf = FuseReadBuf::new();
         let buf = buf.as_mut();
 
         loop {
             // Read the init request from the kernel
-            let size = match self.ch.receive_retrying(buf) {
+            let size = match self.ch.receive_retrying_cancel(buf, cancel) {
                 Ok(size) => size,
                 Err(nix::errno::Errno::ENODEV) => {
                     return Err(io::Error::new(
@@ -445,6 +467,7 @@ impl<FS: Filesystem> Session<FS> {
             // Log capability status for debugging
             for bit in 0..64 {
                 let bitflags = InitFlags::from_bits_retain(1 << bit);
+                #[cfg(not(target_os = "macos"))]
                 if bitflags == InitFlags::FUSE_INIT_EXT {
                     continue;
                 }
@@ -560,14 +583,21 @@ impl<FS: Filesystem> SessionEventLoop<FS> {
                     }
                     // Quit loop on illegal request
                     None => {
+                        self.spin.end();
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "Invalid request",
                         ));
                     }
                 },
-                Err(nix::errno::Errno::ENODEV) => return Ok(()),
-                Err(err) => return Err(err.into()),
+                Err(nix::errno::Errno::ENODEV) => {
+                    self.spin.end();
+                    return Ok(());
+                }
+                Err(err) => {
+                    self.spin.end();
+                    return Err(err.into());
+                }
             }
         }
     }

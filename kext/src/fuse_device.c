@@ -230,16 +230,17 @@ fuse_device_open(dev_t dev, __unused int flags, __unused int devtype,
          * used earlier for a mount that's still lingering, even though the
          * user daemon is dead.
          */
-
-        FUSE_DEVICE_GLOBAL_LOCK();
-
-        fdev->usecount--;
-
         FUSE_DEVICE_LOCAL_UNLOCK(fdev);
 
-        FUSE_DEVICE_GLOBAL_UNLOCK();
-
+        /*
+         * KrakenFS: destroy the unused fdata before dropping usecount so
+         * kextunload cannot tear down kext locks while fdata_destroy() runs.
+         */
         fdata_destroy(fdata);
+
+        FUSE_DEVICE_GLOBAL_LOCK();
+        fdev->usecount--;
+        FUSE_DEVICE_GLOBAL_UNLOCK();
 
         return EBUSY;
     } else {
@@ -488,23 +489,31 @@ out_ticket:
     if (err && !answered) {
         /*
          * The ticket has not been sent to user space and we don't expect an
-         * answer, so remove its callback.
+         * answer, so remove its callback. Only complete the ticket if we were
+         * the ones to remove it from the answer list.
          */
-        fuse_remove_callback(ftick);
+        if (fuse_remove_callback_checked(ftick)) {
+            fuse_handler_t *handler;
 
-        if (ftick->tk_aw_handler) {
-            struct fuse_out_header *ohead = &ftick->tk_aw_ohead;
-            ohead->unique = ftick->tk_unique;
-            ohead->error = EIO;
+            fuse_lck_mtx_lock(ftick->tk_mtx);
+            handler = ftick->tk_aw_handler;
+            if (handler) {
+                struct fuse_out_header *ohead = &ftick->tk_aw_ohead;
+                ohead->unique = ftick->tk_unique;
+                ohead->error = EIO;
 
-            if (short_read) {
-                struct fuse_in_header *ihead = buf[0];
-                if (ihead->opcode == FUSE_SETXATTR) {
-                    ohead->error = E2BIG;
+                if (short_read) {
+                    struct fuse_in_header *ihead = buf[0];
+                    if (ihead->opcode == FUSE_SETXATTR) {
+                        ohead->error = E2BIG;
+                    }
                 }
             }
+            fuse_lck_mtx_unlock(ftick->tk_mtx);
 
-            ftick->tk_aw_handler(ftick, NULL);
+            if (handler) {
+                handler(ftick, NULL);
+            }
         }
     }
 
@@ -560,6 +569,12 @@ fuse_device_write(dev_t dev, uio_t uio, __unused int ioflag)
 
     if (uio_resid(uio) && ohead.unique && ohead.error) {
         IOLog("krakenfs: non-zero error for a message with a body\n");
+        return EINVAL;
+    }
+
+    if (ohead.unique && (ohead.error > 0 || ohead.error == INT32_MIN)) {
+        IOLog("krakenfs: invalid error value %d in reply header\n",
+              ohead.error);
         return EINVAL;
     }
 

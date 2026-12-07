@@ -46,6 +46,31 @@ enum DiskProfile: String, CaseIterable, Sendable {
 
 // MARK: - Status (`kraken disk status --json`)
 
+struct FastUnpackStats: Sendable, Equatable {
+    var enabled = false
+    var cachedFiles = 0
+    var cachedBytes: Double = 0
+    var hits = 0
+    var unpacks = 0
+}
+
+struct AdminCLIResult: Sendable {
+    let ok: Bool
+    let cancelled: Bool
+    let output: String
+}
+
+@MainActor
+final class SetupOperation {
+    fileprivate var current: Command?
+    fileprivate var isCancelled = false
+
+    func cancel() {
+        isCancelled = true
+        current?.cancel()
+    }
+}
+
 struct DiskStatus: Sendable, Equatable {
     var configured = true
     var mounted = false
@@ -89,6 +114,16 @@ struct DiskStatus: Sendable, Equatable {
     var error: String?
     /// "kext" (KrakenFS kernel extension) | "nfs" (loopback, compatibility); nil from older CLIs.
     var frontend: String?
+    var configPath: String?
+    var label: String?
+    /// True when managed by a system boot LaunchDaemon (/Library/LaunchDaemons/com.kraken.disk.<user>.plist).
+    var bootDaemon = false
+    /// Explicit fast_unpack option from status JSON or disk.toml (nil = auto: on in NFS, off in kext).
+    var fastUnpack: Bool?
+    /// Live fast-unpack cache metrics reported by `disk status --json` (nil from older CLIs or kext mode).
+    var fastUnpackStats: FastUnpackStats?
+    /// Effective fast_unpack state taking auto-default into account.
+    var fastUnpackEffective: Bool { fastUnpack ?? fastUnpackStats?.enabled ?? (frontend == "nfs") }
     /// Media layer: JPEG XL option and the background job it drives.
     var jpegXL = false
     var mediaJob = "idle"          // idle | converting | restoring
@@ -152,6 +187,37 @@ struct DiskStatus: Sendable, Equatable {
         s.scrubbing = bool("scrubbing") ?? false
         s.error = str("error")
         s.frontend = str("frontend")
+        s.configPath = str("config")
+        s.label = str("label")
+        if let bd = bool("boot_daemon") {
+            s.bootDaemon = bd
+        } else if let mode = str("agent") ?? str("agent_mode") ?? str("service_mode") {
+            let m = mode.lowercased()
+            s.bootDaemon = m.contains("daemon") || m == "boot"
+        } else if let lbl = s.label, !lbl.isEmpty {
+            s.bootDaemon = FileManager.default.fileExists(atPath: "/Library/LaunchDaemons/\(lbl).plist")
+        }
+        if let fus = obj["fast_unpack_stats"] as? [String: Any] {
+            func fnum(_ k: String) -> Double { (fus[k] as? NSNumber)?.doubleValue ?? 0 }
+            let enabled = (fus["enabled"] as? NSNumber)?.boolValue ?? false
+            s.fastUnpackStats = FastUnpackStats(
+                enabled: enabled,
+                cachedFiles: Int(fnum("cached_files")),
+                cachedBytes: fnum("cached_bytes"),
+                hits: Int(fnum("hits")),
+                unpacks: Int(fnum("unpacks"))
+            )
+        }
+        if let fu = bool("fast_unpack") {
+            s.fastUnpack = fu
+        } else if let fuStr = str("fast_unpack")?.lowercased() {
+            if fuStr == "on" || fuStr == "true" { s.fastUnpack = true }
+            else if fuStr == "off" || fuStr == "false" { s.fastUnpack = false }
+        } else if let fus = s.fastUnpackStats {
+            s.fastUnpack = fus.enabled
+        } else {
+            s.fastUnpack = DiskStatus.readFastUnpackFromConfig(s.configPath)
+        }
         if let m = obj["media"] as? [String: Any] {
             func mnum(_ k: String) -> Double { (m[k] as? NSNumber)?.doubleValue ?? 0 }
             s.jpegXL = (m["jpeg_xl"] as? NSNumber)?.boolValue ?? false
@@ -163,6 +229,25 @@ struct DiskStatus: Sendable, Equatable {
             s.audioSavedBytes = mnum("audio_saved_bytes")
         }
         return s
+    }
+
+    /// Read optional `fast_unpack = true | false` from disk.toml when status JSON omits it.
+    nonisolated static func readFastUnpackFromConfig(_ path: String?) -> Bool? {
+        let cfgPath = path ?? (NSHomeDirectory() + "/Library/Application Support/Kraken/disk.toml")
+        guard let text = try? String(contentsOfFile: cfgPath, encoding: .utf8) else { return nil }
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first
+                .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+            guard line.hasPrefix("fast_unpack") else { continue }
+            let parts = line.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2, parts[0].trimmingCharacters(in: .whitespaces) == "fast_unpack" else { continue }
+            switch parts[1].trimmingCharacters(in: .whitespaces).lowercased() {
+            case "true": return true
+            case "false": return false
+            default: return nil
+            }
+        }
+        return nil
     }
 }
 
@@ -205,7 +290,6 @@ final class Disk {
     private var interactive = 0
     /// Views that want a 1 s refresh while data is being compressed (Statistics).
     private var live = 0
-    private var busyCommands = 0
 
     static let defaultName = "Kraken Disk"
     static var defaultStore: String { NSHomeDirectory() + "/Library/Kraken/Disk" }
@@ -213,6 +297,70 @@ final class Disk {
     var displayName: String { status?.name ?? (phase.isSetUp ? AppConfig.load().name : nil) ?? Disk.defaultName }
     var storePath: String? { status?.store ?? AppConfig.load().store }
     var effectiveProfile: DiskProfile? { pendingProfile ?? status?.profile }
+    var isBootDaemon: Bool {
+        if let s = status { return s.bootDaemon }
+        #if DEBUG
+        if !Paths.diskArgs.isEmpty || !Paths.cliArgs.isEmpty { return false }
+        #endif
+        return FileManager.default.fileExists(atPath: "/Library/LaunchDaemons/com.kraken.disk.\(NSUserName()).plist")
+    }
+    private var effectiveConfigPath: String {
+        status?.configPath ?? (NSHomeDirectory() + "/Library/Application Support/Kraken/disk.toml")
+    }
+    private var bootDaemonLabel: String {
+        if let lbl = status?.label, lbl.hasPrefix("com.kraken.disk."),
+           FileManager.default.fileExists(atPath: "/Library/LaunchDaemons/\(lbl).plist") {
+            return lbl
+        }
+        return "com.kraken.disk.\(NSUserName())"
+    }
+    private var adminConfigArgs: [String] {
+        Paths.cliArgs.contains("--config") ? Paths.cliArgs : (["--config", effectiveConfigPath] + Paths.cliArgs)
+    }
+
+    /// Properly escape a string as an AppleScript literal.
+    nonisolated static func appleScriptLiteral(_ s: String) -> String {
+        let escaped = s
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: "\" & return & \"")
+            .replacingOccurrences(of: "\n", with: "\" & linefeed & \"")
+        return "(\"" + escaped + "\")"
+    }
+
+    /// Strips the `0:NN: execution error: ` prefix emitted by `/usr/bin/osascript`.
+    nonisolated static func cleanOsascriptError(_ raw: String, fallback: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return fallback }
+        if let range = trimmed.range(of: "execution error: ") {
+            let after = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !after.isEmpty { return after }
+        }
+        return trimmed
+    }
+
+    /// Runs a CLI command with macOS administrator privileges via `/usr/bin/osascript` off the
+    /// main thread so `@MainActor` / AppKit never freezes while waiting for authorization or
+    /// execution. Every argument is POSIX-shell escaped via `Command.quote` and wrapped in an
+    /// AppleScript literal.
+    @discardableResult
+    static func runAdminCLI(_ exe: String, _ args: [String], prompt: String, timeout: TimeInterval = 300,
+                            completion: @escaping @MainActor (AdminCLIResult) -> Void) -> Command {
+        let shellCmd = ([exe] + args).map(Command.quote).joined(separator: " ")
+        let src = "do shell script " + appleScriptLiteral(shellCmd)
+            + " with prompt " + appleScriptLiteral(prompt)
+            + " with administrator privileges"
+        return runCLI("/usr/bin/osascript", ["-e", src], timeout: timeout, qos: .userInitiated) { r in
+            if r.ok {
+                completion(AdminCLIResult(ok: true, cancelled: false,
+                                          output: r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)))
+                return
+            }
+            let cancelled = r.cancelled || r.output.contains("(-128)") || r.output.lowercased().contains("user cancel")
+            let msg = cleanOsascriptError(r.output, fallback: r.failureReason ?? "administrator command failed (exit \(r.exitCode))")
+            completion(AdminCLIResult(ok: false, cancelled: cancelled, output: msg))
+        }
+    }
 
     // MARK: Observation
 
@@ -324,8 +472,9 @@ final class Disk {
         }
         let parsed = DiskStatus.parse(r.stdout)
         if parsed == nil || parsed?.configured == false {
-            let notSetUp = ["not set up", "not configured", "no disk", "disk setup", "no such file"]
-            if parsed?.configured == false || notSetUp.contains(where: lower.contains) {
+            let notSetUp = ["not set up", "not configured", "no disk", "disk setup"]
+            let missingConfig = lower.contains("disk.toml") && lower.contains("no such file")
+            if parsed?.configured == false || missingConfig || notSetUp.contains(where: lower.contains) {
                 apply(phase: .notSetUp(nil), status: nil)
                 return
             }
@@ -393,8 +542,30 @@ final class Disk {
         guard let cli = Paths.kraken else { done(false, "kraken CLI not found"); return }
         startedAt = Date()
         apply(phase: .starting, status: status)
+        if isBootDaemon {
+            let args = adminConfigArgs + ["disk", "start", "--label", bootDaemonLabel, "--user", NSUserName()] + Paths.diskArgs
+            Disk.runAdminCLI(cli, args, prompt: "Kraken needs administrator permission to start Kraken Disk (managed by the system boot daemon).") { res in
+                if !res.ok { self.startedAt = nil }
+                self.refresh { done(res.ok, res.ok ? nil : (res.cancelled ? "cancelled" : res.output)) }
+            }
+            return
+        }
         runCLI(cli, Paths.cliArgs + ["disk", "start"] + Paths.diskArgs, timeout: 180) { r in
             if !r.ok { self.startedAt = nil }
+            self.refresh { done(r.ok, r.failureReason) }
+        }
+    }
+
+    func stop(_ done: @escaping @MainActor (Bool, String?) -> Void) {
+        guard let cli = Paths.kraken else { done(false, "kraken CLI not found"); return }
+        if isBootDaemon {
+            let args = adminConfigArgs + ["disk", "stop", "--label", bootDaemonLabel, "--user", NSUserName()] + Paths.diskArgs
+            Disk.runAdminCLI(cli, args, prompt: "Kraken needs administrator permission to stop Kraken Disk (managed by the system boot daemon).") { res in
+                self.refresh { done(res.ok, res.ok ? nil : (res.cancelled ? "cancelled" : res.output)) }
+            }
+            return
+        }
+        runCLI(cli, Paths.cliArgs + ["disk", "stop"] + Paths.diskArgs, timeout: 120) { r in
             self.refresh { done(r.ok, r.failureReason) }
         }
     }
@@ -415,8 +586,13 @@ final class Disk {
 
     /// `kraken disk rename`: the name Finder shows; the path (and every link into the disk) stays.
     func rename(_ name: String, done: @escaping @MainActor (CommandResult) -> Void) {
-        guard let cli = Paths.kraken else { NSSound.beep(); return }
-        runCLI(cli, Paths.cliArgs + ["disk", "rename", name], timeout: 60) { r in
+        guard let cli = Paths.kraken else {
+            NSSound.beep()
+            done(CommandResult(display: "kraken", exitCode: 127, output: "kraken CLI not found",
+                               timedOut: false, cancelled: false, duration: 0))
+            return
+        }
+        runCLI(cli, Paths.cliArgs + ["disk", "rename", name] + Paths.diskArgs, timeout: 60) { r in
             if r.ok {
                 var c = AppConfig.load()
                 c.name = name
@@ -426,9 +602,9 @@ final class Disk {
         }
     }
 
-    func setProfile(_ p: DiskProfile) {
-        guard let cli = Paths.kraken, phase.isSetUp else { NSSound.beep(); return }
-        if effectiveProfile == p { return }
+    func setProfile(_ p: DiskProfile, done: (@MainActor (Bool) -> Void)? = nil) {
+        guard let cli = Paths.kraken, phase.isSetUp else { NSSound.beep(); done?(false); return }
+        if effectiveProfile == p { done?(true); return }
         pendingProfile = p
         notify()
         runCLI(cli, Paths.cliArgs + ["disk", "set-profile", p.rawValue] + Paths.diskArgs, timeout: 60) { r in
@@ -438,6 +614,7 @@ final class Disk {
                 if !r.ok {
                     Alerts.error("The profile was not changed", r.failureReason ?? "unknown error")
                 }
+                done?(r.ok)
             }
         }
     }
@@ -451,11 +628,51 @@ final class Disk {
         }
     }
 
+    /// Fast unpack-on-use cache for high-speed files in NFS mode (`kraken disk set-option fast-unpack on|off`).
+    func setFastUnpack(_ on: Bool, _ done: @escaping @MainActor (Bool, String?) -> Void) {
+        guard let cli = Paths.kraken, phase.isSetUp else { done(false, "the disk is not set up"); return }
+        runCLI(cli, Paths.cliArgs + ["disk", "set-option", "fast-unpack", on ? "on" : "off"] + Paths.diskArgs, timeout: 60) { r in
+            self.refresh { done(r.ok, r.failureReason) }
+        }
+    }
+
+    /// Switch between system-wide boot LaunchDaemon (mounts before user login) and per-user LaunchAgent.
+    /// Calls `done(ok, cancelled, errorMessage)`.
+    func setBootDaemon(_ enabled: Bool, force: Bool = false, _ done: @escaping @MainActor (Bool, Bool, String?) -> Void) {
+        guard let cli = Paths.kraken, phase.isSetUp else { done(false, false, "the disk is not set up"); return }
+        if enabled {
+            var args = adminConfigArgs + ["disk", "boot-daemon", "install", "--user", NSUserName()]
+            if force { args.append("--force") }
+            Disk.runAdminCLI(
+                cli, args,
+                prompt: "Kraken needs administrator permission to mount Kraken Disk automatically at Mac startup (before login)."
+            ) { res in
+                self.refresh { done(res.ok, res.cancelled, res.ok ? nil : res.output) }
+            }
+        } else {
+            let args = adminConfigArgs + ["disk", "boot-daemon", "uninstall", "--user", NSUserName()]
+            Disk.runAdminCLI(
+                cli, args,
+                prompt: "Kraken needs administrator permission to switch Kraken Disk from boot-time mounting back to per-user login mounting."
+            ) { res in
+                guard res.ok else {
+                    self.refresh { done(false, res.cancelled, res.output) }
+                    return
+                }
+                // Boot daemon was removed cleanly; re-enable and start the per-user LaunchAgent.
+                runCLI(cli, Paths.cliArgs + ["disk", "start"] + Paths.diskArgs, timeout: 120) { r in
+                    self.refresh { done(r.ok, false, r.failureReason) }
+                }
+            }
+        }
+    }
+
     /// `kraken disk estimate-jpeg-xl`: what the JPEG XL option would free (a sample of the photos is
     /// encoded for real, nothing is changed) or cost when turned off. Needs the disk running.
-    func estimateJpegXL(_ done: @escaping @MainActor (JxlEstimate?, String?) -> Void) {
-        guard let cli = Paths.kraken, phase.isSetUp else { done(nil, "the disk is not set up"); return }
-        runCLI(cli, Paths.cliArgs + ["disk", "estimate-jpeg-xl", "--json"] + Paths.diskArgs, timeout: 900) { r in
+    @discardableResult
+    func estimateJpegXL(_ done: @escaping @MainActor (JxlEstimate?, String?) -> Void) -> Command? {
+        guard let cli = Paths.kraken, phase.isSetUp else { done(nil, "the disk is not set up"); return nil }
+        return runCLI(cli, Paths.cliArgs + ["disk", "estimate-jpeg-xl", "--json"] + Paths.diskArgs, timeout: 900) { r in
             guard r.ok, let data = r.stdout.data(using: .utf8),
                   let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
                 done(nil, r.failureReason ?? "no answer")
@@ -473,26 +690,101 @@ final class Disk {
     @discardableResult
     func setup(store: String, name: String, profile: DiskProfile,
                onLine: @escaping @MainActor (String) -> Void,
-               done: @escaping @MainActor (CommandResult) -> Void) -> Command? {
+               done: @escaping @MainActor (CommandResult) -> Void) -> SetupOperation? {
         guard let cli = Paths.kraken else {
             done(CommandResult(display: "kraken", exitCode: 127, output: "kraken CLI not found",
                                timedOut: false, cancelled: false, duration: 0))
             return nil
         }
-        let args = Paths.cliArgs + ["disk", "setup", "--store", store, "--name", name, "--profile", profile.rawValue]
-            + Paths.diskArgs + Paths.envWords("KRAKEN_APP_SETUP_ARGS")
-        startedAt = Date()
-        return runCLI(cli, args, timeout: 600, onLine: onLine) { r in
-            if r.ok {
-                var c = AppConfig.load()
-                c.store = store
-                c.name = name
-                c.save()
-            } else {
-                self.startedAt = nil
+        let op = SetupOperation()
+        let wasBootDaemon = isBootDaemon
+        let setupArgs = Paths.cliArgs + ["disk", "setup", "--store", store, "--name", name, "--profile", profile.rawValue]
+            + Paths.diskArgs + Paths.setupArgs
+
+        let runMainSetup: @MainActor () -> Void = {
+            self.startedAt = Date()
+            op.current = runCLI(cli, setupArgs, timeout: 600, onLine: onLine) { r in
+                if r.ok {
+                    var c = AppConfig.load()
+                    c.store = store
+                    c.name = name
+                    c.save()
+                    if wasBootDaemon {
+                        onLine("Re-enabling boot-time mounting (LaunchDaemon)…")
+                        let reArgs = self.adminConfigArgs + ["disk", "boot-daemon", "install", "--user", NSUserName(), "--force"]
+                        op.current = Disk.runAdminCLI(
+                            cli, reArgs,
+                            prompt: "Kraken needs administrator permission to re-enable boot-time mounting for Kraken Disk."
+                        ) { re in
+                            if re.ok {
+                                self.refresh { done(r) }
+                            } else {
+                                let why = re.cancelled ? "cancelled by user" : re.output
+                                let msg = "error: Disk configuration was updated, but boot-time mounting (LaunchDaemon) could not be re-enabled (\(why)). Re-enable it in Preferences."
+                                let combined = (r.output.isEmpty ? "" : r.output + "\n") + msg
+                                self.refresh {
+                                    done(CommandResult(display: ([cli] + reArgs).map(Command.quote).joined(separator: " "),
+                                                       exitCode: 1, output: combined, stdout: r.stdout,
+                                                       timedOut: false, cancelled: false, duration: r.duration))
+                                }
+                            }
+                        }
+                        return
+                    }
+                    self.refresh { done(r) }
+                } else {
+                    self.startedAt = nil
+                    if wasBootDaemon {
+                        onLine("Restoring previous boot-time mounting (LaunchDaemon)…")
+                        let rbArgs = self.adminConfigArgs + ["disk", "boot-daemon", "install", "--user", NSUserName(), "--force"]
+                        op.current = Disk.runAdminCLI(
+                            cli, rbArgs,
+                            prompt: "Kraken needs administrator permission to restore boot-time mounting for Kraken Disk after setup did not complete."
+                        ) { rb in
+                            if rb.ok {
+                                onLine("Restored previous boot-time mounting (LaunchDaemon).")
+                                self.refresh { done(r) }
+                            } else {
+                                let why = rb.cancelled ? "cancelled by user" : rb.output
+                                let rbNote = "error: Could not restore boot-time mounting (LaunchDaemon): \(why)"
+                                let combined = (r.output.isEmpty ? "" : r.output + "\n") + rbNote
+                                self.refresh {
+                                    done(CommandResult(display: r.display,
+                                                       exitCode: r.exitCode != 0 ? r.exitCode : 1,
+                                                       output: combined, stdout: r.stdout,
+                                                       timedOut: r.timedOut, cancelled: false, duration: r.duration))
+                                }
+                            }
+                        }
+                        return
+                    }
+                    self.refresh { done(r) }
+                }
             }
-            self.refresh { done(r) }
         }
+
+        if wasBootDaemon {
+            onLine("Switching off boot daemon temporarily to update disk configuration…")
+            let unArgs = adminConfigArgs + ["disk", "boot-daemon", "uninstall", "--user", NSUserName()]
+            op.current = Disk.runAdminCLI(
+                cli, unArgs,
+                prompt: "Kraken needs administrator permission to update Kraken Disk while boot-time mounting is enabled."
+            ) { res in
+                guard res.ok && !op.isCancelled else {
+                    let cancelled = res.cancelled || op.isCancelled
+                    self.refresh {
+                        done(CommandResult(display: ([cli] + unArgs).map(Command.quote).joined(separator: " "),
+                                           exitCode: cancelled ? 0 : 1, output: res.output,
+                                           timedOut: false, cancelled: cancelled, duration: 0))
+                    }
+                    return
+                }
+                runMainSetup()
+            }
+        } else {
+            runMainSetup()
+        }
+        return op
     }
 
     // MARK: Presentation
@@ -543,7 +835,9 @@ struct AppConfig: Codable {
     var name: String?
 
     static var path: String {
+        #if DEBUG
         if let p = ProcessInfo.processInfo.environment["KRAKEN_APP_STATE"], !p.isEmpty { return p }
+        #endif
         return NSHomeDirectory() + "/Library/Application Support/Kraken/app.json"
     }
 
@@ -580,10 +874,14 @@ enum Paths {
 
     static var krakenCandidates: [String] {
         var c: [String] = []
+        #if DEBUG
         if let e = env["KRAKEN_APP_CLI"], !e.isEmpty { return [e] }
+        #endif
         if let r = Bundle.main.resourceURL?.appendingPathComponent("kraken").path { c.append(r) }
         if let root = projectRoot { c.append(root + "/core/target/release/kraken") }
+        #if DEBUG
         c.append(NSHomeDirectory() + "/Desktop/kraken/core/target/release/kraken")
+        #endif
         c.append("/opt/homebrew/bin/kraken")
         c.append("/usr/local/bin/kraken")
         c.append(NSHomeDirectory() + "/.cargo/bin/kraken")
@@ -592,8 +890,15 @@ enum Paths {
 
     static var kraken: String? { krakenCandidates.first(where: isExecutable) }
 
+    #if DEBUG
     static var cliArgs: [String] { envWords("KRAKEN_APP_CLI_ARGS") }
     static var diskArgs: [String] { envWords("KRAKEN_APP_DISK_ARGS") }
+    static var setupArgs: [String] { envWords("KRAKEN_APP_SETUP_ARGS") }
+    #else
+    static var cliArgs: [String] { [] }
+    static var diskArgs: [String] { [] }
+    static var setupArgs: [String] { [] }
+    #endif
 
     static func envWords(_ key: String) -> [String] {
         let v = env[key] ?? ""

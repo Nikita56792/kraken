@@ -4,7 +4,7 @@
 set -e
 cd "$(dirname "$0")/.."
 [ -n "$SKIP_CARGO" ] || (cd core && cargo build --release)
-clang -O2 -Wall -Wextra -mmacosx-version-min=26.5 -D_FILE_OFFSET_BITS=64 -I/usr/local/include -Ifuse fuse/kraken_ll.c \
+clang -O2 -Wall -Wextra -D_FILE_OFFSET_BITS=64 -I/usr/local/include -Ifuse fuse/kraken_ll.c \
   core/target/release/libkraken_core.a -L/usr/local/lib -lfuse3 \
   -framework Foundation -framework Security -lcompression -liconv -o fuse/kraken_ll
 echo "built fuse/kraken_ll"

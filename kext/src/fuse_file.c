@@ -13,6 +13,31 @@
 #endif
 
 /*
+ * KrakenFS (build 12): completion callback for fire-and-forget FUSE_RELEASE /
+ * FUSE_RELEASEDIR requests. Keeping the ticket on aw_head until the daemon
+ * replies prevents fuse_device_read() from recycling tk_unique while the
+ * daemon is still answering (which would otherwise let a delayed reply hijack
+ * an unrelated request reusing the same tk_unique). Also drains any reply body
+ * (such as kfs_attr_reply) so write(2) on /dev/krakenfsN completes cleanly.
+ */
+static int
+fuse_filehandle_release_noop_callback(struct fuse_ticket *ftick, uio_t uio)
+{
+    int err = 0;
+
+    fuse_lck_mtx_lock(ftick->tk_mtx);
+    if (!fticket_answered(ftick)) {
+        fticket_set_answered(ftick);
+        if (uio != NULL && uio_resid(uio) > 0) {
+            err = fticket_pull(ftick, uio);
+        }
+    }
+    fuse_lck_mtx_unlock(ftick->tk_mtx);
+
+    return err;
+}
+
+/*
  * Because of the vagaries of how a filehandle can be used, we try not to
  * be too smart in here (we try to be smart elsewhere). It is required that
  * you come in here only if you really do not have the said filehandle--else
@@ -39,6 +64,19 @@ fuse_filehandle_get(vnode_t       vp,
     fuse_trace_printf("fuse_filehandle_get(vp=%p, fufh_type=%d, mode=%x)\n",
                       vp, fufh_type, mode);
 
+    /*
+     * KrakenFS (build 12): normalize directory opens to FUFH_RDONLY before
+     * indexing fvdat->fufh[] and translating oflags (previously fufh and
+     * oflags were computed from the unnormalized fufh_type).
+     */
+    if (vnode_isdir(vp)) {
+        op = FUSE_OPENDIR;
+        if (fufh_type != FUFH_RDONLY) {
+            IOLog("krakenfs: non-rdonly fufh requested for directory\n");
+            fufh_type = FUFH_RDONLY;
+        }
+    }
+
     fufh = &(fvdat->fufh[fufh_type]);
 
     if (FUFH_IS_VALID(fufh)) {
@@ -53,14 +91,6 @@ fuse_filehandle_get(vnode_t       vp,
      */
     (void)mode;
     oflags = fuse_filehandle_xlate_to_oflags(fufh_type);
-
-    if (vnode_isdir(vp)) {
-        op = FUSE_OPENDIR;
-        if (fufh_type != FUFH_RDONLY) {
-            IOLog("krakenfs: non-rdonly fufh requested for directory\n");
-            fufh_type = FUFH_RDONLY;
-        }
-    }
 
     if (vnode_islnk(vp) && (mode & O_SYMLINK)) {
         oflags |= O_SYMLINK;
@@ -86,7 +116,7 @@ fuse_filehandle_get(vnode_t       vp,
             /*
              * See comment in fuse_vnop_reclaim().
              */
-            cache_purge(vp);
+            fuse_vncache_purge(vp);
         }
 #if M_OSXFUSE_ENABLE_UNSUPPORTED
         IOLog("krakenfs: filehandle_get: failed for %s "
@@ -108,17 +138,51 @@ fuse_filehandle_get(vnode_t       vp,
         }
         return err;
     }
-    FUSE_OSAddAtomic(1, (SInt32 *)&fuse_fh_current);
 
     fuse_abi_data_init(&foo, DATOI(data), fdi.answ);
-
-    fufh->fh_id = fuse_open_out_get_fh(&foo);
-    fufh->open_count = 1;
-    fufh->open_flags = oflags;
-    fufh->fuse_open_flags = fuse_open_out_get_open_flags(&foo);
-    fufh->aux_count = 0;
+    uint64_t new_fh_id = fuse_open_out_get_fh(&foo);
+    uint32_t new_open_flags = fuse_open_out_get_open_flags(&foo);
 
     fuse_ticket_release(fdi.tick);
+
+    /*
+     * KrakenFS (build 12): biglock was dropped across fdisp_wait_answ().
+     * In callers that do not hold an exclusive nodelock (concurrent
+     * VNOP_STRATEGY or shared-locked VNOP_READDIR), another thread may have
+     * raced and installed a valid handle in this exact slot meanwhile. Reuse
+     * the existing handle (incrementing its open_count) and release our
+     * redundant fh_id instead of overwriting and leaking the winner.
+     */
+    if (FUFH_IS_VALID(fufh)) {
+        FUFH_USE_INC(fufh);
+        FUSE_OSAddAtomic(1, (SInt32 *)&fuse_fh_reuse_count);
+
+        if (!fuse_isdeadfs_mp(vnode_mount(vp))) {
+            struct fuse_dispatcher rfdi;
+            struct fuse_abi_data   rfri;
+            int rel_op = vnode_isdir(vp) ? FUSE_RELEASEDIR : FUSE_RELEASE;
+
+            fdisp_init_abi(&rfdi, fuse_release_in, data);
+            fdisp_make_vp(&rfdi, rel_op, vp, context);
+            fuse_abi_data_init(&rfri, DATOI(data), rfdi.indata);
+            fuse_release_in_set_fh(&rfri, new_fh_id);
+            fuse_release_in_set_flags(&rfri, (uint32_t)oflags);
+            fuse_insert_callback(rfdi.tick,
+                                 &fuse_filehandle_release_noop_callback);
+            fuse_insert_message(rfdi.tick);
+            fuse_ticket_release(rfdi.tick);
+        }
+
+        return 0;
+    }
+
+    FUSE_OSAddAtomic(1, (SInt32 *)&fuse_fh_current);
+
+    fufh->fh_id = new_fh_id;
+    fufh->open_count = 1;
+    fufh->open_flags = oflags;
+    fufh->fuse_open_flags = new_open_flags;
+    fufh->aux_count = 0;
 
     return 0;
 }
@@ -199,6 +263,7 @@ fuse_filehandle_put(vnode_t vp, vfs_context_t context, fufh_type_t fufh_type,
         cached = (fdi.iosize == fuse_attr_out_sizeof(DATOI(data)) &&
                   fuse_attr_reply(vp, fdi.answ, agen, false));
     } else {
+        fuse_insert_callback(fdi.tick, &fuse_filehandle_release_noop_callback);
         fuse_insert_message(fdi.tick);
     }
 

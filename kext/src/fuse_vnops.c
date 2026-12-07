@@ -33,23 +33,49 @@
     };
 */
 /*
- * KrakenFS (build 8): a node this kext has just created -- CREATE with O_EXCL,
- * MKNOD, MKDIR, SYMLINK: each fails with EEXIST rather than return an existing
- * node -- has no extended attributes: the store makes a fresh inode (inode
- * numbers are never reused) without any. Start its com.apple.provenance cache
- * as "absent" instead of "unknown": the kernel reads that attribute right
- * after every creation (one FUSE_GETXATTR per new file, directory or symlink);
- * later changes go through set/removexattr, which keep the cache current.
+ * KrakenFS (build 12): map hot macOS xattrs (99%+ ENOATTR) to a bit in
+ * fvdat->absent_xattrs. Fast prefix + 1-byte switch avoids repeated strcmp.
+ * Note: brand-new nodes (CREATE+O_EXCL, MKDIR, MKNOD, SYMLINK) initialize
+ * prov_state = 1 and absent_xattrs = KFS_XATTR_ALL_HOT inside fuse_vget_i()
+ * before fuse_vncache_enter() drops biglock (see fuse_node.c).
  */
-static inline void
-fuse_prov_new_node(vnode_t vp)
+static inline uint16_t
+kfs_hot_xattr_bit(const char *name)
 {
-    struct fuse_vnode_data *fvdat = VTOFUD(vp);
-
-    if (fvdat != NULL) {
-        fvdat->prov_gen++;
-        fvdat->prov_state = 1;
+    if (strncmp(name, "com.apple.", 10) != 0) {
+        return 0;
     }
+    const char *sub = name + 10;
+    switch (sub[0]) {
+        case 'm':
+            if (strcmp(sub, "macl") == 0) {
+                return KFS_XATTR_BIT_MACL;
+            }
+            break;
+        case 'F':
+            if (strcmp(sub, "FinderInfo") == 0) {
+                return KFS_XATTR_BIT_FINDERINFO;
+            }
+            break;
+        case 'q':
+            if (strcmp(sub, "quarantine") == 0) {
+                return KFS_XATTR_BIT_QUARANTINE;
+            }
+            break;
+        case 'R':
+            if (strcmp(sub, "ResourceFork") == 0) {
+                return KFS_XATTR_BIT_RESOURCEFORK;
+            }
+            break;
+        case 'd':
+            if (strcmp(sub, "decmpfs") == 0) {
+                return KFS_XATTR_BIT_DECMPFS;
+            }
+            break;
+        default:
+            break;
+    }
+    return 0;
 }
 
 FUSE_VNOP_EXPORT
@@ -588,7 +614,13 @@ fuse_vnop_create(struct vnop_create_args *ap)
         flags |= O_EXCL;
     }
 
-    if (cnp->cn_nameptr && cnp->cn_namelen > 2
+    /*
+     * KrakenFS (build 12): only strip O_EXCL for Apple Double "._*" files when
+     * native_xattr is NOT enabled (on native_xattr mounts the kernel does not
+     * fall back to "._*" sidecars, so O_CREAT|O_EXCL must keep POSIX semantics).
+     */
+    if (!fuse_isnative_xattr_mp(mp)
+        && cnp->cn_nameptr && cnp->cn_namelen > 2
         && cnp->cn_nameptr[0] == '.' && cnp->cn_nameptr[1] == '_') {
         /*
          * Note: The kernel's fallback mechanism for managing extended
@@ -663,22 +695,35 @@ bringup:
         goto undo;
     }
 
-    err = fuse_vget_i(vpp, (gone_good_old) ? 0 : FN_CREATING, &feo, cnp, dvp,
-                      mp, context);
+    {
+        uint32_t vget_flags = (gone_good_old) ? 0 : FN_CREATING;
+        if (gone_good_old || (flags & O_EXCL)) {
+            vget_flags |= FN_KFS_NEWNODE;
+        }
+        err = fuse_vget_i(vpp, vget_flags, &feo, cnp, dvp, mp, context);
+    }
     if (err) {
         if (gone_good_old) {
             fuse_internal_forget_send(mp, context, fuse_entry_out_get_nodeid(&feo), 1, fdip);
         } else {
             struct fuse_abi_data foo;
             struct fuse_abi_data fri;
+            uint64_t fh;
+            uint64_t nodeid;
 
             fuse_abi_data_init(&foo, DATOI(data), next);
+            /*
+             * KrakenFS: extract fh and nodeid before fdisp_make() refreshes
+             * and reallocates/zeroes the ticket's answer fiov.
+             */
+            fh = fuse_open_out_get_fh(&foo);
+            nodeid = fuse_entry_out_get_nodeid(&feo);
 
             fdip->iosize = fuse_release_in_sizeof(DATOI(data));
-            fdisp_make(fdip, FUSE_RELEASE, mp, fuse_entry_out_get_nodeid(&feo), context);
+            fdisp_make(fdip, FUSE_RELEASE, mp, nodeid, context);
             fuse_abi_data_init(&fri, DATOI(data), fdip->indata);
 
-            fuse_release_in_set_fh(&fri, fuse_open_out_get_fh(&foo));
+            fuse_release_in_set_fh(&fri, fh);
             fuse_release_in_set_flags(&fri, OFLAGS(mode));
 
             fuse_insert_callback(fdip->tick, fuse_internal_forget_callback);
@@ -701,7 +746,8 @@ bringup:
         fuse_abi_data_init(&foo, DATOI(data), next);
 
         fufh->fh_id = fuse_open_out_get_fh(&foo);
-        fufh->open_flags = fuse_open_out_get_open_flags(&foo);
+        fufh->open_flags = flags;
+        fufh->fuse_open_flags = fuse_open_out_get_open_flags(&foo);
 
         /*
          * We're stashing this to be picked up by open. Meanwhile, we set
@@ -723,9 +769,6 @@ bringup:
     fuse_vncache_purge_negatives(dvp);
     fuse_negcache_created(data, parent_nodeid, cnp->cn_nameptr,
                           (size_t)cnp->cn_namelen);
-    if (gone_good_old || (flags & O_EXCL)) {
-        fuse_prov_new_node(*vpp); /* a new node (see fuse_prov_new_node) */
-    }
 
     fuse_ticket_release(fdip->tick);
 
@@ -948,6 +991,7 @@ fuse_vnop_getattr(struct vnop_getattr_args *ap)
     int err = 0;
     int dataflags;
     uint64_t agen;
+    bool own_context = false;
 
     data = fuse_get_mpdata(vnode_mount(vp));
 
@@ -955,10 +999,13 @@ fuse_vnop_getattr(struct vnop_getattr_args *ap)
 
     /*
      * Note: Third party kernel extensions might call us with a NULL context.
-     * As a workaround we fall back to the current thread's context. Do not
-     * forget to release context after we are done with it.
+     * KrakenFS (build 12): only allocate a fallback context when ap->a_context
+     * is NULL instead of allocating/freeing on every single getattr.
      */
-    context = vfs_context_create(NULL);
+    if (context == NULL) {
+        context = vfs_context_create(NULL);
+        own_context = true;
+    }
 
     if (fuse_isdeadfs(vp)) {
         if (vnode_isvroot(vp)) {
@@ -1088,44 +1135,90 @@ fuse_vnop_getattr(struct vnop_getattr_args *ap)
         goto out;
     }
 
-    cache_attrs(vp, fuse_attr_out, &fao);
-    /*
-     * KrakenFS (build 11): the answer shows the node as of some moment after
-     * the request was sent; if a change completed since, it may predate it:
-     * return it to this caller, but do not keep using it.
-     */
-    fvdat->attr_fill_gen = agen;
+    enum vtype reply_vtype = IFTOVT(fuse_attr_get_mode(&fa));
 
-    fvdat->c_flag &= ~C_XTIMES_VALID;
+    if (fuse_attr_gen_get(fvdat) == agen) {
+        cache_attrs(vp, fuse_attr_out, &fao);
+        /*
+         * KrakenFS (build 11): the answer shows the node as of some moment
+         * after the request was sent; if no change completed since, cache it
+         * under this generation.
+         */
+        fvdat->attr_fill_gen = agen;
 
-    fuse_internal_attr_loadvap(vp, vap, context);
+        fvdat->c_flag &= ~C_XTIMES_VALID;
+
+        fuse_internal_attr_loadvap(vp, vap, context);
 
 #if M_OSXFUSE_EXPERIMENTAL_JUNK
-    if (vap != VTOVA(vp)) {
-        memcpy(vap, VTOVA(vp), sizeof(*vap));
-    }
+        if (vap != VTOVA(vp)) {
+            memcpy(vap, VTOVA(vp), sizeof(*vap));
+        }
 #endif
 
-    /* ATTR_FUDGE_CASE */
-    if (vnode_isreg(vp) && fuse_isnoubc(vp)) {
-        /*
-         * This is for those cases when the file size changed without us
-         * knowing, and we want to catch up.
-         *
-         * For the sake of sanity, we don't want to do it with UBC.
-         * We also don't want to do it when we have asynchronous writes
-         * enabled because we might have pending writes on *our* side.
-         * We're not researching distributed file systems here!
-         */
+        /* ATTR_FUDGE_CASE */
+        if (vnode_isreg(vp) && fuse_isnoubc(vp)) {
+            /*
+             * This is for those cases when the file size changed without us
+             * knowing, and we want to catch up.
+             *
+             * For the sake of sanity, we don't want to do it with UBC.
+             * We also don't want to do it when we have asynchronous writes
+             * enabled because we might have pending writes on *our* side.
+             * We're not researching distributed file systems here!
+             */
 
-        off_t new_filesize = fuse_attr_get_size(&fa);
-        fvdat->filesize = new_filesize;
+            off_t new_filesize = fuse_attr_get_size(&fa);
+            fvdat->filesize = new_filesize;
+        }
+    } else if (vap != VTOVA(vp)) {
+        /*
+         * KrakenFS (build 12): a concurrent change (e.g. lock-free async
+         * write-behind completion) bumped attr_gen while FUSE_GETATTR was in
+         * flight. Return this reply to the caller's vap without overwriting
+         * VTOVA(vp), fvdat->modify_time, or fvdat->filesize with stale values.
+         */
+        struct vnode_attr tmp_va;
+        mount_t mp = vnode_mount(vp);
+
+        fuse_internal_attr_fat2vat(vp, &fa, &tmp_va);
+        VATTR_RETURN(vap, va_fsid, tmp_va.va_fsid);
+        VATTR_RETURN(vap, va_fileid, tmp_va.va_fileid);
+        VATTR_RETURN(vap, va_linkid, tmp_va.va_linkid);
+        VATTR_RETURN(vap, va_gen,
+            (typeof(vap->va_gen))fvdat->generation); /* XXX: truncation */
+        if (!vnode_isvroot(vp)) {
+            VATTR_RETURN(vap, va_parentid, fvdat->parent_nodeid);
+        }
+        VATTR_RETURN(vap, va_data_size, tmp_va.va_data_size);
+        if (fuse_issparse_mp(mp)) {
+            VATTR_RETURN(vap, va_data_alloc, tmp_va.va_data_alloc);
+        }
+        VATTR_RETURN(vap, va_mode, tmp_va.va_mode);
+        VATTR_RETURN(vap, va_nlink, tmp_va.va_nlink);
+        VATTR_RETURN(vap, va_uid, tmp_va.va_uid);
+        VATTR_RETURN(vap, va_gid, tmp_va.va_gid);
+        VATTR_RETURN(vap, va_rdev, tmp_va.va_rdev);
+        VATTR_RETURN(vap, va_type, tmp_va.va_type);
+        VATTR_RETURN(vap, va_iosize, tmp_va.va_iosize);
+        VATTR_RETURN(vap, va_flags, tmp_va.va_flags);
+        VATTR_RETURN(vap, va_access_time, tmp_va.va_access_time);
+        VATTR_RETURN(vap, va_change_time, tmp_va.va_change_time);
+        VATTR_RETURN(vap, va_modify_time, tmp_va.va_modify_time);
+        if (tmp_va.va_create_time.tv_sec != (int64_t)-1) {
+            VATTR_RETURN(vap, va_create_time, tmp_va.va_create_time);
+        }
+        if (VATTR_IS_ACTIVE(vap, va_backup_time) ||
+            (VATTR_IS_ACTIVE(vap, va_create_time) &&
+             !VATTR_IS_SUPPORTED(vap, va_create_time))) {
+            (void)fuse_internal_loadxtimes(vp, vap, context);
+        }
     }
 
     fuse_ticket_release(fdi.tick);
 
-    if (vnode_vtype(vp) != vap->va_type) {
-        if ((vnode_vtype(vp) == VNON) && (vap->va_type != VNON)) {
+    if (vnode_vtype(vp) != reply_vtype) {
+        if ((vnode_vtype(vp) == VNON) && (reply_vtype != VNON)) {
             /*
              * We should be doing the following:
              *
@@ -1162,7 +1255,9 @@ fake:
     VATTR_RETURN(vap, va_mode, S_IRWXU);
 
 out:
-    vfs_context_rele(context);
+    if (own_context) {
+        vfs_context_rele(context);
+    }
     return err;
 }
 
@@ -1235,11 +1330,14 @@ fuse_vnop_getxattr(struct vnop_getxattr_args *ap)
 
     namelen = strlen(name);
 
-    /* KrakenFS: com.apple.provenance from the per-vnode cache (see fuse_vnode_data). */
+    /* KrakenFS: com.apple.provenance and hot macOS xattrs from per-vnode cache. */
     struct fuse_vnode_data *fvdat = VTOFUD(vp);
     bool prov = (strcmp(name, KFS_PROVENANCE_XATTR) == 0);
+    uint16_t hot_bit = prov ? 0 : kfs_hot_xattr_bit(name);
     off_t uoff = uio ? uio_offset(uio) : 0;
     UInt32 prov_gen = fvdat->prov_gen;
+    uint32_t xattr_gen = fvdat->xattr_gen;
+
     if (prov && fvdat->prov_state != 0 && uoff == 0) {
         if (fvdat->prov_state == 1) {
             return ENOATTR;
@@ -1253,7 +1351,36 @@ fuse_vnop_getxattr(struct vnop_getxattr_args *ap)
         if ((user_ssize_t)fvdat->prov_len > uio_resid(uio)) {
             return ERANGE;
         }
-        return uiomove(fvdat->prov_val, (int)fvdat->prov_len, uio);
+        /*
+         * KrakenFS (build 12): copy cached bytes onto stack and drop biglock
+         * around uiomove() so a page fault into an mmap on this mount cannot
+         * panic on max-locked recursive biglock.
+         */
+        size_t prov_len = fvdat->prov_len;
+        if (prov_len <= sizeof(fvdat->prov_val)) {
+            char prov_buf[sizeof(fvdat->prov_val)];
+            memcpy(prov_buf, fvdat->prov_val, prov_len);
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+            fuse_biglock_unlock(data->biglock);
+#endif
+            err = uiomove(prov_buf, (int)prov_len, uio);
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+            fuse_biglock_lock(data->biglock);
+#endif
+            return err;
+        }
+    }
+
+    if (hot_bit != 0 && (fvdat->absent_xattrs & hot_bit) &&
+        !fuse_isnoattrcache(vp) && uoff == 0) {
+        struct timespec uptsp;
+        nanouptime(&uptsp);
+        if (fuse_timespec_cmp(&uptsp, &fvdat->xattr_valid, <=) &&
+            (fuse_timespec_cmp(&uptsp, &fvdat->attr_valid, <=) ||
+             fuse_timespec_cmp(&uptsp, &fvdat->attr_valid_id, <=))) {
+            FUSE_OSAddAtomic(1, (SInt32 *)&fuse_xattr_neg_hits);
+            return ENOATTR;
+        }
     }
 
     fdata_wait_init(data);
@@ -1283,8 +1410,35 @@ fuse_vnop_getxattr(struct vnop_getxattr_args *ap)
             fuse_clear_implemented(data, FSESS_NOIMPLBIT(GETXATTR));
             return ENOTSUP;
         }
-        if (prov && err == ENOATTR && fvdat->prov_gen == prov_gen) {
-            fvdat->prov_state = 1;
+        if (err == ENOATTR && uoff == 0) {
+            if (prov && fvdat->prov_gen == prov_gen) {
+                fvdat->prov_state = 1;
+            } else if (hot_bit != 0 && !fuse_isnoattrcache(vp) &&
+                       fvdat->xattr_gen == xattr_gen) {
+                struct timespec now, dl = { 0, 0 };
+                bool has_dl = false;
+
+                nanouptime(&now);
+                if (fuse_timespec_cmp(&now, &fvdat->attr_valid, <=)) {
+                    dl = fvdat->attr_valid;
+                    has_dl = true;
+                } else if (fuse_timespec_cmp(&now, &fvdat->attr_valid_id, <=)) {
+                    dl = fvdat->attr_valid_id;
+                    has_dl = true;
+                }
+                if (has_dl) {
+                    if (fvdat->absent_xattrs == 0 ||
+                        fuse_timespec_cmp(&now, &fvdat->xattr_valid, >)) {
+                        fvdat->absent_xattrs = hot_bit;
+                        fvdat->xattr_valid = dl;
+                    } else {
+                        fvdat->absent_xattrs |= hot_bit;
+                        if (fuse_timespec_cmp(&dl, &fvdat->xattr_valid, <)) {
+                            fvdat->xattr_valid = dl;
+                        }
+                    }
+                }
+            }
         }
         return err;
     }
@@ -1304,7 +1458,13 @@ fuse_vnop_getxattr(struct vnop_getxattr_args *ap)
         if ((user_ssize_t)fdi.iosize > uio_resid(uio)) {
             err = ERANGE;
         } else {
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+            fuse_biglock_unlock(data->biglock);
+#endif
             err = uiomove((char *)fdi.answ, (int)fdi.iosize, uio);
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+            fuse_biglock_lock(data->biglock);
+#endif
         }
     } else {
         struct fuse_abi_data fgxo;
@@ -1398,7 +1558,13 @@ fuse_vnop_ioctl(struct vnop_ioctl_args *ap)
 
     if (cmd == FSCTLSETACLSTATE) {
         int state;
+        kauth_cred_t cred = vfs_context_ucred(context);
 
+        if (cred == NULL ||
+            (kauth_cred_getuid(cred) != 0 &&
+             kauth_cred_getuid(cred) != kauth_cred_getuid(data->daemoncred))) {
+            return EPERM;
+        }
         if (ap->a_data == NULL) {
             return EINVAL;
         }
@@ -1416,6 +1582,13 @@ fuse_vnop_ioctl(struct vnop_ioctl_args *ap)
          * root of the file system.
          */
         struct fuse_avfi_ioctl * avfi;
+        kauth_cred_t cred = vfs_context_ucred(context);
+
+        if (cred == NULL ||
+            (kauth_cred_getuid(cred) != 0 &&
+             kauth_cred_getuid(cred) != kauth_cred_getuid(data->daemoncred))) {
+            return EPERM;
+        }
 
         if (!vnode_isvroot(vp)) {
             return EINVAL;
@@ -1529,7 +1702,18 @@ fuse_vnop_ioctl(struct vnop_ioctl_args *ap)
 
     fuse_abi_data_init(&fioo, DATOI(data), fdi.answ);
     next = (char *)fdi.answ + fuse_ioctl_out_sizeof(DATOI(data));
-    err = -fuse_ioctl_out_get_result(&fioo);
+    {
+        /*
+         * KrakenFS: guard against positive result (would negate to a negative
+         * internal errno) and INT32_MIN (signed negation overflow).
+         */
+        int32_t res = fuse_ioctl_out_get_result(&fioo);
+        if (res > 0 || res == INT32_MIN) {
+            err = EIO;
+        } else {
+            err = -res;
+        }
+    }
 
     if (!err && (ap->a_command & IOC_OUT)) {
         /*
@@ -1789,7 +1973,13 @@ fuse_vnop_listxattr(struct vnop_listxattr_args *ap)
         if ((user_ssize_t)fdi.iosize > uio_resid(uio)) {
             err = ERANGE;
         } else {
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+            fuse_biglock_unlock(data->biglock);
+#endif
             err = uiomove((char *)fdi.answ, (int)fdi.iosize, uio);
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+            fuse_biglock_lock(data->biglock);
+#endif
         }
     } else {
         fuse_abi_data_init(&fgxo, DATOI(data), fdi.answ);
@@ -1833,7 +2023,6 @@ fuse_vnop_lookup(struct vnop_lookup_args *ap)
     int err                   = 0;
     int lookup_err            = 0;
     vnode_t vp                = NULL;
-    vnode_t pdp               = (vnode_t)NULL;
 
     struct fuse_dispatcher fdi;
     enum   fuse_opcode     op;
@@ -1883,10 +2072,24 @@ fuse_vnop_lookup(struct vnop_lookup_args *ap)
     data = fuse_get_mpdata(mp);
 
     if (isdotdot) {
-        pdp = VTOFUD(dvp)->parentvp;
-        nodeid = VTOI(pdp);
-        fdisp_init_abi(&fdi, fuse_getattr_in, data);
-        op = FUSE_GETATTR;
+        /*
+         * KrakenFS (build 12): never dereference the unreferenced
+         * VTOFUD(dvp)->parentvp pointer before or after fdisp_wait_answ().
+         * Use dvp's own parent_nodeid (or FUSE_LOOKUP("..") if dvp has none).
+         */
+        if (vnode_isvroot(dvp)) {
+            nodeid = VTOI(dvp);
+            fdisp_init_abi(&fdi, fuse_getattr_in, data);
+            op = FUSE_GETATTR;
+        } else if (VTOFUD(dvp)->parent_nodeid != 0) {
+            nodeid = VTOFUD(dvp)->parent_nodeid;
+            fdisp_init_abi(&fdi, fuse_getattr_in, data);
+            op = FUSE_GETATTR;
+        } else {
+            nodeid = VTOI(dvp);
+            fdisp_init(&fdi, cnp->cn_namelen + 1);
+            op = FUSE_LOOKUP;
+        }
         goto calldaemon;
     } else if (isdot) {
         nodeid = VTOI(dvp);
@@ -2004,7 +2207,7 @@ calldaemon:
 
             fuse_ticket_release(fdi.tick);
             fdi.tick = NULL;
-        } else if (nodeid == FUSE_ROOT_ID) {
+        } else if (nodeid == FUSE_ROOT_ID && !isdotdot) {
             lookup_err = EINVAL;
 
             fuse_ticket_release(fdi.tick);
@@ -2087,6 +2290,10 @@ calldaemon:
                 err = EISDIR;
                 goto out;
             }
+            if (isdotdot) {
+                err = EINVAL;
+                goto out;
+            }
 
             if ((err = fuse_vget_i(&vp, 0 /* flags */, &feo, cnp, dvp, mp,
                                    context))) {
@@ -2099,9 +2306,91 @@ calldaemon:
         }
 
         if (isdotdot) {
-            err = vnode_get(pdp);
-            if (err == 0) {
-                *vpp = pdp;
+            if (vnode_isvroot(dvp)) {
+                err = vnode_get(dvp);
+                if (err == 0) {
+                    *vpp = dvp;
+                }
+            } else if (op == FUSE_LOOKUP) {
+                if (nodeid == FUSE_ROOT_ID) {
+                    err = fuse_vfsop_root(mp, &vp, context);
+                } else {
+                    err = FSNodeGetOrCreateFileVNodeByID(&vp, 0, &feo, mp,
+                                                         NULLVP, context, NULL);
+                }
+                if (err == 0) {
+                    VTOFUD(vp)->nlookup++;
+                    VTOFUD(dvp)->parentvp = vp;
+                    VTOFUD(dvp)->parent_nodeid = nodeid;
+                    *vpp = vp;
+                }
+            } else if (nodeid == FUSE_ROOT_ID) {
+                /*
+                 * KrakenFS (build 12): acquire the root vnode cleanly via
+                 * fuse_vfsop_root() rather than touching data->rootvp without
+                 * a vnode_ref().
+                 */
+                err = fuse_vfsop_root(mp, &vp, context);
+                if (err == 0) {
+                    VTOFUD(dvp)->parentvp = vp;
+                    *vpp = vp;
+                }
+            } else {
+                /*
+                 * KrakenFS (build 12): safely acquire the parent vnode via the
+                 * hash table (skipping revoked vnodes, using vnode_getwithvid
+                 * under gHashMutex). If the parent vnode was recycled or
+                 * revoked meanwhile, resolve ".." via FUSE_LOOKUP("..") and
+                 * propagate any error without fabricating generation = 0.
+                 */
+                HNodeRef phn = NULL;
+                vp = NULLVP;
+                err = HNodeLookupRealQuickIfExists(data->fdev, nodeid, 0,
+                                                   &phn, &vp);
+                if (err != 0) {
+                    struct fuse_dispatcher fdi2;
+                    int err2;
+
+                    fdisp_init(&fdi2, 3);
+                    fdisp_make(&fdi2, FUSE_LOOKUP, mp, VTOI(dvp), context);
+                    memcpy(fdi2.indata, "..", 3);
+                    err2 = fdisp_wait_answ(&fdi2);
+                    if (err2 != 0) {
+                        err = err2;
+                    } else {
+                        struct fuse_abi_data feo2;
+                        uint64_t nid2;
+
+                        fuse_abi_data_init(&feo2, DATOI(data), fdi2.answ);
+                        nid2 = fuse_entry_out_get_nodeid(&feo2);
+                        if (nid2 == 0) {
+                            err = ENOENT;
+                        } else if (nid2 == FUSE_ROOT_ID) {
+                            err = fuse_vfsop_root(mp, &vp, context);
+                            if (err == 0) {
+                                VTOFUD(vp)->nlookup++;
+                                VTOFUD(dvp)->parent_nodeid = FUSE_ROOT_ID;
+                            }
+                        } else {
+                            err = FSNodeGetOrCreateFileVNodeByID(&vp, 0,
+                                                                 &feo2, mp,
+                                                                 NULLVP,
+                                                                 context, NULL);
+                            if (err == 0) {
+                                VTOFUD(vp)->nlookup++;
+                                VTOFUD(dvp)->parent_nodeid = nid2;
+                            } else {
+                                fuse_internal_forget_send(mp, context,
+                                                          nid2, 1, &fdi2);
+                            }
+                        }
+                        fuse_ticket_release(fdi2.tick);
+                    }
+                }
+                if (err == 0) {
+                    VTOFUD(dvp)->parentvp = vp;
+                    *vpp = vp;
+                }
             }
         } else if (isdot) { /* nodeid == VTOI(dvp) */
             err = vnode_get(dvp);
@@ -2231,10 +2520,9 @@ fuse_vnop_mkdir(struct vnop_mkdir_args *ap)
     if (err == 0) {
         /*
          * dvp's attributes: see fuse_internal_newentry_core (build 8/11), which
-         * also marked the new directory complete (build 11) before it became
-         * reachable.
+         * also marked the new directory complete (build 11) and initialized its
+         * empty xattr/provenance cache (build 12) before it became reachable.
          */
-        fuse_prov_new_node(*vpp);
         FUSE_KNOTE(dvp, NOTE_WRITE | NOTE_LINK);
     }
 
@@ -2289,8 +2577,7 @@ fuse_vnop_mknod(struct vnop_mknod_args *ap)
                                  vap->va_type, context);
 
     if (err == 0) {
-        /* dvp's attributes: see fuse_internal_newentry_core (build 8/11). */
-        fuse_prov_new_node(*vpp);
+        /* dvp's attributes & new node xattr cache: see fuse_internal_newentry_core (build 8/11/12). */
         FUSE_KNOTE(dvp, NOTE_WRITE);
     }
 
@@ -2636,6 +2923,7 @@ fuse_vnop_open(struct vnop_open_args *ap)
                 fufh_rw = &(fvdat->fufh[FUFH_RDWR]);
 
                 fufh->open_flags = fufh_rw->open_flags;
+                fufh->fuse_open_flags = fufh_rw->fuse_open_flags;
                 fufh->fh_id = fufh_rw->fh_id;
 
                 /* Note that fufh_rw can be the same as fufh! Order is key. */
@@ -2735,7 +3023,7 @@ fuse_vnop_open(struct vnop_open_args *ap)
               fufh_type, error);
         if (error == ENOENT) {
             /* XXX: We could post a FUSE_VNODE_EVENT_DELETE here. */
-            cache_purge(vp);
+            fuse_vncache_purge(vp);
         }
         return error;
     }
@@ -2752,8 +3040,9 @@ ok:
          * direct_io for a vnode implies:
          * - no ubc for the vnode
          * - no readahead for the vnode
-         * - nosyncwrites disabled FOR THE ENTIRE MOUNT
          * - no vncache for the vnode (handled in lookup)
+         * KrakenFS (build 12): do NOT disable nosyncwrites mount-wide for a
+         * single direct-I/O file; per-vnode FN_DIRECT_IO already handles it.
          */
 #if M_OSXFUSE_ENABLE_BIG_LOCK
         fuse_biglock_unlock(data->biglock);
@@ -2766,7 +3055,6 @@ ok:
 #endif
         vnode_setnocache(vp);
         vnode_setnoreadahead(vp);
-        fuse_clearnosyncwrites_mp(vnode_mount(vp));
         fvdat->flag |= FN_DIRECT_IO;
         goto out;
 
@@ -3285,7 +3573,6 @@ fuse_vnop_readdir(struct vnop_readdir_args *ap)
     struct fuse_iov         cookediov;
 
     int err = 0;
-    int freefufh = 0;
 
     fuse_trace_printf_vnop();
 
@@ -3315,14 +3602,20 @@ fuse_vnop_readdir(struct vnop_readdir_args *ap)
 
     fufh = &(fvdat->fufh[FUFH_RDONLY]);
 
+    /*
+     * KrakenFS (build 12): pin the directory handle for the duration of
+     * fuse_internal_readdir() (FUFH_USE_INC on reuse, or +1 from
+     * fuse_filehandle_get()) so concurrent shared-locked readdir calls cannot
+     * release the handle underneath another in-flight FUSE_READDIR.
+     */
     if (!FUFH_IS_VALID(fufh)) {
         err = fuse_filehandle_get(vp, context, FUFH_RDONLY, 0 /* mode */);
         if (err) {
             IOLog("krakenfs: filehandle_get failed in readdir (err=%d)\n", err);
             return err;
         }
-        freefufh = 1;
     } else {
+        FUFH_USE_INC(fufh);
         FUSE_OSAddAtomic(1, (SInt32 *)&fuse_fh_reuse_count);
     }
 
@@ -3335,13 +3628,13 @@ fuse_vnop_readdir(struct vnop_readdir_args *ap)
 
     fiov_teardown(&cookediov);
 
-    if (freefufh) {
-        FUFH_USE_DEC(fufh);
+    FUFH_USE_DEC(fufh);
+    if (!FUFH_IS_VALID(fufh)) {
         (void)fuse_filehandle_put(vp, context, FUFH_RDONLY,
                                   FUSE_OP_FOREGROUNDED);
     }
 
-    fuse_invalidate_attr_times(vp); /* KrakenFS (build 8): atime only */
+    /* KrakenFS (build 12): do not invalidate attrs on read-only readdir (no atime update). */
 
     if (err != 0) {
         IOLog("krakenfs: fuse_vnop_readdir failed (err=%d)\n", err);
@@ -3389,10 +3682,16 @@ fuse_vnop_readlink(struct vnop_readlink_args *ap)
         return err;
     }
 
-    if (((char *)fdi.answ)[0] == '/' &&
-        fuse_get_mpdata(vnode_mount(vp))->dataflags & FSESS_JAIL_SYMLINKS) {
-            char *mpth = vfs_statfs(vnode_mount(vp))->f_mntonname;
-            err = uiomove(mpth, (int)strlen(mpth), uio);
+    if (fdi.iosize > 0 && ((char *)fdi.answ)[0] == '/' &&
+        (fuse_get_mpdata(vnode_mount(vp))->dataflags & FSESS_JAIL_SYMLINKS)) {
+        char *mpth = vfs_statfs(vnode_mount(vp))->f_mntonname;
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+        fuse_biglock_unlock(data->biglock);
+#endif
+        err = uiomove(mpth, (int)strlen(mpth), uio);
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+        fuse_biglock_lock(data->biglock);
+#endif
     }
 
     if (!err) {
@@ -3406,7 +3705,7 @@ fuse_vnop_readlink(struct vnop_readlink_args *ap)
     }
 
     fuse_ticket_release(fdi.tick);
-    fuse_invalidate_attr_times(vp); /* KrakenFS (build 8): atime only */
+    /* KrakenFS (build 12): do not invalidate attrs on read-only readlink (no atime update). */
 
     return err;
 }
@@ -3537,6 +3836,10 @@ fuse_vnop_reclaim(struct vnop_reclaim_args *ap)
 
     /* KrakenFS (build 11): a complete directory's table dies with its vnode. */
     fuse_dir_forget(vp);
+
+    /* KrakenFS (build 12): clear hot xattr negative cache on reclaim. */
+    fvdat->absent_xattrs = 0;
+    bzero(&fvdat->xattr_valid, sizeof(fvdat->xattr_valid));
 
     hn = HNodeFromVNode(vp);
     if (HNodeDetachVNode(hn, vp)) {
@@ -3669,11 +3972,15 @@ fuse_vnop_removexattr(struct vnop_removexattr_args *ap)
     memcpy((char *)fdi.indata, name, namelen);
     ((char *)fdi.indata)[namelen] = '\0';
 
-    /* KrakenFS: keep the com.apple.provenance cache current (see fuse_vnode_data). */
+    /* KrakenFS: keep the com.apple.provenance and hot xattr caches current. */
     bool prov = (strcmp(name, KFS_PROVENANCE_XATTR) == 0);
+    uint16_t hot_bit = prov ? 0 : kfs_hot_xattr_bit(name);
     if (prov) {
         VTOFUD(vp)->prov_gen++;
         VTOFUD(vp)->prov_state = 0;
+    } else if (hot_bit != 0) {
+        VTOFUD(vp)->xattr_gen++;
+        VTOFUD(vp)->absent_xattrs &= ~hot_bit;
     }
 
     agen = fuse_attr_gen_get(VTOFUD(vp)); /* KrakenFS (build 11) */
@@ -3872,16 +4179,22 @@ fuse_vnop_renamex(struct vnop_renamex_args *ap)
  * hands its dirty pages to the daemon (which clones what it has).
  */
 static int
-fuse_clone_flush_callback(vnode_t vp, __unused void *cargs)
+fuse_clone_flush_callback(vnode_t vp, void *cargs)
 {
+    int *errp = (int *)cargs;
+
     if (vnode_isreg(vp)) {
+        fuse_async_write_drain(vp);
         if (vnode_hasdirtyblks(vp)) {
-            (void)ubc_msync(vp, (off_t)0, ubc_getsize(vp), NULL,
-                            UBC_PUSHDIRTY | UBC_SYNC);
+            int ferr = ubc_msync(vp, (off_t)0, ubc_getsize(vp), NULL,
+                                 UBC_PUSHDIRTY | UBC_SYNC);
+            if (ferr && errp && *errp == 0) {
+                *errp = ferr;
+            }
         }
         fuse_async_write_drain(vp);
     }
-    return VNODE_RETURNED;
+    return (errp && *errp) ? VNODE_RETURNED_DONE : VNODE_RETURNED;
 }
 
 /*
@@ -3931,19 +4244,26 @@ fuse_vnop_clonefile(struct vnop_clonefile_args *ap)
 
     fdata_wait_init(data);
 
+    off_t fsize = (vtyp == VREG) ? (off_t)VTOFUD(fvp)->filesize : 0;
+    err = 0;
+
 #if M_OSXFUSE_ENABLE_BIG_LOCK
     fuse_biglock_unlock(data->biglock);
 #endif
     if (vtyp == VREG) {
-        (void)ubc_msync(fvp, (off_t)0, (off_t)VTOFUD(fvp)->filesize, NULL,
+        fuse_async_write_drain(fvp);
+        err = ubc_msync(fvp, (off_t)0, fsize, NULL,
                         UBC_PUSHDIRTY | UBC_SYNC);
         fuse_async_write_drain(fvp);
     } else if (vtyp == VDIR) {
-        vnode_iterate(mp, 0, fuse_clone_flush_callback, NULL);
+        vnode_iterate(mp, 0, fuse_clone_flush_callback, &err);
     }
 #if M_OSXFUSE_ENABLE_BIG_LOCK
     fuse_biglock_lock(data->biglock);
 #endif
+    if (err) {
+        return err;
+    }
 
     bzero(&fci, sizeof(fci));
     fci.oldnodeid = VTOI(fvp);
@@ -4230,6 +4550,12 @@ fuse_vnop_setattr(struct vnop_setattr_args *ap)
     if (!err) {
         if (sizechanged) {
             /*
+             * KrakenFS (build 12): update fvdat->filesize BEFORE
+             * fuse_attr_reply() so cache_attrs()/fuse_internal_attr_fat2vat()
+             * caches the new size rather than the stale pre-truncate size.
+             */
+            VTOFUD(vp)->filesize = newsize;
+            /*
              * KrakenFS (build 11): on a write-back (not synchronous) mount the
              * cached size is the kernel's own (fuse_internal_attr_fat2vat), so
              * the answer's other attributes can be kept -- on kfs_attr_reply
@@ -4395,17 +4721,23 @@ fuse_vnop_setxattr(struct vnop_setxattr_args *ap)
 #if M_OSXFUSE_ENABLE_BIG_LOCK
     fuse_biglock_lock(data->biglock);
 #endif
-    /* KrakenFS: keep the com.apple.provenance cache current (see fuse_vnode_data). */
+    if (err) {
+        fuse_ticket_release(fdi.tick);
+        return err;
+    }
+    /* KrakenFS: keep the com.apple.provenance and hot xattr caches current. */
     struct fuse_vnode_data *fvdat = VTOFUD(vp);
     bool prov = (strcmp(name, KFS_PROVENANCE_XATTR) == 0);
+    uint16_t hot_bit = prov ? 0 : kfs_hot_xattr_bit(name);
     if (prov) {
         fvdat->prov_gen++;
         fvdat->prov_state = 0;
+    } else if (hot_bit != 0) {
+        fvdat->xattr_gen++;
+        fvdat->absent_xattrs &= ~hot_bit;
     }
     agen = fuse_attr_gen_get(fvdat); /* KrakenFS (build 11) */
-    if (!err) {
-        err = fdisp_wait_answ(&fdi);
-    }
+    err = fdisp_wait_answ(&fdi);
 
     if (!err) {
         if (prov && saved_offset == 0 && attrsize <= sizeof(fvdat->prov_val)) {
@@ -4532,8 +4864,7 @@ fuse_vnop_symlink(struct vnop_symlink_args *ap)
     err = fuse_internal_newentry_core(dvp, vpp, cnp, VLNK, &fdi, context);
 
     if (err == 0) {
-        /* dvp's attributes: see fuse_internal_newentry_core (build 8/11). */
-        fuse_prov_new_node(*vpp);
+        /* dvp's attributes & new node xattr cache: see fuse_internal_newentry_core (build 8/11/12). */
         FUSE_KNOTE(dvp, NOTE_WRITE);
     }
 
@@ -4749,8 +5080,10 @@ fuse_vnop_write(struct vnop_write_args *ap)
         offset = fvdat->filesize;
     }
 
-    if (offset < 0) {
-        return EFBIG;
+    /* KrakenFS (build 12): guard against negative values and signed off_t overflow. */
+    if (offset < 0 || original_resid < 0 ||
+        (off_t)original_resid > INT64_MAX - offset) {
+        return EINVAL;
     }
 
 #if M_OSXFUSE_EXPERIMENTAL_JUNK
@@ -4815,37 +5148,6 @@ fuse_vnop_write(struct vnop_write_args *ap)
     fuse_biglock_lock(data->biglock);
 #endif
 
-    if (!error) {
-        if (uio_offset(uio) > original_size) {
-            /* Updating to new size. */
-            fvdat->filesize = uio_offset(uio);
-#if M_OSXFUSE_ENABLE_BIG_LOCK
-            fuse_biglock_unlock(data->biglock);
-#endif
-            ubc_setsize(vp, (off_t)fvdat->filesize);
-#if M_OSXFUSE_ENABLE_BIG_LOCK
-            fuse_biglock_lock(data->biglock);
-#endif
-            FUSE_KNOTE(vp, NOTE_WRITE | NOTE_EXTEND);
-        } else {
-            fvdat->filesize = original_size;
-            FUSE_KNOTE(vp, NOTE_WRITE);
-        }
-        fuse_invalidate_attr_times(vp); /* KrakenFS (build 8): size/times only */
-    }
-
-    /*
-     * If original_resid > uio_resid(uio), we could set an internal
-     * flag bit to "update" (e.g., dep->de_flag |= DE_UPDATE).
-     */
-
-    /*
-     * If the write failed and they want us to, truncate the file back
-     * to the size it was before the write was attempted.
-     */
-
-/* errexit: */
-
     if (error) {
         if (ioflag & IO_UNIT) {
             /*
@@ -4865,6 +5167,45 @@ fuse_vnop_write(struct vnop_write_args *ap)
         /*
          * e.g.: error = deupdat(dep, 1, context);
          */
+    }
+
+    if (!error) {
+        if (uio_offset(uio) > original_size) {
+            /* Updating to new size. */
+            fvdat->filesize = uio_offset(uio);
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+            fuse_biglock_unlock(data->biglock);
+#endif
+            ubc_setsize(vp, (off_t)fvdat->filesize);
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+            fuse_biglock_lock(data->biglock);
+#endif
+            FUSE_KNOTE(vp, NOTE_WRITE | NOTE_EXTEND);
+        } else {
+            fvdat->filesize = original_size;
+            if (filesize > original_size) {
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+                fuse_biglock_unlock(data->biglock);
+#endif
+                ubc_setsize(vp, (off_t)original_size);
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+                fuse_biglock_lock(data->biglock);
+#endif
+            }
+            FUSE_KNOTE(vp, NOTE_WRITE);
+        }
+        fuse_invalidate_attr_times(vp); /* KrakenFS (build 8): size/times only */
+    } else {
+        fvdat->filesize = original_size;
+        if (filesize > original_size) {
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+            fuse_biglock_unlock(data->biglock);
+#endif
+            ubc_setsize(vp, (off_t)original_size);
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+            fuse_biglock_lock(data->biglock);
+#endif
+        }
     }
 
     /*

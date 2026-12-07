@@ -37,7 +37,7 @@ final class SetupWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
     private let createButton = NSButton(title: "Create Disk", target: nil, action: nil)
     private var chooseButton: NSButton!
-    private var command: Command?
+    private var setupOp: SetupOperation?
     private(set) var running = false
     private var finished = false
     private let initialStore: String
@@ -224,7 +224,10 @@ final class SetupWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
 
     private func refreshNotes() {
         profileNote.stringValue = profile.explanation
-        if let problem = locationProblem() {
+        let locProb = locationProblem()
+        let nmProb = nameProblem()
+        let cliProb = cliProblem()
+        if let problem = locProb {
             locationNote.stringValue = problem
             locationNote.textColor = .systemRed
         } else if Paths.looksLikeStore(store) {
@@ -236,22 +239,24 @@ final class SetupWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             locationNote.stringValue = "Where the compressed data is kept."
             locationNote.textColor = .secondaryLabelColor
         }
-        if let n = nameProblem() {
+        if let n = nmProb {
             installNote.stringValue = n
             installNote.textColor = .systemRed
         } else {
             if mode == .create {
-                installNote.stringValue = "Keeps the disk's data in \(Paths.tildify(store)), shows the disk as “\(name)” (the folder ~/\(name)), and installs a LaunchAgent (com.kraken.disk) that serves and mounts it every time you log in. Kraken also opens at login to show statistics (you can turn that off in Preferences). Nothing else is changed; no administrator password is needed."
+                installNote.stringValue = "Keeps the disk's data in \(Paths.tildify(store)), shows the disk as “\(name)” (the folder ~/\(name)), and mounts it automatically when you log in (LaunchAgent com.kraken.disk; you can switch to before-login mounting in Preferences). Kraken also opens at login to show statistics. Nothing else is changed; no administrator password is needed."
+            } else if Disk.shared.isBootDaemon {
+                installNote.stringValue = "Updates Kraken Disk to serve “\(name)” from \(Paths.tildify(store)). Boot-time mounting (LaunchDaemon) is active, so changing the storage location will ask for an administrator password."
             } else {
-                installNote.stringValue = "Updates the disk's LaunchAgent to serve “\(name)” from \(Paths.tildify(store)). No administrator password is needed."
+                installNote.stringValue = "Updates Kraken Disk (LaunchAgent com.kraken.disk) to serve “\(name)” from \(Paths.tildify(store)). No administrator password is needed."
             }
             installNote.textColor = .secondaryLabelColor
         }
-        if let why = cliProblem() {
+        if let why = cliProb {
             installNote.stringValue = why
             installNote.textColor = .systemRed
         }
-        createButton.isEnabled = !running && !finished && locationProblem() == nil && nameProblem() == nil && cliProblem() == nil
+        createButton.isEnabled = !running && !finished && locProb == nil && nmProb == nil && cliProb == nil
     }
 
     private func cliProblem() -> String? {
@@ -304,9 +309,13 @@ final class SetupWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     // MARK: Running setup
 
     @objc private func cancelPressed() {
-        if running, let command {
-            command.cancel()
-            progressLabel.stringValue = "Cancelling…"
+        if running {
+            if let setupOp {
+                setupOp.cancel()
+                progressLabel.stringValue = "Cancelling…"
+            } else {
+                NSSound.beep()
+            }
         } else {
             win.close()
         }
@@ -326,23 +335,45 @@ final class SetupWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
                 message: "Kraken Disk will be served from \(Paths.tildify(store)). The files on the current disk stay in \(Paths.tildify(initialStore)); they are not moved or deleted, but they will no longer appear on the disk.",
                 actionTitle: "Change Location", destructive: false) { return }
             // Same location: rename (the path stays, links keep working, no restart) and/or a
-            // live profile change — no `disk setup`.
+            // live profile change — no `disk setup`. Chain rename after setProfile completes.
             if store == initialStore {
-                if profile != Disk.shared.effectiveProfile { Disk.shared.setProfile(profile) }
-                guard name != initialName else { win.close(); return }
+                let profileChanged = profile != Disk.shared.effectiveProfile
+                let nameChanged = name != initialName
+                guard profileChanged || nameChanged else { win.close(); return }
+                if !nameChanged {
+                    Disk.shared.setProfile(profile)
+                    win.close()
+                    return
+                }
                 running = true
+                for c: NSControl in [locationField, nameField, profilePopup, chooseButton] { c.isEnabled = false }
                 createButton.isEnabled = false
+                cancelButton.isEnabled = false
                 progressLabel.isHidden = false
-                progressLabel.stringValue = "Renaming…"
-                refit()
-                Disk.shared.rename(name) { [weak self] r in
+                progressLabel.textColor = .secondaryLabelColor
+                let newName = name
+                let doRename: @MainActor () -> Void = { [weak self] in
                     guard let self else { return }
-                    self.running = false
-                    if r.ok { self.win.close(); return }
-                    self.createButton.isEnabled = true
-                    self.progressLabel.textColor = .systemRed
-                    self.progressLabel.stringValue = "Not renamed: \(Fmt.clip(r.failureReason ?? "unknown error", 90))"
+                    self.progressLabel.stringValue = "Renaming…"
                     self.refit()
+                    Disk.shared.rename(newName) { [weak self] r in
+                        guard let self else { return }
+                        self.running = false
+                        if r.ok { self.win.close(); return }
+                        for c: NSControl in [self.locationField, self.nameField, self.profilePopup, self.chooseButton] { c.isEnabled = true }
+                        self.createButton.isEnabled = true
+                        self.cancelButton.isEnabled = true
+                        self.progressLabel.textColor = .systemRed
+                        self.progressLabel.stringValue = "Not renamed: \(Fmt.clip(r.failureReason ?? "unknown error", 90))"
+                        self.refit()
+                    }
+                }
+                if profileChanged {
+                    progressLabel.stringValue = "Applying profile…"
+                    refit()
+                    Disk.shared.setProfile(profile) { _ in doRename() }
+                } else {
+                    doRename()
                 }
                 return
             }
@@ -359,7 +390,7 @@ final class SetupWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         detailsText.string = ""
         refit()
 
-        command = Disk.shared.setup(store: store, name: name, profile: profile, onLine: { [weak self] line in
+        setupOp = Disk.shared.setup(store: store, name: name, profile: profile, onLine: { [weak self] line in
             guard let self else { return }
             let t = line.trimmingCharacters(in: .whitespaces)
             if !t.isEmpty { self.progressLabel.stringValue = t }
@@ -369,12 +400,14 @@ final class SetupWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         }, done: { [weak self] r in
             self?.setupFinished(r)
         })
+        cancelButton.isEnabled = (setupOp != nil)
     }
 
     private func setupFinished(_ r: CommandResult) {
-        command = nil
+        setupOp = nil
         guard r.ok else {
             running = false
+            cancelButton.isEnabled = true
             progress.stopAnimation(nil)
             progress.isHidden = true
             progressLabel.textColor = .systemRed
@@ -390,12 +423,14 @@ final class SetupWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             return
         }
 
+        cancelButton.isEnabled = false
         progressLabel.stringValue = "Mounting the disk…"
         let afterLogin: @MainActor () -> Void = { [weak self] in
             Disk.shared.waitUntilMounted(timeout: 60) { mounted in
                 guard let self else { return }
                 self.running = false
                 self.finished = true
+                self.cancelButton.isEnabled = true
                 self.progress.stopAnimation(nil)
                 self.progress.isHidden = true
                 if mounted {
@@ -417,6 +452,7 @@ final class SetupWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         }
     }
 
+    #if DEBUG
     /// Test hooks only: fill the fields as a user would.
     static func testFill(location: String?, name: String?, profile: DiskProfile?) {
         guard let c = current else { return }
@@ -425,6 +461,7 @@ final class SetupWindow: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         if let profile, let i = DiskProfile.allCases.firstIndex(of: profile) { c.profilePopup.selectItem(at: i) }
         c.refreshNotes()
     }
+    #endif
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         if running {

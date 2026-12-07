@@ -18,6 +18,7 @@
 
 import AppKit
 
+#if DEBUG
 @MainActor
 enum TestHooks {
     private static weak var menu: NSMenu?
@@ -109,8 +110,11 @@ enum TestHooks {
         case "ownscript":
             // The take-over script of "Move Anyway", run WITHOUT administrator privileges (chown
             // to oneself: a no-op), to check its quoting on these paths.
-            let r = SpaceWindow.takeOwnership(arg.split(separator: "|").map(String.init), admin: false)
-            NSLog("Kraken test hook: ownscript ok %d cancelled %d %@", r.ok ? 1 : 0, r.cancelled ? 1 : 0, r.message ?? "")
+            let paths = arg.split(separator: "|").map(String.init)
+            Task {
+                let r = await SpaceWindow.takeOwnership(paths, admin: false)
+                NSLog("Kraken test hook: ownscript ok %d cancelled %d %@", r.ok ? 1 : 0, r.cancelled ? 1 : 0, r.message ?? "")
+            }
         case "link":
             // The Finder service entry point, fed like Finder does: file URLs on a pasteboard.
             let pb = NSPasteboard(name: NSPasteboard.Name("com.kraken.app.test-\(getpid())"))
@@ -180,3 +184,4 @@ private final class TestHookTimerTarget: NSObject {
     @objc func fire() { TestHooks.closeNow() }
     @objc func poll() { TestHooks.poll() }
 }
+#endif

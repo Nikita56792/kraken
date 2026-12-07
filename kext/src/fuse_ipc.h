@@ -241,6 +241,9 @@ struct fuse_data {
     uint64_t                   sfc_time_ns;
     uint64_t                   sfc_blocks, sfc_bfree, sfc_bavail, sfc_files, sfc_ffree;
     uint32_t                   sfc_bsize, sfc_frsize;
+    /* KrakenFS (build 12): coalesce concurrent FUSE_STATFS fetches (leaf lock). */
+    lck_mtx_t                 *sfc_mtx;
+    bool                       sfc_inflight;
 
     struct timespec            daemon_timeout;
     struct timespec           *daemon_timeout_p;

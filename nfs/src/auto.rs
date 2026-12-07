@@ -43,7 +43,7 @@ use kraken_core::service::{self, PowerSource, Thermal};
 use kraken_core::store::{CompactPolicy, MediaReport, MediaScan, RecompressPolicy, SealConfig, Store};
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Relaxed, SeqCst}};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -63,8 +63,10 @@ impl Activity {
 
     #[inline]
     pub fn touch(&self) {
-        self.last_ms.store((self.t0.elapsed().as_millis() as u64).max(1), Relaxed);
-        if self.armed.load(Relaxed) && self.armed.swap(false, Relaxed) {
+        // SeqCst forms a Dekker pair with `arm()` / `used_within()` on ARM64 so a wakeup is
+        // never lost between setting `armed` and observing `last_ms`.
+        self.last_ms.store((self.t0.elapsed().as_millis() as u64).max(1), SeqCst);
+        if self.armed.load(SeqCst) && self.armed.swap(false, SeqCst) {
             if let Some(t) = self.waiter.lock().unwrap().as_ref() {
                 t.unpark();
             }
@@ -72,18 +74,18 @@ impl Activity {
     }
 
     /// The calling thread is woken (unparked) by the next `touch`.
-    fn arm(&self) {
+    pub(crate) fn arm(&self) {
         *self.waiter.lock().unwrap() = Some(std::thread::current());
-        self.armed.store(true, Relaxed);
+        self.armed.store(true, SeqCst);
     }
 
     pub fn idle(&self) -> Duration {
-        Duration::from_millis((self.t0.elapsed().as_millis() as u64).saturating_sub(self.last_ms.load(Relaxed)))
+        Duration::from_millis((self.t0.elapsed().as_millis() as u64).saturating_sub(self.last_ms.load(SeqCst)))
     }
 
     /// An operation came in less than `d` ago (none yet: false — `idle` then counts from start).
     pub fn used_within(&self, d: Duration) -> bool {
-        self.last_ms.load(Relaxed) != 0 && self.idle() < d
+        self.last_ms.load(SeqCst) != 0 && self.idle() < d
     }
 }
 
@@ -92,6 +94,8 @@ pub struct Options {
     /// Automatic maintenance (managed sealer/compactor, scrub, dictionaries).
     pub auto: bool,
     pub port: u16,
+    /// True when serving via the NFS loopback front-end (false for kfs/macfuse kext front-ends).
+    pub is_nfs: bool,
     /// Disk config re-read on SIGHUP for its profile line.
     pub config: Option<PathBuf>,
     pub seal: bool,
@@ -155,7 +159,7 @@ const SCRUB_RECHECK: Duration = Duration::from_secs(3600);
 
 /// `auto` stays boosted this long after the last operation (bursts with pauses — a project that
 /// opens, a build — keep it; see `demand_loop`).
-pub const BOOST_HOLD: Duration = Duration::from_secs(30);
+pub const BOOST_HOLD: Duration = Duration::from_secs(90);
 
 /// What the conditions allow right now (the same in every profile: profiles only size the pool).
 struct Pacing {
@@ -238,6 +242,9 @@ pub struct Ctl {
     configured: Mutex<DiskProfile>,
     active: Mutex<Profile>,
     cond: Mutex<Conditions>,
+    /// Serializes `reevaluate()` so `demand_loop`, `monitor_loop` and `reload_config` never
+    /// interleave and desync `active` from `store.live_profile()`.
+    eval_lock: Mutex<()>,
     maint: Mutex<MaintenanceState>,
     sealing: AtomicBool,
     compacting: AtomicBool,
@@ -265,10 +272,21 @@ pub struct Ctl {
     memory_users: Mutex<Vec<(Box<dyn Fn() -> Duration + Send + Sync>, Box<dyn Fn() + Send + Sync>)>>,
     /// Memory was given back and nothing has been used since.
     memory_released: AtomicBool,
+    /// Optional local unpack cache (`FastUnpack`, NFS front-end).
+    fast_unpack: Mutex<Option<Arc<crate::fast::FastUnpack>>>,
 }
 
-/// Unused this long, the caches go (`idle_release`).
-const IDLE_RELEASE: Duration = Duration::from_secs(90);
+/// Unused this long, the caches go (`idle_release`). Default 10 minutes in production;
+/// `KRAKEN_IDLE_RELEASE_SECS` overrides (tests).
+const IDLE_RELEASE: Duration = Duration::from_secs(600);
+
+fn idle_release_duration() -> Duration {
+    std::env::var("KRAKEN_IDLE_RELEASE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(IDLE_RELEASE)
+}
 
 /// The SSD keeps at least this much free while converted JPEGs are restored.
 const RESTORE_MIN_FREE: u64 = 5_000_000_000;
@@ -281,6 +299,7 @@ const MEDIA_THREADS: usize = 4;
 const MEDIA_BATCH: usize = 32;
 
 const DICT_SAMPLE_DIR: &str = ".dict-sample";
+const DICT_STAGE_DIR: &str = ".dicts-tmp";
 
 impl Ctl {
     pub fn new(store: Arc<Store>, opts: Options, configured: DiskProfile, base: Profile, activity: Arc<Activity>) -> Arc<Ctl> {
@@ -293,6 +312,11 @@ impl Ctl {
             maint.health.clear(); // the process died mid-scrub: the scrub is still due and runs again
         }
         let _ = std::fs::remove_dir_all(root.join(DICT_SAMPLE_DIR));
+        let _ = std::fs::remove_dir_all(root.join(DICT_STAGE_DIR));
+        let mut initial_space = ServerStatus::load(&root).map(|s| s.space).unwrap_or_default();
+        let (logical_bytes, inodes) = store.statfs_fast();
+        initial_space.logical_bytes = logical_bytes;
+        initial_space.inodes = inodes;
         let ctl = Arc::new(Ctl {
             root,
             base,
@@ -301,6 +325,7 @@ impl Ctl {
             configured: Mutex::new(configured),
             active: Mutex::new(base),
             cond: Mutex::new(Conditions { power: PowerSource::Unknown, thermal: Thermal::Nominal, memory: None, low_power: false }),
+            eval_lock: Mutex::new(()),
             maint: Mutex::new(maint),
             sealing: AtomicBool::new(false),
             compacting: AtomicBool::new(false),
@@ -313,12 +338,13 @@ impl Ctl {
             scrubbed_this_process: AtomicBool::new(false),
             status_dirty: AtomicBool::new(true),
             started_at: service::now_secs(),
-            last_space: Mutex::new(SpaceStats::default()),
+            last_space: Mutex::new(initial_space),
             threads: Mutex::new(vec![]),
             jpeg_xl: AtomicBool::new(opts.config.as_deref().and_then(|p| DiskConfig::load(p).ok()).is_some_and(|c| c.jpeg_xl)),
             media: Mutex::new(MediaStatus { job: "idle".into(), ..Default::default() }),
             memory_users: Mutex::new(Vec::new()),
             memory_released: AtomicBool::new(false),
+            fast_unpack: Mutex::new(None),
             store,
             opts,
         });
@@ -330,8 +356,26 @@ impl Ctl {
         ctl
     }
 
+    /// Initial `fast_unpack` enabled setting from disk.toml (or auto: on in NFS, off in kext).
+    pub fn fast_unpack_initial(&self) -> bool {
+        self.opts
+            .config
+            .as_deref()
+            .and_then(|p| DiskConfig::load(p).ok())
+            .map_or(self.opts.is_nfs, |c| c.fast_unpack_enabled(self.opts.is_nfs))
+    }
+
+    pub fn set_fast_unpack(&self, fast: Arc<crate::fast::FastUnpack>) {
+        *self.fast_unpack.lock().unwrap_or_else(|e| e.into_inner()) = Some(fast);
+        self.status_dirty.store(true, Relaxed);
+    }
+
+    pub fn fast_unpack(&self) -> Option<Arc<crate::fast::FastUnpack>> {
+        self.fast_unpack.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     fn stopped(&self) -> bool {
-        self.stop.load(Relaxed)
+        self.stop.load(SeqCst)
     }
 
     fn event(&self, event: &str, fields: serde_json::Value) {
@@ -346,6 +390,7 @@ impl Ctl {
             eprintln!("kraken-nfs: cannot save {}: {e:#}", MaintenanceState::path(&self.root).display());
         }
         self.status_dirty.store(true, Relaxed);
+        self.wake_one("status");
     }
 
     fn spawn(self: &Arc<Self>, name: &'static str, f: fn(Arc<Ctl>)) {
@@ -356,9 +401,8 @@ impl Ctl {
 
     pub fn start(self: &Arc<Self>) {
         self.spawn("status", Self::status_loop);
-        if self.opts.auto || *self.configured.lock().unwrap() == DiskProfile::Auto {
-            self.spawn("monitor", Self::monitor_loop);
-        }
+        // Always spawn monitor so switching to `profile = "auto"` via SIGHUP takes effect live.
+        self.spawn("monitor", Self::monitor_loop);
         self.spawn("demand", Self::demand_loop);
         if self.opts.auto {
             if self.opts.seal {
@@ -391,22 +435,30 @@ impl Ctl {
     /// Probes conditions and applies the profile they call for (live). Returns true if the
     /// engine refused a profile this process cannot run without a restart.
     fn reevaluate(&self, log: bool) -> bool {
+        let _eval = self.eval_lock.lock().unwrap();
         let cond = self.probe();
         *self.cond.lock().unwrap() = cond;
         let configured = *self.configured.lock().unwrap();
         let busy = self.busy();
         let new = effective_profile(configured, &cond, busy);
-        let old = std::mem::replace(&mut *self.active.lock().unwrap(), new);
+        let old = *self.active.lock().unwrap();
         let mut restart = false;
         if old != new || self.store.live_profile() != new {
             let (power, thermal, _) = cond.describe();
             let demand = if busy { "in use" } else { "quiet" };
-            if log && old != new {
-                eprintln!("kraken-nfs: profile {} -> {} (configured {}, disk {demand}, power {power}{}, thermal {thermal}): applied live", disk::profile_name(old), disk::profile_name(new), configured.as_str(), if cond.low_power { " low-power" } else { "" });
-                self.event("profile", json!({"configured": configured.as_str(), "from": disk::profile_name(old), "to": disk::profile_name(new), "demand": demand, "power": power, "low_power": cond.low_power, "thermal": thermal, "applied": "live"}));
-            }
             match self.apply_live(new) {
-                Ok(()) => self.restart_needed.store(false, Relaxed),
+                Ok(()) => {
+                    *self.active.lock().unwrap() = new;
+                    self.restart_needed.store(false, Relaxed);
+                    if log && old != new {
+                        eprintln!("kraken-nfs: profile {} -> {} (configured {}, disk {demand}, power {power}{}, thermal {thermal}): applied live", disk::profile_name(old), disk::profile_name(new), configured.as_str(), if cond.low_power { " low-power" } else { "" });
+                        self.event("profile", json!({"configured": configured.as_str(), "from": disk::profile_name(old), "to": disk::profile_name(new), "demand": demand, "power": power, "low_power": cond.low_power, "thermal": thermal, "applied": "live"}));
+                    }
+                    if new == Profile::Eco && old != Profile::Eco {
+                        self.store.clear_cache();
+                    }
+                    self.wake();
+                }
                 Err(e) => {
                     // Only a different base needs a new process: `auto` falling back to eco on a
                     // store that cannot switch keeps running balanced (a restart would too).
@@ -416,10 +468,6 @@ impl Ctl {
                     self.restart_needed.store(restart, Relaxed);
                 }
             }
-            if new == Profile::Eco && old != Profile::Eco {
-                self.store.clear_cache();
-            }
-            self.wake();
         }
         self.status_dirty.store(true, Relaxed);
         restart
@@ -474,10 +522,21 @@ impl Ctl {
                 if cfg.jpeg_xl != self.jpeg_xl.load(Relaxed) {
                     let _ = self.set_option("jpeg_xl", &json!(cfg.jpeg_xl));
                 }
+                if let Some(fast) = self.fast_unpack() {
+                    let want = cfg.fast_unpack_enabled(self.opts.is_nfs);
+                    if want != fast.is_enabled() {
+                        let _ = self.set_option("fast_unpack", &json!(want));
+                    }
+                }
                 let p = cfg.disk_profile();
                 let old = std::mem::replace(&mut *self.configured.lock().unwrap(), p);
-                eprintln!("kraken-nfs: profile {} -> {} (applied live)", old.as_str(), p.as_str());
                 let restart = self.reevaluate(true);
+                eprintln!(
+                    "kraken-nfs: profile {} -> {} ({})",
+                    old.as_str(),
+                    p.as_str(),
+                    if restart { "restart required" } else { "applied live" }
+                );
                 self.event("profile_reload", json!({"from": old.as_str(), "to": p.as_str(), "applied": if restart { "restart" } else { "live" }, "restart_needed": restart}));
                 restart
             }
@@ -551,7 +610,9 @@ impl Ctl {
             if self.stopped() {
                 break;
             }
-            self.reevaluate(true);
+            if self.opts.auto || *self.configured.lock().unwrap() == DiskProfile::Auto {
+                self.reevaluate(true);
+            }
         }
     }
 
@@ -565,9 +626,10 @@ impl Ctl {
     /// emptied and malloc gives the pages back to macOS — once per idle period. The next use
     /// fills them again (a few cold reads).
     fn idle_release(&self) {
+        let threshold = idle_release_duration();
         let users = self.memory_users.lock().unwrap();
         let idle = users.iter().map(|u| (u.0)()).fold(self.activity.idle(), Duration::min);
-        if idle < IDLE_RELEASE {
+        if idle < threshold {
             self.memory_released.store(false, Relaxed);
             return;
         }
@@ -578,7 +640,9 @@ impl Ctl {
             (u.1)();
         }
         let freed = self.store.release_memory();
-        eprintln!("kraken-nfs: idle for {:.0} s: caches released, {} MiB given back to macOS", idle.as_secs_f64(), freed >> 20);
+        if freed >= (1 << 20) {
+            eprintln!("kraken-nfs: idle for {:.0} s: caches released, {} MiB given back to macOS", idle.as_secs_f64(), freed >> 20);
+        }
     }
 
     // ----------------------------------------------------------------------- sealer, compactor
@@ -627,6 +691,9 @@ impl Ctl {
                     }
                 }
                 Err(e) => {
+                    if self.stopped() {
+                        break;
+                    }
                     eprintln!("kraken: seal pass failed in {}: {e:#}", self.root.display());
                     self.event("seal_error", json!({"error": format!("{e:#}")}));
                     // Do not spin on a persistent error (e.g. ENOSPC) at the 250 ms poll rate.
@@ -644,10 +711,14 @@ impl Ctl {
             return;
         }
         let wall = a.since.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
-        eprintln!(
-            "kraken: ingest: {} files sealed ({:.3} GB, {} inline), {:.3} GB streamed ({} checkpoints), {} raced, {} retry, {} failed, {} new chunks, {:.3} GB stored; {} passes, {:.1}s busy of {wall:.1}s",
-            a.sealed, a.sealed_bytes as f64 / 1e9, a.inline, a.streamed_bytes as f64 / 1e9, a.checkpoints, a.raced, a.retry, a.failed, a.chunks_new, a.stored_bytes as f64 / 1e9, a.passes, a.secs
-        );
+        // Suppress noisy per-second stderr spam for tiny 1–2 file ingests while still recording in maintenance.log.
+        let quiet = a.sealed <= 2 && a.sealed_bytes < (1 << 20) && a.streamed_bytes == 0 && a.failed == 0;
+        if !quiet {
+            eprintln!(
+                "kraken: ingest: {} files sealed ({:.3} GB, {} inline), {:.3} GB streamed ({} checkpoints), {} raced, {} retry, {} failed, {} new chunks, {:.3} GB stored; {} passes, {:.1}s busy of {wall:.1}s",
+                a.sealed, a.sealed_bytes as f64 / 1e9, a.inline, a.streamed_bytes as f64 / 1e9, a.checkpoints, a.raced, a.retry, a.failed, a.chunks_new, a.stored_bytes as f64 / 1e9, a.passes, a.secs
+            );
+        }
         if let Some((ino, e)) = &a.first_failure {
             eprintln!("kraken: ingest: first failure (inode {ino}, retried next pass): {e}");
         }
@@ -670,7 +741,15 @@ impl Ctl {
         let mut last = Instant::now();
         let mut idle_key: Option<(u64, u64, u64)> = None;
         while !self.stopped() {
-            std::thread::park_timeout(Duration::from_secs(1).min(self.opts.compact_every));
+            // Park until either the 2 s post-unlink debounce or the next `compact_every` cadence
+            // (`note_unlink` unparks this thread immediately when an unlink arrives).
+            let wait = match *self.unlinked_at.lock().unwrap() {
+                Some(t) => Duration::from_secs(2).saturating_sub(t.elapsed()),
+                None => self.opts.compact_every.saturating_sub(last.elapsed()),
+            };
+            if !wait.is_zero() {
+                std::thread::park_timeout(wait);
+            }
             if self.stopped() {
                 break;
             }
@@ -687,7 +766,10 @@ impl Ctl {
             if p.retire_paused {
                 continue;
             }
-            let Ok(st) = self.store.stats_fast() else { continue };
+            let Ok(st) = (if unlink { self.store.stats() } else { self.store.stats_fast() }) else { continue };
+            if self.stopped() {
+                break;
+            }
             let reclaimable = st.garbage_bytes + st.unindexed_bytes;
             let key = (st.garbage_bytes, st.unindexed_bytes, st.segment_bytes);
             if reclaimable == 0 || idle_key == Some(key) {
@@ -733,6 +815,9 @@ impl Ctl {
                     }
                 }
                 Err(e) => {
+                    if self.stopped() {
+                        break;
+                    }
                     eprintln!("kraken: compaction failed in {}: {e:#}", self.root.display());
                     self.event("compact_error", json!({"error": format!("{e:#}")}));
                 }
@@ -757,6 +842,7 @@ impl Ctl {
     fn maintenance_loop(self: Arc<Self>) {
         let mut last_dict_check: Option<Instant> = None;
         let mut last_block: Option<String> = None;
+        let mut recompress_backoff: Option<(Instant, Duration)> = None;
         let dict_every = self.opts.tick * 120; // 1 h at the default tick
         while !self.stopped() {
             std::thread::park_timeout(self.opts.tick);
@@ -778,12 +864,24 @@ impl Ctl {
                     }
                 }
             }
+            if self.stopped() {
+                break;
+            }
             if last_dict_check.is_none_or(|t| t.elapsed() >= dict_every) && self.blocker(true).is_none() {
                 last_dict_check = Some(Instant::now());
                 self.maybe_train_dicts();
             }
-            if self.recompressed_epoch.load(Relaxed) != self.store.epoch() && self.blocker(true).is_none() {
-                self.run_recompress();
+            if self.stopped() {
+                break;
+            }
+            let recompress_ready = recompress_backoff.is_none_or(|(at, wait)| at.elapsed() >= wait);
+            if recompress_ready && self.recompressed_epoch.load(Relaxed) != self.store.epoch() && self.blocker(true).is_none() {
+                if self.run_recompress() {
+                    let next = recompress_backoff.map(|(_, d)| (d * 2).min(Duration::from_secs(3600))).unwrap_or(Duration::from_secs(60));
+                    recompress_backoff = Some((Instant::now(), next));
+                } else {
+                    recompress_backoff = None;
+                }
             }
         }
     }
@@ -793,13 +891,15 @@ impl Ctl {
     /// conditions are checked between calls, so activity stops it within one call. A run that
     /// reaches the end (nothing left to examine, or 8 calls in a row that saved nothing) is not
     /// repeated until the store changes; an interrupted one resumes at the next idle period.
-    fn run_recompress(&self) {
+    /// Returns `true` if recompression failed with an error (caller applies backoff).
+    fn run_recompress(&self) -> bool {
         let policy = RecompressPolicy { max_bytes: self.opts.recompress_bytes, ..Default::default() };
         let t0 = Instant::now();
         let (mut calls, mut examined, mut recompressed, mut before, mut after, mut retired) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
         let mut fruitless = 0;
         let mut stopped_by: Option<String> = None;
         let mut error: Option<String> = None;
+        let mut epoch_before = self.store.epoch();
         self.recompressing.store(true, Relaxed);
         self.status_dirty.store(true, Relaxed);
         loop {
@@ -811,6 +911,10 @@ impl Ctl {
                 stopped_by = Some(why);
                 break;
             }
+            // Capture the store epoch before each call: when the final call examines 0 chunks (or
+            // finishes fruitlessly without mutating), `epoch_before` equals the epoch verified
+            // clean, so any concurrent write during that call bumps the epoch past it.
+            epoch_before = self.store.epoch();
             match self.store.recompress(&policy) {
                 Ok(r) => {
                     calls += 1;
@@ -828,6 +932,10 @@ impl Ctl {
                     }
                 }
                 Err(e) => {
+                    if self.stopped() {
+                        stopped_by = Some("shutdown".into());
+                        break;
+                    }
                     eprintln!("kraken-nfs: recompression failed: {e:#}");
                     error = Some(format!("{e:#}"));
                     break;
@@ -837,7 +945,7 @@ impl Ctl {
         self.recompressing.store(false, Relaxed);
         let complete = stopped_by.is_none() && error.is_none();
         if complete {
-            self.recompressed_epoch.store(self.store.epoch(), Relaxed);
+            self.recompressed_epoch.store(epoch_before, Relaxed);
         }
         let saved = before.saturating_sub(after);
         let secs = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
@@ -864,6 +972,7 @@ impl Ctl {
             }));
         }
         self.status_dirty.store(true, Relaxed);
+        error.is_some()
     }
 
     /// Waits while power/thermal/memory block heavy work; false if stopped or blocked for 6 h.
@@ -902,11 +1011,11 @@ impl Ctl {
         self.event("scrub_start", json!({}));
         let r = self.scrub_phases();
         self.scrubbing.store(false, Relaxed);
-        self.scrubbed_this_process.store(true, Relaxed);
         let now = service::now_secs();
         let secs = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
         match r {
             Ok(Some(o)) => {
+                self.scrubbed_this_process.store(true, Relaxed);
                 let bad = !o.errors.is_empty() || o.unrepairable > 0;
                 let gb = o.bytes as f64 / 1e9;
                 let result = if bad {
@@ -940,7 +1049,12 @@ impl Ctl {
                 self.set_health(&prev_health);
                 self.event("scrub_aborted", json!({"secs": secs, "reason": if self.stopped() { "shutdown" } else { "conditions" }}));
             }
+            Err(_) if self.stopped() => {
+                self.set_health(&prev_health);
+                self.event("scrub_aborted", json!({"secs": secs, "reason": "shutdown"}));
+            }
             Err(e) => {
+                self.scrubbed_this_process.store(true, Relaxed);
                 eprintln!("kraken-nfs: scrub failed: {e:#}");
                 {
                     let mut m = self.maint.lock().unwrap();
@@ -959,9 +1073,19 @@ impl Ctl {
     /// Media pass with repair (parity), chunk pass (decode + BLAKE3 + refcounts), and only if the
     /// chunk pass found problems, `scrub_repair` for the list of affected files. None = aborted.
     fn scrub_phases(&self) -> anyhow::Result<Option<ScrubOutcome>> {
+        if self.stopped() {
+            return Ok(None);
+        }
         let mut media = MediaReport::default();
         if self.store.parity_config().enabled() {
-            media = self.store.parity_verify(true)?;
+            media = match self.store.parity_verify(true) {
+                Ok(m) => m,
+                Err(_) if self.stopped() => return Ok(None),
+                Err(e) => return Err(e),
+            };
+        }
+        if self.stopped() {
+            return Ok(None);
         }
         if media.damaged_stripes > 0 {
             self.set_health(disk::HEALTH_REPAIRING);
@@ -969,7 +1093,14 @@ impl Ctl {
         if !self.wait_until_clear() {
             return Ok(None);
         }
-        let (chunks, bytes, mut errors) = self.store.scrub()?;
+        let (chunks, bytes, mut errors) = match self.store.scrub() {
+            Ok(v) => v,
+            Err(_) if self.stopped() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if self.stopped() {
+            return Ok(None);
+        }
         errors.extend(media.errors.iter().cloned());
         let mut lost_files = vec![];
         let (mut repaired, mut unrepairable) = (media.repaired_stripes, media.unrepairable_stripes);
@@ -978,7 +1109,11 @@ impl Ctl {
             if !self.wait_until_clear() {
                 return Ok(None);
             }
-            let r = self.store.scrub_repair(true)?;
+            let r = match self.store.scrub_repair(true) {
+                Ok(r) => r,
+                Err(_) if self.stopped() => return Ok(None),
+                Err(e) => return Err(e),
+            };
             repaired += r.media.repaired_stripes;
             unrepairable = r.media.unrepairable_stripes;
             errors = r.errors.clone();
@@ -1071,10 +1206,13 @@ impl Ctl {
     }
 
     /// Exports a spread sample (≤ 40 000 files, ≤ 256 MB, extensions kept for classification)
-    /// to `<store>/.dict-sample`, trains into `<store>/dicts`, loads the result into this process.
+    /// to `<store>/.dict-sample`, trains into `<store>/.dicts-tmp`, atomically moves each `.zdict`
+    /// into `<store>/dicts` (via `.tmp` + `rename`), and loads the result into this process.
     fn train_dicts(&self, small: &[(String, u64, u64)]) -> anyhow::Result<(usize, Vec<(String, usize, usize)>)> {
         let sample = self.root.join(DICT_SAMPLE_DIR);
+        let stage = self.root.join(DICT_STAGE_DIR);
         let _ = std::fs::remove_dir_all(&sample);
+        let _ = std::fs::remove_dir_all(&stage);
         std::fs::create_dir_all(&sample)?;
         let res = (|| -> anyhow::Result<(usize, Vec<(String, usize, usize)>)> {
             let step = small.len().div_ceil(40_000).max(1);
@@ -1092,20 +1230,44 @@ impl Ctl {
                 exported += 1;
             }
             let dicts = self.root.join("dicts");
-            let made = kraken_core::codec::dict::train_tree(&sample, &dicts, 20_000, 112 << 10)?;
+            let made = kraken_core::codec::dict::train_tree_cancellable(&sample, &stage, 20_000, 112 << 10, &self.stop)?;
+            anyhow::ensure!(!self.stopped(), "stopped");
             if !made.is_empty() {
+                std::fs::create_dir_all(&dicts)?;
+                for entry in std::fs::read_dir(&stage)?.flatten() {
+                    let name = entry.file_name();
+                    if !name.to_str().is_some_and(|n| n.ends_with(".zdict")) {
+                        continue;
+                    }
+                    let dst = dicts.join(&name);
+                    if !dst.exists() {
+                        let tmp = dicts.join(format!(".{}.{}.tmp", name.to_string_lossy(), std::process::id()));
+                        std::fs::rename(entry.path(), &tmp)?;
+                        let res = std::fs::hard_link(&tmp, &dst);
+                        let _ = std::fs::remove_file(&tmp);
+                        match res {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                }
+                if let Ok(d) = std::fs::File::open(&dicts) {
+                    let _ = d.sync_all();
+                }
                 kraken_core::codec::dict::load_dir(&dicts)?;
             }
             Ok((exported, made.into_iter().map(|(c, s, b)| (c.name().to_string(), s, b)).collect()))
         })();
         let _ = std::fs::remove_dir_all(&sample);
+        let _ = std::fs::remove_dir_all(&stage);
         res
     }
 
     // ----------------------------------------------------------------------- media
 
-    /// Control socket `{"cmd":"set_option","name":"jpeg_xl","value":true}` (and SIGHUP with a
-    /// changed disk.toml): applied at once; the media job picks it up within a second.
+    /// Control socket `{"cmd":"set_option","name":"...","value":...}` (and SIGHUP with a
+    /// changed disk.toml): applied live.
     pub fn set_option(&self, name: &str, value: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
         match name {
             "jpeg_xl" | "jpeg-xl" => {
@@ -1118,7 +1280,32 @@ impl Ctl {
                 }
                 self.status_dirty.store(true, Relaxed);
                 self.wake_one("media");
+                self.wake_one("status");
                 Ok(json!({"ok": true, "jpeg_xl": on}))
+            }
+            "fast_unpack" | "fast-unpack" => {
+                let on = match value {
+                    serde_json::Value::Bool(b) => *b,
+                    serde_json::Value::Null => self.opts.is_nfs,
+                    serde_json::Value::String(s) => match s.to_ascii_lowercase().as_str() {
+                        "on" | "true" | "yes" | "1" => true,
+                        "off" | "false" | "no" | "0" => false,
+                        "auto" | "default" => self.opts.is_nfs,
+                        _ => anyhow::bail!("fast_unpack: expected true, false, or null/auto"),
+                    },
+                    _ => anyhow::bail!("fast_unpack: expected true, false, or null"),
+                };
+                if let Some(fast) = self.fast_unpack() {
+                    let old = fast.is_enabled();
+                    fast.set_enabled(on);
+                    if old != on {
+                        eprintln!("kraken-nfs: fast_unpack {}", if on { "on" } else { "off (cache evicted)" });
+                        self.event("fast_unpack_option", json!({"fast_unpack": on}));
+                    }
+                }
+                self.status_dirty.store(true, Relaxed);
+                self.wake_one("status");
+                Ok(json!({"ok": true, "fast_unpack": on}))
             }
             _ => anyhow::bail!("unknown option {name}"),
         }
@@ -1135,12 +1322,14 @@ impl Ctl {
             jpeg_saved_bytes: scan.jpeg_saved_bytes,
             audio_saved_bytes: scan.audio_saved_bytes,
         };
+        drop(m);
         self.status_dirty.store(true, Relaxed);
+        self.wake_one("status");
     }
 
-    /// The media job (see the module doc). The namespace is rescanned when the store changed
-    /// (at most every 10 s) and after every step; a step converts or restores `MEDIA_BATCH`
-    /// files on a utility-QoS pool, checking the conditions before each file.
+    /// The media job (see the module doc). Keeps the scanned work list in memory across
+    /// `MEDIA_BATCH`-file steps and only rescans the namespace once the queue is exhausted,
+    /// `jpeg_xl` changes, or the store epoch changes while idle.
     fn media_loop(self: Arc<Self>) {
         let qos = libc::qos_class_t::QOS_CLASS_UTILITY;
         let Ok(pool) = rayon::ThreadPoolBuilder::new()
@@ -1154,18 +1343,41 @@ impl Ctl {
             eprintln!("kraken-nfs: media job: cannot build its thread pool");
             return;
         };
+        // Defer the initial full DIRENTS scan by 30 s on cold boot in production so mount/login
+        // stays instant (wakes immediately on shutdown or live option toggle).
+        if !self.opts.ignore_conditions {
+            let init_want = self.jpeg_xl.load(Relaxed);
+            let boot_until = Instant::now() + Duration::from_secs(30);
+            while !self.stopped() && self.jpeg_xl.load(Relaxed) == init_want {
+                let left = boot_until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                std::thread::park_timeout(left);
+            }
+            if self.stopped() {
+                return;
+            }
+        }
         let mut scan: Option<(MediaScan, Instant)> = None;
         let mut last_want = !self.jpeg_xl.load(Relaxed);
+        let mut needs_rescan = true;
         let mut paused: Option<String> = None;
         let mut last_err: Option<String> = None;
         while !self.stopped() {
             let want = self.jpeg_xl.load(Relaxed);
-            let fresh = scan.as_ref().is_some_and(|(s, at)| s.epoch == self.store.epoch() || at.elapsed() < Duration::from_secs(10));
-            if !fresh || want != last_want {
+            let queue_empty = scan.as_ref().is_none_or(|(s, _)| if want { s.pending.is_empty() } else { s.converted.is_empty() });
+            let epoch_stale = queue_empty
+                && scan.as_ref().is_some_and(|(s, at)| s.epoch != self.store.epoch() && at.elapsed() >= Duration::from_secs(10));
+            if scan.is_none() || want != last_want || needs_rescan || epoch_stale {
+                if self.stopped() {
+                    break;
+                }
                 match self.store.media_scan() {
                     Ok(s) => {
                         self.media_publish(&s, "idle");
                         scan = Some((s, Instant::now()));
+                        needs_rescan = false;
                     }
                     Err(e) => eprintln!("kraken-nfs: media scan: {e:#}"),
                 }
@@ -1181,14 +1393,35 @@ impl Ctl {
                     paused = Some(why);
                 }
                 self.media.lock().unwrap().job = "idle".into();
-                std::thread::park_timeout(Duration::from_secs(1).max(self.opts.tick.min(Duration::from_secs(5))));
+                let sleep_for = if todo == 0 {
+                    // Nothing pending: wait a full tick (30 s in production; `set_option` unparks immediately).
+                    self.opts.tick.max(Duration::from_secs(1))
+                } else {
+                    self.opts.tick.clamp(Duration::from_millis(200), Duration::from_secs(30))
+                };
+                std::thread::park_timeout(sleep_for);
                 continue;
             }
             paused = None;
-            let (s, _) = scan.take().unwrap();
+            if self.stopped() {
+                break;
+            }
+            let Some((s, _)) = scan.as_mut() else { continue };
             let t0 = Instant::now();
-            let (done, bytes, err) = if want { self.media_convert_step(&s, &pool) } else { self.media_restore_step(&s, &pool) };
+            let (done, bytes, err, low_space, any_paused) = if want {
+                let (d, b, e, p) = self.media_convert_step(s, &pool);
+                (d, b, e, false, p)
+            } else {
+                self.media_restore_step(s, &pool)
+            };
             let secs = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+            let remaining = if want { s.pending.len() } else { s.converted.len() };
+            if remaining == 0 {
+                // Queue exhausted: run one fresh scan next iteration for exact final counts.
+                needs_rescan = true;
+            } else if done > 0 {
+                self.media_publish(s, if want { "converting" } else { "restoring" });
+            }
             // A repeated error (no space to restore, a damaged file) is logged once, not per step.
             let new_err = err.is_some() && err != last_err;
             if done > 0 || new_err {
@@ -1199,36 +1432,48 @@ impl Ctl {
                 self.event(kind, json!({"files": done, "bytes": bytes, "secs": secs, "error": err}));
             }
             last_err = err;
-            if done == 0 {
-                // Nothing moved (declined files, races, not enough space): do not spin.
+            if self.stopped() {
+                break;
+            }
+            if low_space {
+                // < 5 GB free on SSD: keep `scan` in memory and wait 60 s instead of rescanning DIRENTS.
+                self.media.lock().unwrap().job = "idle".into();
+                let wait = if self.opts.ignore_conditions { Duration::from_secs(5) } else { Duration::from_secs(60) };
+                std::thread::park_timeout(wait);
+            } else if done == 0 && remaining > 0 && !any_paused {
+                // Nothing moved (declined files, races): do not spin.
                 std::thread::park_timeout(Duration::from_secs(5));
             }
         }
     }
 
-    /// Converts up to `MEDIA_BATCH` pending JPEGs in parallel. Returns (converted, bytes saved,
-    /// first error).
-    fn media_convert_step(&self, s: &MediaScan, pool: &rayon::ThreadPool) -> (u64, u64, Option<String>) {
+    /// Converts up to `MEDIA_BATCH` pending JPEGs in parallel, popping them from `s.pending`.
+    /// Returns `(converted, bytes saved, first error, any_paused)`.
+    fn media_convert_step(&self, s: &mut MediaScan, pool: &rayon::ThreadPool) -> (u64, u64, Option<String>, bool) {
         use kraken_core::store::ConvertOutcome;
         {
             let mut m = self.media.lock().unwrap();
             m.job = "converting".into();
         }
         self.status_dirty.store(true, Relaxed);
-        let batch: Vec<u64> = s.pending.iter().take(MEDIA_BATCH).copied().collect();
+        let take = s.pending.len().min(MEDIA_BATCH);
+        let batch: Vec<u64> = s.pending.drain(..take).collect();
         let results = on_threads(&batch, |ino| {
             if self.stopped() || !self.jpeg_xl.load(Relaxed) || self.activity.idle() < self.opts.idle_before {
                 return Ok(ConvertOutcome::Ineligible("paused"));
             }
             self.store.jxl_convert(ino, pool)
         });
-        let _ = self.store.jxl_flush();
-        let (mut n, mut saved, mut err) = (0u64, 0u64, None);
-        for r in results {
+        let (mut n, mut saved, mut err, mut any_paused) = (0u64, 0u64, None, false);
+        for (ino, r) in batch.into_iter().zip(results) {
             match r {
                 Ok(ConvertOutcome::Converted { orig, jxl }) => {
                     n += 1;
                     saved += orig.saturating_sub(jxl);
+                }
+                Ok(ConvertOutcome::Ineligible("paused")) => {
+                    any_paused = true;
+                    s.pending.push(ino);
                 }
                 Ok(ConvertOutcome::Declined(why)) => {
                     if err.is_none() && std::env::var_os("KRAKEN_TRACE").is_some() {
@@ -1241,12 +1486,18 @@ impl Ctl {
                 }
             }
         }
-        (n, saved, err)
+        if n > 0 {
+            let _ = self.store.jxl_flush();
+            s.jpeg_converted += n;
+            s.jpeg_pending = s.jpeg_pending.saturating_sub(n);
+            s.jpeg_saved_bytes += saved;
+        }
+        (n, saved, err, any_paused)
     }
 
-    /// Restores up to `MEDIA_BATCH` converted files (decodes in parallel), keeping
-    /// `RESTORE_MIN_FREE` free on the SSD. Returns (restored, bytes, first error).
-    fn media_restore_step(&self, s: &MediaScan, _pool: &rayon::ThreadPool) -> (u64, u64, Option<String>) {
+    /// Restores up to `MEDIA_BATCH` converted files (popping them from `s.converted`), keeping
+    /// `RESTORE_MIN_FREE` free on the SSD. Returns `(restored, bytes, first error, low_space, any_paused)`.
+    fn media_restore_step(&self, s: &mut MediaScan, _pool: &rayon::ThreadPool) -> (u64, u64, Option<String>, bool, bool) {
         {
             let mut m = self.media.lock().unwrap();
             m.job = "restoring".into();
@@ -1255,28 +1506,44 @@ impl Ctl {
         // Restoring a file grows the store by about what JPEG XL saved on it (≈ 20 % of it).
         let avg_growth = s.jpeg_saved_bytes / s.jpeg_converted.max(1);
         let free = self.store.free_space();
-        let room = free.saturating_sub(RESTORE_MIN_FREE) / avg_growth.max(1);
+        let min_free = if self.opts.ignore_conditions { 0 } else { RESTORE_MIN_FREE };
+        let room = free.saturating_sub(min_free) / avg_growth.max(1);
         if room == 0 {
-            return (0, 0, Some(format!("paused: only {:.1} GB free on the SSD (restoring keeps {:.0} GB free)", free as f64 / 1e9, RESTORE_MIN_FREE as f64 / 1e9)));
+            return (
+                0,
+                0,
+                Some(format!("paused: only {:.1} GB free on the SSD (restoring keeps {:.0} GB free)", free as f64 / 1e9, min_free as f64 / 1e9)),
+                true,
+                false,
+            );
         }
-        let batch: Vec<u64> = s.converted.iter().take(MEDIA_BATCH.min(room as usize)).copied().collect();
+        let take = MEDIA_BATCH.min(room as usize).min(s.converted.len());
+        let batch: Vec<u64> = s.converted.drain(..take).collect();
         let results = on_threads(&batch, |ino| {
             if self.stopped() || self.jpeg_xl.load(Relaxed) || self.activity.idle() < self.opts.idle_before {
-                return Ok(false);
+                return Ok(None);
             }
-            self.store.jxl_restore(ino)
+            self.store.jxl_restore(ino).map(Some)
         });
-        let (mut n, mut err) = (0u64, None);
-        for r in results {
+        let (mut n, mut err, mut any_paused) = (0u64, None, false);
+        for (ino, r) in batch.into_iter().zip(results) {
             match r {
-                Ok(true) => n += 1,
-                Ok(false) => {}
+                Ok(Some(true)) => n += 1,
+                Ok(Some(false)) => {}
+                Ok(None) => {
+                    any_paused = true;
+                    s.converted.push(ino);
+                }
                 Err(e) => {
                     err.get_or_insert(format!("{e:#}"));
                 }
             }
         }
-        (n, n * avg_growth, err)
+        if n > 0 {
+            s.jpeg_converted = s.jpeg_converted.saturating_sub(n);
+            s.jpeg_pending += n;
+        }
+        (n, n * avg_growth, err, false, any_paused)
     }
 
     // ----------------------------------------------------------------------- status and shutdown
@@ -1285,31 +1552,81 @@ impl Ctl {
         let mut last_write: Option<Instant> = None;
         let mut last_epoch = u64::MAX;
         let mut min_gap = Duration::from_secs(1);
+        // On cold boot in production (status_every >= 5s and not --ignore-conditions), write an
+        // immediate O(1) status.json using `statfs_fast()` and defer the first full DB scan by 15 s.
+        let full_stats_after = if self.opts.status_every >= Duration::from_secs(5) && !self.opts.ignore_conditions {
+            Some(Instant::now() + Duration::from_secs(15))
+        } else {
+            None
+        };
         while !self.stopped() {
-            let due = last_write.is_none_or(|t| t.elapsed() >= self.opts.status_every);
+            let elapsed = last_write.map(|t| t.elapsed()).unwrap_or(self.opts.status_every);
+            let due = last_write.is_none() || elapsed >= self.opts.status_every;
             let changed = self.store.epoch() != last_epoch || self.status_dirty.load(Relaxed);
-            if due || (changed && last_write.is_some_and(|t| t.elapsed() >= min_gap)) {
+            if due || (changed && elapsed >= min_gap) {
                 last_epoch = self.store.epoch();
                 self.status_dirty.store(false, Relaxed);
                 let t0 = Instant::now();
-                self.write_status("running");
+                let defer_full = full_stats_after.is_some_and(|at| Instant::now() < at);
+                if defer_full {
+                    self.write_status_fast("running");
+                } else {
+                    // `stats_fast()` serves stale snapshots for STATS_TTL (15 s) under mutations;
+                    // when fast status refresh is configured (tests / --ignore-conditions), call
+                    // `stats()` so completed ingests/compactions show up immediately instead of
+                    // waiting out the 15 s TTL.
+                    let exact = self.opts.status_every < Duration::from_secs(5) || self.opts.ignore_conditions;
+                    self.write_status_full("running", exact);
+                }
                 min_gap = (t0.elapsed() * 20).clamp(Duration::from_secs(1), self.opts.status_every.max(Duration::from_secs(1)));
                 last_write = Some(Instant::now());
             }
+            if self.stopped() {
+                break;
+            }
+            if let Some(fast) = self.fast_unpack() {
+                fast.evict_idle(fast.idle_ttl());
+            }
             self.idle_release();
-            std::thread::park_timeout(Duration::from_millis(500));
+            let elapsed = last_write.map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
+            let changed = self.store.epoch() != last_epoch || self.status_dirty.load(Relaxed);
+            let wait = if changed {
+                min_gap.saturating_sub(elapsed)
+            } else {
+                self.opts.status_every.saturating_sub(elapsed)
+            };
+            if !wait.is_zero() {
+                std::thread::park_timeout(wait);
+            }
         }
     }
 
-    fn write_status(&self, state: &str) {
-        let space = match self.store.stats_fast() {
+    /// O(1) status write using `last_space` refreshed with `statfs_fast()` (never scans redb).
+    fn write_status_fast(&self, state: &str) {
+        let (logical_bytes, inodes) = self.store.statfs_fast();
+        let space = {
+            let mut s = self.last_space.lock().unwrap_or_else(|e| e.into_inner());
+            s.logical_bytes = logical_bytes;
+            s.inodes = inodes;
+            s.clone()
+        };
+        self.write_status_with_space(state, space);
+    }
+
+    fn write_status_full(&self, state: &str, exact: bool) {
+        let stats_res = if exact { self.store.stats() } else { self.store.stats_fast() };
+        let space = match stats_res {
             Ok(x) => {
                 let s = SpaceStats::from(&x);
-                *self.last_space.lock().unwrap() = s.clone();
+                *self.last_space.lock().unwrap_or_else(|e| e.into_inner()) = s.clone();
                 s
             }
-            Err(_) => self.last_space.lock().unwrap().clone(),
+            Err(_) => self.last_space.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         };
+        self.write_status_with_space(state, space);
+    }
+
+    fn write_status_with_space(&self, state: &str, space: SpaceStats) {
         let cond = *self.cond.lock().unwrap();
         let (power, thermal, memory) = cond.describe();
         let configured = *self.configured.lock().unwrap();
@@ -1347,42 +1664,77 @@ impl Ctl {
             space,
             maintenance,
             media: self.media.lock().unwrap().clone(),
+            fast_unpack: self.fast_unpack().map(|f| {
+                let st = f.stats();
+                disk::FastUnpackStatus {
+                    enabled: st.enabled,
+                    cached_files: st.cached_files as u64,
+                    cached_bytes: st.cached_bytes,
+                    hits: st.hits,
+                    unpacks: st.unpacks,
+                }
+            }),
         };
         if let Err(e) = s.write(&self.root) {
             eprintln!("kraken-nfs: status: {e:#}");
         }
     }
 
-    /// Stops the maintenance threads (a running seal pass, compaction group or recompression call
-    /// finishes first; a scrub or dictionary training is abandoned — both are read-mostly and
-    /// restart later),
-    /// checkpoints the store and publishes the final status.
+    /// Stops all maintenance threads cleanly (waking the sealer via `signal_work()` and waiting
+    /// for all mutating threads to finish their current atomic step so none can race
+    /// `store.shutdown()`), shuts down `FastUnpack`, checkpoints the store, and publishes the
+    /// final status in O(1) without scanning redb.
     pub fn shutdown(&self) -> anyhow::Result<()> {
-        self.stop.store(true, Relaxed);
-        let (sealing, compacting, scrubbing, training, recompressing) = (self.sealing.load(Relaxed), self.compacting.load(Relaxed), self.scrubbing.load(Relaxed), self.training.load(Relaxed), self.recompressing.load(Relaxed));
-        self.event("stopping", json!({"sealing": sealing, "compacting": compacting, "scrubbing": scrubbing, "training_dicts": training, "recompressing": recompressing}));
-        self.write_status("stopping");
+        self.stop.store(true, SeqCst);
+        // Signal the store's cooperative shutdown flag IMMEDIATELY (and wake parked sealers)
+        // BEFORE joining background threads so running seal, compaction, recompression, scrub,
+        // parity, dictionary training, and stats loops abort within milliseconds.
+        self.store.request_shutdown();
         let threads: Vec<_> = self.threads.lock().unwrap().drain(..).collect();
         for (_, h) in &threads {
             h.thread().unpark();
         }
+        if let Some(fast) = self.fast_unpack() {
+            fast.shutdown();
+        }
+        if self.store.poisoned() {
+            // Never wait on background threads or flush/checkpoint/remove `kraken.open` on a
+            // poisoned database: return immediately so the supervisor reopens and replays the log.
+            return Ok(());
+        }
+        let (sealing, compacting, scrubbing, training, recompressing) = (self.sealing.load(Relaxed), self.compacting.load(Relaxed), self.scrubbing.load(Relaxed), self.training.load(Relaxed), self.recompressing.load(Relaxed));
+        self.event("stopping", json!({"sealing": sealing, "compacting": compacting, "scrubbing": scrubbing, "training_dicts": training, "recompressing": recompressing}));
+        self.write_status_fast("stopping");
         let t0 = Instant::now();
+        let join_deadline = t0 + Duration::from_secs(10);
         for (name, h) in threads {
-            if name == "maintenance" && (self.scrubbing.load(Relaxed) || self.training.load(Relaxed)) {
-                eprintln!("kraken-nfs: not waiting for the running scrub / dictionary training");
-                continue;
-            }
             if name == "sealer" && self.sealing.load(Relaxed) {
                 eprintln!("kraken-nfs: waiting for the running seal pass to finish");
             }
             if name == "compactor" && self.compacting.load(Relaxed) {
                 eprintln!("kraken-nfs: waiting for the running compaction group to finish");
             }
-            let _ = h.join();
+            if name == "maintenance" && (self.scrubbing.load(Relaxed) || self.training.load(Relaxed) || self.recompressing.load(Relaxed)) {
+                eprintln!("kraken-nfs: waiting for maintenance step to finish");
+            }
+            // Wait for every thread (especially mutating threads: sealer, compactor, maintenance,
+            // media) to exit cleanly before calling `store.shutdown()` so no live writer can race
+            // database close; enforce a 10 s safety cap so shutdown never hangs indefinitely.
+            while !h.is_finished() && Instant::now() < join_deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            } else {
+                eprintln!("kraken-nfs: shutdown: thread '{name}' did not exit within 10s safety cap; proceeding with store shutdown");
+            }
+        }
+        if self.store.poisoned() {
+            return Ok(());
         }
         let waited = t0.elapsed().as_secs_f64();
         let r = self.store.shutdown();
-        self.write_status("stopped");
+        self.write_status_fast("stopped");
         self.event("stop", json!({"clean": r.is_ok(), "waited_s": (waited * 100.0).round() / 100.0, "error": r.as_ref().err().map(|e| format!("{e:#}"))}));
         r
     }

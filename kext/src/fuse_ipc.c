@@ -148,13 +148,6 @@ fticket_alloc(struct fuse_data *data)
 
     bzero(ftick, sizeof(struct fuse_ticket));
 
-    data->ticketer++;
-    if (data->ticketer == 0) {
-        /* Unique 0 is reserved for notifications. */
-        data->ticketer = 1;
-    }
-
-    ftick->tk_unique = data->ticketer;
     ftick->tk_data = data;
 
     fiov_init(&ftick->tk_ms_fiov, sizeof(struct fuse_in_header));
@@ -492,6 +485,8 @@ fdata_alloc(struct proc *p)
     data->aw_mtx        = lck_mtx_alloc_init(fuse_lock_group, fuse_lock_attr);
     data->ticket_mtx    = lck_mtx_alloc_init(fuse_lock_group, fuse_lock_attr);
     data->async_mtx     = lck_mtx_alloc_init(fuse_lock_group, fuse_lock_attr);
+    data->sfc_mtx       = lck_mtx_alloc_init(fuse_lock_group, fuse_lock_attr);
+    data->sfc_inflight  = false;
     data->negcache      = fuse_negcache_alloc(); /* KrakenFS (build 8); may be NULL */
     /*
      * KrakenFS (build 7): the write-behind watchdog. THREAD_CALL_OPTIONS_ONCE:
@@ -588,6 +583,11 @@ fdata_destroy(struct fuse_data *data)
     lck_mtx_free(data->async_mtx, fuse_lock_group);
     data->async_mtx = NULL;
 
+    if (data->sfc_mtx != NULL) {
+        lck_mtx_free(data->sfc_mtx, fuse_lock_group);
+        data->sfc_mtx = NULL;
+    }
+
     fuse_negcache_free(data->negcache);
     data->negcache = NULL;
 
@@ -630,7 +630,7 @@ fdata_set_dead(struct fuse_data *data, bool fdev_locked)
     }
 
     data->dataflags |= FSESS_DEAD;
-    fuse_wakeup_one((caddr_t)data);
+    fuse_wakeup((caddr_t)data);
 #if M_OSXFUSE_ENABLE_DSELECT
     selwakeup((struct selinfo*)&data->d_rsel);
 #endif /* M_OSXFUSE_ENABLE_DSELECT */
@@ -778,6 +778,12 @@ fuse_ticket_fetch(struct fuse_data *data)
             panic("krakenfs: ticket allocation failed");
         }
         fuse_lck_mtx_lock(data->ticket_mtx);
+        data->ticketer++;
+        if (data->ticketer == 0) {
+            /* Unique 0 is reserved for notifications. */
+            data->ticketer = 1;
+        }
+        ftick->tk_unique = data->ticketer;
         fuse_push_allticks(ftick);
     } else {
         /* locked here */
@@ -1290,7 +1296,9 @@ fuse_body_audit(struct fuse_ticket *ftick, size_t blen)
 
         FB_AUDIT_CASE_NO_OUT(FUSE_FLUSH)
 
-        FB_AUDIT_CASE_SIZE(FUSE_INIT, >=, 8)
+        case FUSE_INIT:
+            err = (blen >= 8 && blen <= 4096) ? 0 : EINVAL;
+            break;
 
         FB_AUDIT_CASE_OUT(FUSE_OPENDIR, fuse_open_out)
 
@@ -1324,8 +1332,10 @@ fuse_body_audit(struct fuse_ticket *ftick, size_t blen)
 
         FB_AUDIT_CASE_NO_OUT(FUSE_DESTROY)
 
-        FB_AUDIT_CASE_SIZE(FUSE_IOCTL, >=,
-                        fuse_ioctl_out_sizeof(DATOI(data)))
+        case FUSE_IOCTL:
+            err = (blen >= (size_t)fuse_ioctl_out_sizeof(DATOI(data)) &&
+                   blen <= (size_t)FUSE_MAX_IOSIZE) ? 0 : EINVAL;
+            break;
 
         case FUSE_POLL:
             /* TBD */
@@ -1493,7 +1503,7 @@ fdisp_make_canfail(struct fuse_dispatcher *fdip,
                                  sizeof(struct fuse_in_header) + fdip->iosize);
 
     if (failed) {
-        fuse_ticket_kill(fdip->tick);
+        fticket_set_kill(fdip->tick);
         fuse_ticket_release(fdip->tick);
         fdip->tick = NULL;
         return failed;

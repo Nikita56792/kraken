@@ -46,8 +46,9 @@ xcrun swiftc $OPT \
 sed "s/__BUILD__/$BUILD_NO/" "$APP_DIR/Resources/Info.plist" > "$OUT/Contents/Info.plist"
 printf 'APPL????' > "$OUT/Contents/PkgInfo"
 
-# No app icon yet (the status item uses the SF Symbol "archivebox"); drop a Kraken.icns into
-# Resources/ and add CFBundleIconFile to Info.plist when there is one.
+if [ -f "$APP_DIR/Resources/Kraken.icns" ]; then
+  cp "$APP_DIR/Resources/Kraken.icns" "$OUT/Contents/Resources/Kraken.icns"
+fi
 
 if [ "$BUNDLE_CLI" = 1 ]; then
   for f in "$ROOT/core/target/release/kraken" "$ROOT/nfs/target/release/kraken-nfs"; do

@@ -41,7 +41,7 @@ pub fn generate_host_ip(hostnum: u16) -> String {
 async fn process_socket(socket: tokio::net::TcpStream, context: RPCContext) -> Result<(), anyhow::Error> {
     let _ = socket.set_nodelay(true);
     let (read_half, mut write_half) = socket.into_split();
-    let (reply_send, mut reply_recv) = mpsc::unbounded_channel::<SocketMessageType>();
+    let (reply_send, mut reply_recv) = mpsc::channel::<SocketMessageType>(256);
     let context = Arc::new(context);
 
     let reader = tokio::spawn(async move {
@@ -51,7 +51,10 @@ async fn process_socket(socket: tokio::net::TcpStream, context: RPCContext) -> R
             match read_fragment(&mut reader, &mut cur_fragment).await {
                 Ok(true) => {
                     let fragment = std::mem::take(&mut cur_fragment);
-                    dispatch_rpc(fragment, context.clone(), reply_send.clone());
+                    let Ok(permit) = reply_send.clone().reserve_owned().await else {
+                        break;
+                    };
+                    dispatch_rpc(fragment, context.clone(), permit);
                 },
                 Ok(false) => {},
                 Err(e) => {
@@ -74,20 +77,27 @@ async fn process_socket(socket: tokio::net::TcpStream, context: RPCContext) -> R
             },
             None => break Ok(()),
         }
+        let mut pending_err = None;
         while let Ok(next) = reply_recv.try_recv() {
             match next {
                 Ok(msg) => batch.push(msg),
                 Err(e) => {
                     debug!("Message handling closed : {:?}", e);
+                    pending_err = Some(e);
                     break;
                 },
             }
         }
-        if let Err(e) = write_batch(&mut write_half, &batch).await {
-            error!("Write error {:?}", e);
-            break Err(e.into());
+        if !batch.is_empty() {
+            if let Err(e) = write_batch(&mut write_half, &batch).await {
+                error!("Write error {:?}", e);
+                break Err(e.into());
+            }
+            batch.clear();
         }
-        batch.clear();
+        if let Some(e) = pending_err {
+            break Err(e);
+        }
     };
     reader.abort();
     result
@@ -225,7 +235,7 @@ impl<T: NFSFileSystem + Send + Sync + 'static> NFSTcp for NFSTcpListener<T> {
             static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
             let context = RPCContext {
                 local_port: self.port,
-                client_addr: socket.peer_addr().unwrap().to_string(),
+                client_addr: socket.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "unknown".to_string()),
                 conn_id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
                 auth: crate::rpc::auth_unix::default(),
                 vfs: self.arcfs.clone(),

@@ -555,10 +555,18 @@ impl StoreInner {
             let lo = j * UNIT;
             ring.fill(s, ino, off + lo as u64, &data[lo..(lo + UNIT).min(data.len())]);
         }
-        self.ring_stage_hook(RingStage::AfterCopy)?;
+        if let Err(e) = self.ring_stage_hook(RingStage::AfterCopy) {
+            ws.st.lock().unwrap().inflight.remove(&off);
+            return Err(e);
+        }
         let wake = {
             let mut w = ws.st.lock().unwrap();
             w.inflight.remove(&off);
+            if w.detached {
+                drop(w);
+                ring.release(slots);
+                return Ok(Staged::NotRing);
+            }
             for (j, &s) in slots.iter().enumerate() {
                 let lo = j * UNIT;
                 w.pieces.insert(off + lo as u64, (s, ((lo + UNIT).min(data.len()) - lo) as u32));
@@ -581,7 +589,28 @@ impl StoreInner {
         if end <= i.size && now - i.mtime_ns < 10_000_000 {
             return Ok(Staged::Done(i));
         }
-        let i = if i.hot || end <= i.size { self.write_meta_impl(ino, end, now)? } else { self.cow_append_impl(ino, off, end, now, true)? };
+        let i = if i.hot || end <= i.size {
+            self.write_meta_impl(ino, end, now)?
+        } else {
+            match self.cow_append_impl(ino, off, end, now, false) {
+                Ok(i) => i,
+                Err(e) if FsError::of(&e) == Some(FsError::Invalid) => {
+                    // A concurrent higher-offset write already advanced `cur.size >= end`:
+                    // this write is already covered by `cur.size`.
+                    let cur = self.stat(ino)?;
+                    if cur.size >= end {
+                        if now - cur.mtime_ns < 10_000_000 {
+                            cur
+                        } else {
+                            self.write_meta_impl(ino, end, now)?
+                        }
+                    } else {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        };
         self.ring_stage_hook(RingStage::AfterMeta)?;
         Ok(Staged::Done(i))
     }
@@ -616,9 +645,10 @@ impl StoreInner {
             return Ok(());
         }
         let i = self.stat(ino)?;
-        let empty = match std::fs::metadata(self.hot_path(ino)) {
-            Ok(md) => md.len() == 0,
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        let (empty, existed) = match std::fs::metadata(self.hot_path(ino)) {
+            Ok(md) => (md.len() == 0, true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (true, false),
+            Err(_) => (false, false),
         };
         if i.kind != Kind::File || !i.hot || i.size != 0 || i.media || !empty {
             return Ok(());
@@ -627,6 +657,16 @@ impl StoreInner {
         let st = self.hot_state(ino);
         if !st.stream.try_lock().is_ok_and(|s| s.is_none()) {
             return Ok(());
+        }
+        // Remove any empty hot/<ino> before attaching to the ring so `ring_seal_small` (which
+        // assumes a ring file has no hot file) never leaves orphan 0-byte hot files behind.
+        // Lock order: seal_gate -> inode_gate -> stripe.
+        if existed {
+            let _s = self.stripe(ino).lock().unwrap();
+            self.hot_fds.remove(&ino);
+            let _ = std::fs::remove_file(self.hot_path(ino));
+        } else {
+            self.hot_fds.remove(&ino);
         }
         self.ring_streams.lock().unwrap().insert(ino, Arc::new(WriteStream::new(ino, 0)));
         Ok(())
@@ -938,4 +978,66 @@ fn fs2_free(path: &Path) -> Option<u64> {
     let c = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
     (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize)
+}
+
+#[cfg(test)]
+mod wave1a_ring_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn hot_count(root: &Path) -> usize {
+        std::fs::read_dir(root.join("hot")).map(|d| d.count()).unwrap_or(0)
+    }
+
+    #[test]
+    fn zero_orphan_hot_files_after_truncate_zero_ring_write_and_seal_small() {
+        let dir = std::env::temp_dir().join(format!("kraken-hot-leak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = crate::profile::Profile::Balanced.settings();
+        s.cache_bytes = 16 << 20;
+        s.threads = 2;
+        let st = Store::create(&dir, s).unwrap();
+        st.enable_ring(16 << 20).unwrap();
+
+        let seal_now = SealConfig { seal_after: Duration::ZERO, ..SealConfig::realtime() };
+
+        // 1. Sealed file truncated to 0 (`ensure_hot_locked(ino, 0)`): must not create empty hot/<ino>.
+        let (f1, _) = st.create_file(ROOT_INO, b"f1", 0o644, true).unwrap();
+        st.write_at(f1, 0, &[0xAB; 8192]).unwrap();
+        st.notify_release(f1);
+        st.seal_pass(&seal_now).unwrap();
+        assert!(!st.stat(f1).unwrap().hot);
+        assert_eq!(hot_count(&dir), 0);
+
+        st.truncate(f1, 0).unwrap();
+        assert!(!st.hot_path(f1).exists(), "truncate(0) of sealed file must not create empty hot/<ino>");
+        assert_eq!(hot_count(&dir), 0);
+
+        // 2. Empty hot file that somehow has a pre-existing 0-byte hot/<ino>: `ring_attach` must remove it.
+        let (f2, _) = st.create_file(ROOT_INO, b"f2", 0o644, true).unwrap();
+        std::fs::File::create(st.hot_path(f2)).unwrap();
+        assert!(st.hot_path(f2).exists());
+
+        // Write both through the staging ring and seal via `ring_seal_small`.
+        let payload1 = vec![0x33u8; 4096];
+        let payload2 = vec![0x77u8; 4096];
+        st.write_at(f1, 0, &payload1).unwrap();
+        st.write_at(f2, 0, &payload2).unwrap();
+        assert!(st.ring_attached(f1) && st.ring_attached(f2));
+        assert!(!st.hot_path(f1).exists() && !st.hot_path(f2).exists(), "ring_attach removed empty hot files");
+
+        st.notify_release(f1);
+        st.notify_release(f2);
+        let r = st.seal_pass(&seal_now).unwrap();
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert!(!st.stat(f1).unwrap().hot && !st.stat(f2).unwrap().hot);
+        assert_eq!(hot_count(&dir), 0, "zero orphan hot/<ino> files after ring_seal_small");
+        assert_eq!(st.read_file(f1).unwrap(), payload1);
+        assert_eq!(st.read_file(f2).unwrap(), payload2);
+
+        let (problems, _, _, _) = st.fsck().unwrap();
+        assert!(problems.is_empty(), "fsck: {problems:?}");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

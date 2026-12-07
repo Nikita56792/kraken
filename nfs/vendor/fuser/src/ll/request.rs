@@ -435,10 +435,10 @@ mod op {
                 if self.arg.crtime == 0xffffffff83da4f80 {
                     None
                 } else {
-                    Some(
-                        SystemTime::UNIX_EPOCH
-                            + std::time::Duration::new(self.arg.crtime, self.arg.crtimensec),
-                    )
+                    Some(system_time_from_time(
+                        self.arg.crtime as i64,
+                        self.arg.crtimensec,
+                    ))
                 }
             } else {
                 None
@@ -449,10 +449,10 @@ mod op {
         pub(crate) fn chgtime(&self) -> Option<SystemTime> {
             #[cfg(target_os = "macos")]
             if self.valid().contains(FattrFlags::FATTR_CHGTIME) {
-                Some(
-                    SystemTime::UNIX_EPOCH
-                        + std::time::Duration::new(self.arg.chgtime, self.arg.chgtimensec),
-                )
+                Some(system_time_from_time(
+                    self.arg.chgtime as i64,
+                    self.arg.chgtimensec,
+                ))
             } else {
                 None
             }
@@ -462,10 +462,10 @@ mod op {
         pub(crate) fn bkuptime(&self) -> Option<SystemTime> {
             #[cfg(target_os = "macos")]
             if self.valid().contains(FattrFlags::FATTR_BKUPTIME) {
-                Some(
-                    SystemTime::UNIX_EPOCH
-                        + std::time::Duration::new(self.arg.bkuptime, self.arg.bkuptimensec),
-                )
+                Some(system_time_from_time(
+                    self.arg.bkuptime as i64,
+                    self.arg.bkuptimensec,
+                ))
             } else {
                 None
             }
@@ -1000,6 +1000,7 @@ mod op {
     impl Init<'_> {
         pub(crate) fn capabilities(&self) -> InitFlags {
             let flags = InitFlags::from_bits_retain(u64::from(self.arg.flags));
+            #[cfg(not(target_os = "macos"))]
             if flags.contains(InitFlags::FUSE_INIT_EXT) {
                 return InitFlags::from_bits_retain(
                     u64::from(self.arg.flags) | (u64::from(self.arg.flags2) << 32),
@@ -1015,7 +1016,10 @@ mod op {
         }
 
         pub(crate) fn reply(&self, config: &crate::KernelConfig) -> ResponseData {
+            #[cfg(not(target_os = "macos"))]
             let flags = config.requested | InitFlags::FUSE_INIT_EXT;
+            #[cfg(target_os = "macos")]
+            let flags = config.requested;
             // use requested features and reported as capable
             let flags = flags & self.capabilities();
 
@@ -1359,7 +1363,8 @@ mod op {
     }
     impl IoCtl<'_> {
         pub(crate) fn in_data(&self) -> &[u8] {
-            &self.data[..self.arg.in_size as usize]
+            let len = (self.arg.in_size as usize).min(self.data.len());
+            &self.data[..len]
         }
         pub(crate) fn unrestricted(&self) -> bool {
             self.flags().contains(IoctlFlags::FUSE_IOCTL_UNRESTRICTED)
@@ -1747,7 +1752,9 @@ mod op {
                     arg: data.fetch()?,
                     data: data.fetch_all(),
                 };
-                assert!(out.data().len() == out.arg.size as usize);
+                if out.data().len() != out.arg.size as usize {
+                    return None;
+                }
                 out
             }),
             fuse_opcode::FUSE_STATFS => Operation::StatFs(StatFs { header }),
@@ -1766,7 +1773,9 @@ mod op {
                     name: data.fetch_str()?,
                     value: data.fetch_all(),
                 };
-                assert!(out.value.len() == out.arg.size as usize);
+                if out.value.len() != out.arg.size as usize {
+                    return None;
+                }
                 out
             }),
             fuse_opcode::FUSE_GETXATTR => Operation::GetXAttr(GetXAttr {
@@ -2258,6 +2267,9 @@ impl<'a> TryFrom<&'a [u8]> for AnyRequest<'a> {
             .fetch()
             .ok_or_else(|| RequestError::ShortReadHeader(arg_iter.len()))?;
         // Check data size
+        if header.len < size_of::<fuse_in_header>() as u32 {
+            return Err(RequestError::ShortReadHeader(header.len as usize));
+        }
         if data_len < header.len as usize {
             return Err(RequestError::ShortRead(data_len, header.len as usize));
         }

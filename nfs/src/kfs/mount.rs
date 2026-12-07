@@ -66,6 +66,8 @@ pub fn mount_kfs(fs: KfsFs, opts: &Options, done: Done) -> anyhow::Result<JoinHa
         // returns once the helper has exec'd, not when it is done.
         let mut child = cmd.spawn().with_context(|| format!("cannot run {}", Path::new(&helper).display()))?;
         let fd = OwnedFd::from(dev);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel_session = cancel.clone();
         let (hs_tx, hs_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let session = std::thread::Builder::new().name("kraken-kfs-session".into()).spawn(move || {
             let mut config = fuser::Config::default();
@@ -74,7 +76,7 @@ pub fn mount_kfs(fs: KfsFs, opts: &Options, done: Done) -> anyhow::Result<JoinHa
             config.n_threads = Some(session_threads());
             (config.spin_us, config.spin_threads) = spin;
             config.acl = fuser::SessionACL::All; // the kext enforces access (default_permissions)
-            let r = match fuser::Session::from_fd(fs, fd, fuser::SessionACL::All, config) {
+            let r = match fuser::Session::from_fd_cancellable(fs, fd, fuser::SessionACL::All, config, cancel_session) {
                 Ok(s) => {
                     let _ = hs_tx.send(Ok(()));
                     s.run()
@@ -89,34 +91,70 @@ pub fn mount_kfs(fs: KfsFs, opts: &Options, done: Done) -> anyhow::Result<JoinHa
         })?;
         // The helper's verdict, then the handshake (served concurrently by the session thread).
         let t0 = Instant::now();
+        let mut hs_ok = false;
+        let abort_session = |session: JoinHandle<std::io::Result<()>>, timeout: Duration| {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = unmount(&opts.mountpoint);
+            join_bounded(session, timeout);
+        };
         let status = loop {
             if let Some(s) = child.try_wait()? {
                 break s;
             }
             if t0.elapsed() > Duration::from_secs(opts.daemon_timeout as u64 + 30) {
                 let _ = child.kill();
+                let _ = child.wait();
+                abort_session(session, Duration::from_secs(2));
                 bail!("{} did not finish within {} s", Path::new(&helper).display(), opts.daemon_timeout + 30);
             }
-            if let Ok(Err(e)) = hs_rx.try_recv() {
-                bail!("FUSE handshake on /dev/krakenfs{n} failed: {e}");
+            match hs_rx.try_recv() {
+                Ok(Ok(())) => hs_ok = true,
+                Ok(Err(e)) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    abort_session(session, Duration::from_secs(2));
+                    bail!("FUSE handshake on /dev/krakenfs{n} failed: {e}");
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) if !hs_ok => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    abort_session(session, Duration::from_secs(2));
+                    bail!("FUSE session thread exited before handshake on /dev/krakenfs{n}");
+                }
+                Err(_) => {}
             }
             std::thread::sleep(Duration::from_millis(10));
         };
         if !status.success() {
+            abort_session(session, Duration::from_secs(2));
             bail!("{} -o {options} {} failed ({status})", Path::new(&helper).display(), opts.mountpoint.display());
+        }
+        if hs_ok {
+            return Ok(session);
         }
         match hs_rx.recv_timeout(Duration::from_secs(opts.daemon_timeout as u64)) {
             Ok(Ok(())) => Ok(session),
             // Mounted by the helper but not served: take the dead mount away again.
             Ok(Err(e)) => {
-                let _ = unmount(&opts.mountpoint);
+                abort_session(session, Duration::from_secs(2));
                 bail!("FUSE handshake on /dev/krakenfs{n} failed: {e}")
             }
             Err(_) => {
-                let _ = unmount(&opts.mountpoint);
+                abort_session(session, Duration::from_secs(2));
                 bail!("mounted, but the kernel sent no FUSE INIT within {} s", opts.daemon_timeout)
             }
         }
+    }
+}
+
+#[cfg(not(feature = "macfuse"))]
+fn join_bounded(h: JoinHandle<std::io::Result<()>>, timeout: Duration) {
+    let t0 = Instant::now();
+    while !h.is_finished() && t0.elapsed() < timeout {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if h.is_finished() {
+        let _ = h.join();
     }
 }
 
@@ -151,7 +189,7 @@ pub fn mount_macfuse(fs: KfsFs, opts: &Options, done: Done) -> anyhow::Result<Jo
     }
 }
 
-/// unmount(2): retried for 5 s while busy (files still open), then forced. Not mounted = done.
+/// unmount(2): retried for 1.5 s while busy (files still open), then forced. Not mounted = done.
 pub fn unmount(mountpoint: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(mountpoint.as_os_str().as_bytes())?;
@@ -163,9 +201,9 @@ pub fn unmount(mountpoint: &Path) -> std::io::Result<()> {
         let e = std::io::Error::last_os_error();
         match e.raw_os_error() {
             Some(libc::EINVAL | libc::ENOENT) => return Ok(()), // not (any more) a mount point
-            Some(libc::EBUSY) if t0.elapsed() < Duration::from_secs(5) => std::thread::sleep(Duration::from_millis(200)),
+            Some(libc::EBUSY) if t0.elapsed() < Duration::from_millis(1500) => std::thread::sleep(Duration::from_millis(100)),
             Some(libc::EBUSY) => {
-                eprintln!("kraken-nfs: kfs: {} still busy after 5 s: forcing the unmount", mountpoint.display());
+                eprintln!("kraken-nfs: kfs: {} still busy after 1.5 s: forcing the unmount", mountpoint.display());
                 if unsafe { libc::unmount(c.as_ptr(), libc::MNT_FORCE) } == 0 {
                     return Ok(());
                 }
@@ -176,14 +214,10 @@ pub fn unmount(mountpoint: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Session threads reading /dev/krakenfs (`KRAKENFS_SESSION_THREADS`, default 2). Measured during
-/// 1 GiB writes (WRITEs handled on the session thread): 1 thread 5.0 GB/s but a lookup waited up
-/// to 52–61 ms behind a write; 2 threads 5.0 GB/s, max 6 ms; 4 threads 3.8 GB/s (writes of one
-/// file contend). With spinning (below) the second thread stands by in user space and steps in
-/// only when the first stays busy for 0.5 ms; ditto of /Applications/Utilities (9 runs each,
-/// median): 1 thread 1.26 s, 2 threads 1.27 s, 3 threads 1.28 s (spinning off: 1.35–1.38 s).
+/// Session threads reading /dev/krakenfs (`KRAKENFS_SESSION_THREADS`, default 4, with 1 active
+/// spinner and 3 standby threads ready for concurrent cold metadata reads).
 fn session_threads() -> usize {
-    std::env::var("KRAKENFS_SESSION_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).clamp(1, 16)
+    std::env::var("KRAKENFS_SESSION_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4).clamp(1, 16)
 }
 
 /// Spinning after a reply (fuser channel.rs `Receiver` / `Watch`): a session thread keeps reading

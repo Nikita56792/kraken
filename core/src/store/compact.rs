@@ -101,6 +101,29 @@ impl CompactReport {
 
 const REC_HDR: u64 = crate::segment::HEADER_LEN as u64;
 
+/// Internal signal from a compaction commit when concurrent streaming/cloning resurrected
+/// one or more planned-dead chunks: the caller copies ONLY those chunks and retries without
+/// discarding the already-copied live records.
+#[derive(Debug)]
+struct ResurrectedChunks(Vec<(ChunkId, Loc)>);
+impl std::fmt::Display for ResurrectedChunks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} garbage chunk(s) resurrected during compaction", self.0.len())
+    }
+}
+impl std::error::Error for ResurrectedChunks {}
+
+/// Same signal for `recompress_commit`, carrying indexes into its `dead` vec (whose verified
+/// payloads are already in memory).
+#[derive(Debug)]
+struct ResurrectedIdx(Vec<usize>);
+impl std::fmt::Display for ResurrectedIdx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} garbage chunk(s) resurrected during recompression", self.0.len())
+    }
+}
+impl std::error::Error for ResurrectedIdx {}
+
 impl StoreInner {
     fn compact_stage(&self, policy: &CompactPolicy, what: &str) {
         if !policy.stage_pause.is_zero() {
@@ -109,32 +132,52 @@ impl StoreInner {
         }
     }
 
-    /// Per-segment usage of every immutable segment (see module doc). Call with `ingest_lock`.
-    fn segment_usage(&self, boundary: u32) -> Result<(Vec<SegmentUsage>, HashMap<u32, Vec<(ChunkId, Loc)>>)> {
-        let retired = self.retired_segments()?;
+    fn retired_segments_tx(&self, tx: &redb::ReadTransaction) -> Result<HashSet<u32>> {
+        let t = match tx.open_table(RETIRED) {
+            Ok(t) => t,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(HashSet::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = HashSet::new();
+        for r in t.iter()? {
+            out.insert(r?.0.value());
+        }
+        Ok(out)
+    }
+
+    /// Per-segment usage of every immutable segment from a pre-captured snapshot (runs WITHOUT
+    /// `ingest_lock` so the sealer is never stalled during the CHUNKS scan).
+    fn segment_usage_from_snapshot(
+        &self,
+        snapshot: redb::ReadTransaction,
+        boundary: u32,
+        retired: &HashSet<u32>,
+        seg_ids: &[u32],
+    ) -> Result<(Vec<SegmentUsage>, HashMap<u32, Vec<(ChunkId, Loc)>>)> {
         let mut rows: HashMap<u32, Vec<(ChunkId, Loc)>> = HashMap::new();
         let mut usage: HashMap<u32, SegmentUsage> = HashMap::new();
-        {
-            let tx = self.j.db.begin_read()?;
-            for r in tx.open_table(CHUNKS)?.iter()? {
-                let (k, v) = r?;
-                let (loc, refs) = decode_chunk(v.value());
-                let u = usage.entry(loc.segment).or_insert_with(|| SegmentUsage { id: loc.segment, ..Default::default() });
-                let bytes = REC_HDR + loc.stored_len as u64;
-                if refs > 0 {
-                    u.live_records += 1;
-                    u.live_bytes += bytes;
-                } else {
-                    u.garbage_records += 1;
-                    u.garbage_bytes += bytes;
-                }
-                if loc.segment < boundary {
-                    rows.entry(loc.segment).or_default().push((*k.value(), loc));
-                }
+        for (idx, r) in snapshot.open_table(CHUNKS)?.iter()?.enumerate() {
+            if idx & 4095 == 0 && self.j.shutdown.load(Relaxed) {
+                bail!("shutdown requested");
+            }
+            let (k, v) = r?;
+            let (loc, refs) = decode_chunk(v.value());
+            let u = usage.entry(loc.segment).or_insert_with(|| SegmentUsage { id: loc.segment, ..Default::default() });
+            let bytes = REC_HDR + loc.stored_len as u64;
+            if refs > 0 {
+                u.live_records += 1;
+                u.live_bytes += bytes;
+            } else {
+                u.garbage_records += 1;
+                u.garbage_bytes += bytes;
+            }
+            if loc.segment < boundary {
+                rows.entry(loc.segment).or_default().push((*k.value(), loc));
             }
         }
+        drop(snapshot);
         let mut out = vec![];
-        for sid in self.segs.list_ids()? {
+        for &sid in seg_ids {
             if sid >= boundary || retired.contains(&sid) {
                 continue;
             }
@@ -148,16 +191,7 @@ impl StoreInner {
 
     pub(crate) fn retired_segments(&self) -> Result<HashSet<u32>> {
         let tx = self.j.db.begin_read()?;
-        let t = match tx.open_table(RETIRED) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(HashSet::new()),
-            Err(e) => return Err(e.into()),
-        };
-        let mut out = HashSet::new();
-        for r in t.iter()? {
-            out.insert(r?.0.value());
-        }
-        Ok(out)
+        self.retired_segments_tx(&tx)
     }
 
     /// At open: finishes compactions whose commit happened but whose old files may still exist.
@@ -184,14 +218,19 @@ impl StoreInner {
     /// store serves reads and writes and the sealer runs.
     pub fn compact(&self, policy: &CompactPolicy) -> Result<CompactReport> {
         let mut report = CompactReport::default();
-        let (usage, mut rows, gen0) = {
+        // Hold `ingest_lock` only to rotate and capture a consistent read snapshot; release it
+        // BEFORE scanning the full CHUNKS table so sealing is never stalled by planning.
+        let (snapshot, boundary, retired, seg_ids, gen0) = {
             let _ingest = self.ingest_lock.lock().unwrap();
             // Segments at or above the pending floor hold records of a streaming ingest that are
             // not published yet: they look unindexed but must not be touched.
             let boundary = self.segs.rotate()?.min(self.pending_segment_floor().unwrap_or(u32::MAX));
-            let (usage, rows) = self.segment_usage(boundary)?;
-            (usage, rows, self.index_gen.load(SeqCst))
+            let snapshot = self.j.db.begin_read()?;
+            let retired = self.retired_segments_tx(&snapshot)?;
+            let seg_ids = self.segs.list_ids()?;
+            (snapshot, boundary, retired, seg_ids, self.index_gen.load(SeqCst))
         };
+        let (usage, mut rows) = self.segment_usage_from_snapshot(snapshot, boundary, &retired, &seg_ids)?;
         report.segments_scanned = usage.len() as u64;
         report.candidates = usage
             .into_iter()
@@ -219,6 +258,7 @@ impl StoreInner {
             let planned: Vec<(ChunkId, Loc)> = ids.iter().flat_map(|sid| rows.remove(sid).unwrap_or_default()).collect();
             match self.compact_group(policy, &group, planned, gen0, &mut report) {
                 Ok(()) => {}
+                Err(_) if self.j.shutdown.load(Relaxed) => break,
                 Err(e) => report.skipped.push((ids, format!("{e:#}"))),
             }
         }
@@ -230,52 +270,36 @@ impl StoreInner {
         Ok(report)
     }
 
-    fn compact_group(&self, policy: &CompactPolicy, group: &[SegmentUsage], planned: Vec<(ChunkId, Loc)>, gen0: u64, report: &mut CompactReport) -> Result<()> {
-        let _ingest = self.ingest_lock.lock().unwrap();
-        ensure!(self.index_gen.load(SeqCst) == gen0, "chunk index was rebuilt during compaction; run it again");
-        let floor = self.pending_segment_floor().unwrap_or(u32::MAX);
-        ensure!(group.iter().all(|u| u.id < floor), "segment at or above the streaming-ingest floor {floor}; run it again");
-        // Re-validate under the lock: refcounts may have dropped (never risen: no ingest ran
-        // with a stale view — a resurrection since planning shows up here as refs > 0).
-        let mut live: Vec<(ChunkId, Loc)> = vec![];
-        let mut dead: Vec<ChunkId> = vec![];
-        {
-            let tx = self.j.db.begin_read()?;
-            let chunks = tx.open_table(CHUNKS)?;
-            for (id, loc) in planned {
-                let Some(v) = chunks.get(&id)? else { bail!("chunk {} vanished during compaction", hex(&id[..8])) };
-                let (cur, refs) = decode_chunk(v.value());
-                ensure!(cur == loc, "chunk {} moved during compaction", hex(&id[..8]));
-                if refs > 0 { live.push((id, loc)) } else { dead.push(id) }
-            }
+    /// Reads, verifies, and appends `list` (in segment/offset order) into the open segment,
+    /// recording each `(id, old_loc, new_loc)` in `moves`.
+    fn copy_compact_records(&self, list: &[(ChunkId, Loc)], moves: &mut Vec<(ChunkId, Loc, Loc)>, copied_bytes: &mut u64) -> Result<()> {
+        if list.is_empty() {
+            return Ok(());
         }
-        let victims: HashSet<u32> = group.iter().map(|u| u.id).collect();
-        live.sort_by_key(|(_, l)| (l.segment, l.offset));
-        self.compact_stage(policy, &format!("copying {} live record(s) out of segment(s) {:?}", live.len(), victims));
-        // Copy: large reads of adjacent records, verified, appended unchanged in ≤ 8 MB batches.
-        let locs: Vec<Loc> = live.iter().map(|c| c.1).collect();
-        let mut moves: Vec<(ChunkId, Loc, Loc)> = Vec::with_capacity(live.len());
+        let locs: Vec<Loc> = list.iter().map(|c| c.1).collect();
         let mut pending: Vec<(ChunkId, Codec, usize, Vec<u8>)> = vec![];
         let mut pending_from: Vec<Loc> = vec![];
         let mut pending_bytes = 0usize;
-        let mut copied_bytes = 0u64;
         let mut flush = |pending: &mut Vec<(ChunkId, Codec, usize, Vec<u8>)>, from: &mut Vec<Loc>, moves: &mut Vec<(ChunkId, Loc, Loc)>| -> Result<()> {
             if pending.is_empty() {
                 return Ok(());
             }
             let new = self.segs.append_batch(pending)?;
             for ((rec, old), new) in pending.drain(..).zip(from.drain(..)).zip(new) {
-                copied_bytes += REC_HDR + new.stored_len as u64;
+                *copied_bytes += REC_HDR + new.stored_len as u64;
                 moves.push((rec.0, old, new));
             }
             Ok(())
         };
         for run in crate::segment::plan_runs_max(&locs, 8 << 20) {
+            if self.j.shutdown.load(Relaxed) {
+                bail!("shutdown requested");
+            }
             let first = locs[run[0]];
             let last = locs[*run.last().unwrap()];
             let span = self.segs.read_span(first.segment, first.offset, last.offset + REC_HDR + last.stored_len as u64 - first.offset)?;
             for &i in &run {
-                let (id, loc) = live[i];
+                let (id, loc) = list[i];
                 let rec = &span.bytes()[(loc.offset - first.offset) as usize..];
                 let h = crate::segment::RecordHeader::decode(rec).with_context(|| format!("segment {} offset {}", loc.segment, loc.offset))?;
                 ensure!(h.id == id && h.stored_len == loc.stored_len && h.raw_len == loc.raw_len, "record at seg {} off {} does not match chunk index", loc.segment, loc.offset);
@@ -285,39 +309,138 @@ impl StoreInner {
                 pending.push((id, h.codec, h.raw_len as usize, payload.to_vec()));
                 pending_from.push(loc);
                 if pending_bytes >= 8 << 20 {
-                    flush(&mut pending, &mut pending_from, &mut moves)?;
+                    flush(&mut pending, &mut pending_from, moves)?;
                     pending_bytes = 0;
                 }
             }
         }
-        flush(&mut pending, &mut pending_from, &mut moves)?;
-        drop(flush);
+        flush(&mut pending, &mut pending_from, moves)?;
+        Ok(())
+    }
+
+    fn compact_group(&self, policy: &CompactPolicy, group: &[SegmentUsage], planned: Vec<(ChunkId, Loc)>, gen0: u64, report: &mut CompactReport) -> Result<()> {
+        let _ingest = self.ingest_lock.lock().unwrap();
+        ensure!(self.index_gen.load(SeqCst) == gen0, "chunk index was rebuilt during compaction; run it again");
+        let floor = self.pending_segment_floor().unwrap_or(u32::MAX);
+        ensure!(group.iter().all(|u| u.id < floor), "segment at or above the streaming-ingest floor {floor}; run it again");
+        // Re-validate under the lock: refcounts may have dropped or risen (streaming / clone).
+        let mut live: Vec<(ChunkId, Loc)> = vec![];
+        let mut dead: Vec<(ChunkId, Loc)> = vec![];
+        {
+            let tx = self.j.db.begin_read()?;
+            let chunks = tx.open_table(CHUNKS)?;
+            for (id, loc) in planned {
+                let Some(v) = chunks.get(&id)? else { continue };
+                let (cur, refs) = decode_chunk(v.value());
+                if cur != loc {
+                    continue;
+                }
+                if refs > 0 { live.push((id, loc)) } else { dead.push((id, loc)) }
+            }
+        }
+        let victims: HashSet<u32> = group.iter().map(|u| u.id).collect();
+        live.sort_by_key(|(_, l)| (l.segment, l.offset));
+        self.compact_stage(policy, &format!("copying {} live record(s) out of segment(s) {:?}", live.len(), victims));
+        // Copy: large reads of adjacent records, verified, appended unchanged in ≤ 8 MB batches.
+        let mut moves: Vec<(ChunkId, Loc, Loc)> = Vec::with_capacity(live.len());
+        let mut copied_bytes = 0u64;
+        self.copy_compact_records(&live, &mut moves, &mut copied_bytes)?;
         self.compact_stage(policy, "copied (not yet synced)");
         // The copies before the durable commit that points at them (I4, segment.rs).
         self.j.sync_segments(SyncMode::Barrier)?;
         self.compact_stage(policy, "synced (not yet committed)");
         let file_bytes: u64 = group.iter().map(|u| u.file_bytes).sum();
-        self.durable_txn(|tx| {
-            let mut chunks = tx.open_table(CHUNKS)?;
-            for (id, old, new) in &moves {
-                let cur = chunks.get(id)?.map(|v| *v.value()).context("chunk vanished during compaction")?;
-                let (loc, refs) = decode_chunk(&cur);
-                ensure!(loc == *old, "chunk {} moved during compaction", hex(&id[..8]));
-                chunks.insert(id, &encode_chunk(*new, refs))?;
+        let mut retired_ok = false;
+        let mut dropped_dead = 0u64;
+        for _attempt in 0..8 {
+            let res = self.durable_txn(|tx| {
+                let mut chunks = tx.open_table(CHUNKS)?;
+                // Check dead chunks FIRST before mutating any table: if a concurrent stream or
+                // clone resurrected a garbage chunk while we copied 1 GiB of live data, abort
+                // this unmodified tx and copy ONLY the resurrected chunk(s) instead of discarding
+                // 1 GiB of already-appended records.
+                let mut resurrected = vec![];
+                for &(id, old) in &dead {
+                    if let Some(v) = chunks.get(&id)? {
+                        let (loc, refs) = decode_chunk(v.value());
+                        if loc == old && refs > 0 {
+                            resurrected.push((id, old));
+                        }
+                    }
+                }
+                if !resurrected.is_empty() {
+                    return Err(ResurrectedChunks(resurrected).into());
+                }
+                for &(id, old, new) in &moves {
+                    let cur = chunks.get(&id)?.map(|v| *v.value());
+                    if let Some(cur) = cur {
+                        let (loc, refs) = decode_chunk(&cur);
+                        if loc == old {
+                            chunks.insert(&id, &encode_chunk(new, refs))?;
+                        }
+                    }
+                }
+                let mut dropped = 0u64;
+                for &(id, old) in &dead {
+                    let cur = chunks.get(&id)?.map(|v| *v.value());
+                    if let Some(cur) = cur {
+                        let (loc, refs) = decode_chunk(&cur);
+                        if refs == 0 && loc == old && victims.contains(&loc.segment) {
+                            chunks.remove(&id)?;
+                            dropped += 1;
+                        }
+                    }
+                }
+                let mut retired = tx.open_table(RETIRED)?;
+                for u in group {
+                    retired.insert(u.id, u.file_bytes)?;
+                }
+                tx.open_table(SUPER)?.insert("next_segment", self.segs.next_id() as u64)?;
+                Ok(dropped)
+            }, || self.layout_cache.clear());
+            match res {
+                Ok(dropped) => {
+                    dropped_dead = dropped;
+                    retired_ok = true;
+                    break;
+                }
+                Err(e) => {
+                    let Some(r) = e.downcast_ref::<ResurrectedChunks>() else {
+                        return Err(e);
+                    };
+                    let mut extra = r.0.clone();
+                    let extra_ids: HashSet<ChunkId> = extra.iter().map(|(id, _)| *id).collect();
+                    dead.retain(|(id, _)| !extra_ids.contains(id));
+                    extra.sort_by_key(|(_, l)| (l.segment, l.offset));
+                    self.copy_compact_records(&extra, &mut moves, &mut copied_bytes)?;
+                    self.j.sync_segments(SyncMode::Barrier)?;
+                }
             }
-            for id in &dead {
-                let cur = chunks.get(id)?.map(|v| *v.value()).context("chunk vanished during compaction")?;
-                let (loc, refs) = decode_chunk(&cur);
-                ensure!(refs == 0 && victims.contains(&loc.segment), "garbage chunk {} was referenced again during compaction", hex(&id[..8]));
-                chunks.remove(id)?;
+        }
+        if !retired_ok {
+            // Even under relentless concurrent resurrection, preserve the already-copied live
+            // records in CHUNKS so we never leak up to 1 GiB as unindexed garbage; leave the
+            // victim segments unretired for the next pass.
+            if !moves.is_empty() {
+                self.durable_txn(|tx| {
+                    let mut chunks = tx.open_table(CHUNKS)?;
+                    for &(id, old, new) in &moves {
+                        let cur = chunks.get(&id)?.map(|v| *v.value());
+                        if let Some(cur) = cur {
+                            let (loc, refs) = decode_chunk(&cur);
+                            if loc == old {
+                                chunks.insert(&id, &encode_chunk(new, refs))?;
+                            }
+                        }
+                    }
+                    tx.open_table(SUPER)?.insert("next_segment", self.segs.next_id() as u64)?;
+                    Ok(())
+                }, || self.layout_cache.clear())?;
+                report.records_copied += moves.len() as u64;
+                report.bytes_copied += copied_bytes;
             }
-            let mut retired = tx.open_table(RETIRED)?;
-            for u in group {
-                retired.insert(u.id, u.file_bytes)?;
-            }
-            tx.open_table(SUPER)?.insert("next_segment", self.segs.next_id() as u64)?;
-            Ok(())
-        }, || self.layout_cache.clear())?;
+            bail!("garbage chunks kept being referenced concurrently; live records preserved, segments kept");
+        }
         self.compact_stage(policy, "committed (old segments not yet deleted)");
         for u in group {
             self.segs.retire(u.id)?;
@@ -333,7 +456,7 @@ impl StoreInner {
         report.segments_compacted += group.len() as u64;
         report.records_copied += moves.len() as u64;
         report.bytes_copied += copied_bytes;
-        report.garbage_records_dropped += dead.len() as u64;
+        report.garbage_records_dropped += dropped_dead;
         report.bytes_removed += file_bytes;
         Ok(())
     }
@@ -462,7 +585,7 @@ impl StoreInner {
         let mut report = RecompressReport::default();
         let tag = RECOMPRESS_POLICY << 40 | (p.target_level as u8 as u64) << 32;
         // 1. plan
-        let (snapshot, todo, limit, gen0, mut cursor) = {
+        let (snapshot, todo, gen0, mut cursor) = {
             let _ingest = self.ingest_lock.lock().unwrap();
             let snapshot = self.j.db.begin_read()?;
             let stored = match snapshot.open_table(SUPER) {
@@ -478,33 +601,56 @@ impl StoreInner {
             // The newest segment may still be open (the sealer appends to it). Close it only
             // when everything below is done and it holds enough to be worth a pass (16 MiB, or
             // a whole call's budget), so idle passes do not leave a trail of tiny segments.
-            let open = self.segs.next_id().saturating_sub(1);
-            let mut limit = open.min(floor);
+            let open = self.segs.open_segment().map(|(id, _, _)| id);
+            let mut limit = open.unwrap_or(self.segs.next_id()).min(floor);
             let mut todo = pick(limit);
-            if todo.is_empty() && open < floor && open >= cursor && self.segs.file_len(open)? >= p.max_bytes.clamp(1, 16 << 20) {
-                // A dry run only reads: the tail's indexed records are synced, so it can be
-                // examined in place without closing it.
-                limit = if p.dry_run { open + 1 } else { self.segs.rotate()?.min(floor) };
-                todo = pick(limit);
+            if todo.is_empty() {
+                if let Some(open_id) = open {
+                    if open_id < floor && open_id >= cursor && self.segs.file_len(open_id)? >= p.max_bytes.clamp(1, 16 << 20) {
+                        // A dry run only reads: the tail's indexed records are synced, so it can be
+                        // examined in place without closing it.
+                        limit = if p.dry_run { open_id + 1 } else { self.segs.rotate()?.min(floor) };
+                        todo = pick(limit);
+                    }
+                }
             }
-            (snapshot, todo, limit, self.index_gen.load(SeqCst), cursor)
+            (snapshot, todo, self.index_gen.load(SeqCst), cursor)
         };
         if todo.is_empty() {
             report.done = true;
             report.secs = t0.elapsed().as_secs_f64();
             return Ok(report);
         }
+        // Select ONLY the prefix of segments that fits within `p.max_bytes` (at least one) BEFORE
+        // scanning CHUNKS, so we only materialize chunk rows for this pass's segments (~hundreds
+        // of KB instead of 340+ MB for millions of rows across the entire store).
+        let mut batch_todo: Vec<(u32, u64)> = vec![];
+        let mut batch_bytes = 0u64;
+        for &sid in &todo {
+            if batch_bytes > 0 && batch_bytes >= p.max_bytes {
+                break;
+            }
+            let file_bytes = self.segs.file_len(sid)?;
+            batch_bytes += file_bytes;
+            batch_todo.push((sid, file_bytes));
+        }
+        let has_more_todo = batch_todo.len() < todo.len();
+        let batch_max = batch_todo.last().map(|&(sid, _)| sid).unwrap_or(0);
+        let batch_set: HashSet<u32> = batch_todo.iter().map(|&(sid, _)| sid).collect();
         let mut rows: HashMap<u32, Vec<(ChunkId, Loc, u64)>> = HashMap::new();
-        for r in snapshot.open_table(CHUNKS)?.iter()? {
+        for (idx, r) in snapshot.open_table(CHUNKS)?.iter()?.enumerate() {
+            if idx & 4095 == 0 && self.j.shutdown.load(Relaxed) {
+                bail!("shutdown requested");
+            }
             let (k, v) = r?;
             let (loc, refs) = decode_chunk(v.value());
-            if loc.segment >= cursor && loc.segment < limit {
+            if loc.segment >= cursor && loc.segment <= batch_max && batch_set.contains(&loc.segment) {
                 rows.entry(loc.segment).or_default().push((*k.value(), loc, refs));
             }
         }
         drop(snapshot);
-        // Audio layout of the chunks of WAV/AIFF files in the planned segments.
-        let audio = self.audio_chunk_hints(&todo.iter().copied().collect()).unwrap_or_default();
+        // Audio layout of the chunks of WAV/AIFF files in ONLY this pass's target segments.
+        let audio = self.audio_chunk_hints(&batch_set).unwrap_or_default();
         let qos = libc::qos_class_t::QOS_CLASS_UTILITY;
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(self.settings.threads.max(1))
@@ -513,16 +659,14 @@ impl StoreInner {
                 libc::pthread_set_qos_class_self_np(qos, 0);
             })
             .build()?;
-        let mut examined_bytes = 0u64;
         let mut committed_any = false;
         let mut stopped = false;
-        for &sid in &todo {
-            if self.j.shutdown.load(SeqCst) || (examined_bytes > 0 && examined_bytes >= p.max_bytes) {
+        let mut advance_cursor = true;
+        for &(sid, file_bytes) in &batch_todo {
+            if self.j.shutdown.load(SeqCst) {
                 stopped = true;
                 break;
             }
-            let file_bytes = self.segs.file_len(sid)?;
-            examined_bytes += file_bytes;
             report.segments_examined += 1;
             let mut planned = rows.remove(&sid).unwrap_or_default();
             planned.sort_by_key(|(_, l, _)| l.offset);
@@ -531,13 +675,20 @@ impl StoreInner {
                 Ok(v) => v,
                 Err(e) if is_stale_loc(&e) => {
                     // Retired by a concurrent compaction: its records moved above the cursor.
-                    cursor = sid + 1;
+                    if advance_cursor {
+                        cursor = sid + 1;
+                    }
                     continue;
+                }
+                Err(_) if self.j.shutdown.load(Relaxed) => {
+                    stopped = true;
+                    break;
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");
                     report.skipped.push((sid, msg));
-                    cursor = sid + 1;
+                    // Never advance the persistent cursor past a failed segment.
+                    advance_cursor = false;
                     continue;
                 }
             };
@@ -546,7 +697,9 @@ impl StoreInner {
             let new_bytes: u64 = prepared.iter().map(|r| REC_HDR + r.payload.len() as u64).sum();
             let gain = old_bytes.saturating_sub(new_bytes);
             if gain == 0 || (gain as f64) < p.min_saving * old_bytes as f64 {
-                cursor = sid + 1;
+                if advance_cursor {
+                    cursor = sid + 1;
+                }
                 continue;
             }
             let recompressed = prepared.iter().filter(|r| r.recompressed).count() as u64;
@@ -559,14 +712,17 @@ impl StoreInner {
             }
             // 3. commit
             stage(&format!("prepared segment {sid}: {} record(s) re-encoded", recompressed));
-            match self.recompress_commit(sid, file_bytes, prepared, gen0, tag, &stage) {
+            let next_cursor = advance_cursor.then_some(sid + 1);
+            match self.recompress_commit(sid, file_bytes, prepared, gen0, tag, next_cursor, &stage) {
                 Ok(appended) => {
                     committed_any = true;
                     report.segments_retired += 1;
                     report.chunks_recompressed += recompressed;
                     report.bytes_before += file_bytes;
                     report.bytes_after += appended;
-                    cursor = sid + 1;
+                    if advance_cursor {
+                        cursor = sid + 1;
+                    }
                 }
                 Err(e) => {
                     // Rows moved (concurrent compaction) or the index was rebuilt: replan later.
@@ -576,7 +732,7 @@ impl StoreInner {
                 }
             }
         }
-        report.done = !stopped && report.skipped.is_empty();
+        report.done = !stopped && !has_more_todo && report.skipped.is_empty();
         if committed_any {
             // As after compaction: the copies' segment gets its parity sidecar before the old
             // (protected) segments are gone for good.
@@ -585,9 +741,11 @@ impl StoreInner {
         if !p.dry_run {
             let _ingest = self.ingest_lock.lock().unwrap();
             let cur = self.j.db.begin_read()?.open_table(SUPER)?.get(CURSOR_KEY)?.map(|v| v.value());
-            if cur != Some(tag | cursor as u64) {
+            let cur_id = cur.filter(|v| v & !0xFFFF_FFFF == tag).map_or(0, |v| (v & 0xFFFF_FFFF) as u32);
+            let next = cur_id.max(cursor);
+            if cur != Some(tag | next as u64) {
                 self.durable_txn(|tx| {
-                    tx.open_table(SUPER)?.insert(CURSOR_KEY, tag | cursor as u64)?;
+                    tx.open_table(SUPER)?.insert(CURSOR_KEY, tag | next as u64)?;
                     Ok(())
                 }, || {})?;
             }
@@ -634,10 +792,20 @@ impl StoreInner {
         let parts: Vec<Vec<(usize, Rewritten)>> = pool.install(|| {
             runs.par_iter()
                 .map(|run| -> Result<Vec<(usize, Rewritten)>> {
+                    if self.j.shutdown.load(Relaxed) {
+                        bail!("shutdown requested");
+                    }
                     let first = locs[run[0]];
                     let last = locs[*run.last().unwrap()];
                     let span = self.segs.read_span(sid, first.offset, last.offset + REC_HDR + last.stored_len as u64 - first.offset)?;
-                    run.par_iter().map(|&i| Ok((i, one(&span, first, i)?))).collect()
+                    run.par_iter()
+                        .map(|&i| -> Result<(usize, Rewritten)> {
+                            if self.j.shutdown.load(Relaxed) {
+                                bail!("shutdown requested");
+                            }
+                            Ok((i, one(&span, first, i)?))
+                        })
+                        .collect()
                 })
                 .collect::<Result<Vec<_>>>()
         })?;
@@ -649,68 +817,135 @@ impl StoreInner {
 
     /// Appends the prepared records of segment `sid`, syncs, repoints the chunk rows in one
     /// durable transaction (retiring `sid`) and unlinks the old file. Returns the bytes appended.
-    fn recompress_commit(&self, sid: u32, file_bytes: u64, prepared: Vec<Rewritten>, gen0: u64, tag: u64, stage: &dyn Fn(&str)) -> Result<u64> {
+    fn recompress_commit(&self, sid: u32, file_bytes: u64, prepared: Vec<Rewritten>, gen0: u64, tag: u64, next_cursor: Option<u32>, stage: &dyn Fn(&str)) -> Result<u64> {
         let _ingest = self.ingest_lock.lock().unwrap();
         ensure!(self.index_gen.load(SeqCst) == gen0, "chunk index was rebuilt during recompression; run it again");
         ensure!(sid < self.pending_segment_floor().unwrap_or(u32::MAX), "segment {sid} is at or above the streaming-ingest floor");
-        // Under the lock refcounts can only drop (publishes, the only increments, hold it).
         let mut live: Vec<Rewritten> = Vec::with_capacity(prepared.len());
-        let mut dead: Vec<ChunkId> = vec![];
+        let mut dead: Vec<Rewritten> = vec![];
         {
             let tx = self.j.db.begin_read()?;
             let chunks = tx.open_table(CHUNKS)?;
             for r in prepared {
-                let Some(v) = chunks.get(&r.id)? else { bail!("chunk {} vanished during recompression", hex(&r.id[..8])) };
+                let Some(v) = chunks.get(&r.id)? else { continue };
                 let (cur, refs) = decode_chunk(v.value());
                 ensure!(cur == r.old, "chunk {} moved during recompression", hex(&r.id[..8]));
-                if refs > 0 { live.push(r) } else { dead.push(r.id) }
+                if refs > 0 { live.push(r) } else { dead.push(r) }
             }
         }
         stage(&format!("copying {} record(s) out of segment {sid}", live.len()));
         let mut moves: Vec<(ChunkId, Loc, Loc)> = Vec::with_capacity(live.len());
         let mut appended = 0u64;
-        let mut i = 0;
-        while i < live.len() {
-            // ≤ 8 MB per append batch; payloads move out of `live` (no copy).
-            let mut j = i;
-            let mut bytes = 0usize;
-            while j < live.len() && (j == i || bytes + live[j].payload.len() <= 8 << 20) {
-                bytes += live[j].payload.len();
-                j += 1;
+        let append_rewritten = |list: &mut [Rewritten], moves: &mut Vec<(ChunkId, Loc, Loc)>, appended: &mut u64| -> Result<()> {
+            let mut i = 0;
+            while i < list.len() {
+                // ≤ 8 MB per append batch; payloads move out of `list` (no copy).
+                let mut j = i;
+                let mut bytes = 0usize;
+                while j < list.len() && (j == i || bytes + list[j].payload.len() <= 8 << 20) {
+                    bytes += list[j].payload.len();
+                    j += 1;
+                }
+                let batch: Vec<(ChunkId, Codec, usize, Vec<u8>)> =
+                    list[i..j].iter_mut().map(|r| (r.id, r.codec, r.old.raw_len as usize, std::mem::take(&mut r.payload))).collect();
+                let new = self.segs.append_batch(&batch)?;
+                for (r, n) in list[i..j].iter().zip(new) {
+                    *appended += REC_HDR + n.stored_len as u64;
+                    moves.push((r.id, r.old, n));
+                }
+                i = j;
             }
-            let batch: Vec<(ChunkId, Codec, usize, Vec<u8>)> =
-                live[i..j].iter_mut().map(|r| (r.id, r.codec, r.old.raw_len as usize, std::mem::take(&mut r.payload))).collect();
-            let new = self.segs.append_batch(&batch)?;
-            for (r, n) in live[i..j].iter().zip(new) {
-                appended += REC_HDR + n.stored_len as u64;
-                moves.push((r.id, r.old, n));
-            }
-            i = j;
-        }
+            Ok(())
+        };
+        append_rewritten(&mut live, &mut moves, &mut appended)?;
         stage("copied (not yet synced)");
         // The copies before the durable commit that points at them (I4, segment.rs).
         self.j.sync_segments(SyncMode::Barrier)?;
         stage("synced (not yet committed)");
-        self.durable_txn(|tx| {
-            let mut chunks = tx.open_table(CHUNKS)?;
-            for (id, old, new) in &moves {
-                let cur = chunks.get(id)?.map(|v| *v.value()).context("chunk vanished during recompression")?;
-                let (loc, refs) = decode_chunk(&cur);
-                ensure!(loc == *old, "chunk {} moved during recompression", hex(&id[..8]));
-                chunks.insert(id, &encode_chunk(*new, refs))?;
+        let mut retired_ok = false;
+        for _attempt in 0..8 {
+            let res = self.durable_txn(|tx| {
+                let mut chunks = tx.open_table(CHUNKS)?;
+                // Check dead chunks first: if any were concurrently resurrected by a streaming
+                // publish or clone, append ONLY those payloads and retry without throwing away
+                // the entire recompressed segment!
+                let mut resurrected = vec![];
+                for (idx, r) in dead.iter().enumerate() {
+                    if let Some(v) = chunks.get(&r.id)? {
+                        let (loc, refs) = decode_chunk(v.value());
+                        if loc == r.old && refs > 0 {
+                            resurrected.push(idx);
+                        }
+                    }
+                }
+                if !resurrected.is_empty() {
+                    return Err(ResurrectedIdx(resurrected).into());
+                }
+                for &(id, old, new) in &moves {
+                    let cur = chunks.get(&id)?.map(|v| *v.value());
+                    if let Some(cur) = cur {
+                        let (loc, refs) = decode_chunk(&cur);
+                        if loc == old {
+                            chunks.insert(&id, &encode_chunk(new, refs))?;
+                        }
+                    }
+                }
+                for r in &dead {
+                    let cur = chunks.get(&r.id)?.map(|v| *v.value());
+                    if let Some(cur) = cur {
+                        let (loc, refs) = decode_chunk(&cur);
+                        if refs == 0 && loc == r.old && loc.segment == sid {
+                            chunks.remove(&r.id)?;
+                        }
+                    }
+                }
+                tx.open_table(RETIRED)?.insert(sid, file_bytes)?;
+                let mut sup = tx.open_table(SUPER)?;
+                sup.insert("next_segment", self.segs.next_id() as u64)?;
+                if let Some(next) = next_cursor {
+                    let cur = sup.get(CURSOR_KEY)?.map(|v| v.value());
+                    let cur_id = cur.filter(|v| v & !0xFFFF_FFFF == tag).map_or(0, |v| (v & 0xFFFF_FFFF) as u32);
+                    sup.insert(CURSOR_KEY, tag | cur_id.max(next) as u64)?;
+                }
+                Ok(())
+            }, || self.layout_cache.clear());
+            match res {
+                Ok(()) => {
+                    retired_ok = true;
+                    break;
+                }
+                Err(e) => {
+                    let Some(r) = e.downcast_ref::<ResurrectedIdx>() else {
+                        return Err(e);
+                    };
+                    let mut extra = Vec::with_capacity(r.0.len());
+                    for &idx in r.0.iter().rev() {
+                        extra.push(dead.swap_remove(idx));
+                    }
+                    append_rewritten(&mut extra, &mut moves, &mut appended)?;
+                    self.j.sync_segments(SyncMode::Barrier)?;
+                }
             }
-            for id in &dead {
-                let cur = chunks.get(id)?.map(|v| *v.value()).context("chunk vanished during recompression")?;
-                let (loc, refs) = decode_chunk(&cur);
-                ensure!(refs == 0 && loc.segment == sid, "garbage chunk {} was referenced again during recompression", hex(&id[..8]));
-                chunks.remove(id)?;
+        }
+        if !retired_ok {
+            if !moves.is_empty() {
+                self.durable_txn(|tx| {
+                    let mut chunks = tx.open_table(CHUNKS)?;
+                    for &(id, old, new) in &moves {
+                        let cur = chunks.get(&id)?.map(|v| *v.value());
+                        if let Some(cur) = cur {
+                            let (loc, refs) = decode_chunk(&cur);
+                            if loc == old {
+                                chunks.insert(&id, &encode_chunk(new, refs))?;
+                            }
+                        }
+                    }
+                    tx.open_table(SUPER)?.insert("next_segment", self.segs.next_id() as u64)?;
+                    Ok(())
+                }, || self.layout_cache.clear())?;
             }
-            tx.open_table(RETIRED)?.insert(sid, file_bytes)?;
-            let mut sup = tx.open_table(SUPER)?;
-            sup.insert("next_segment", self.segs.next_id() as u64)?;
-            sup.insert(CURSOR_KEY, tag | (sid as u64 + 1))?;
-            Ok(())
-        }, || self.layout_cache.clear())?;
+            bail!("garbage chunks in segment {sid} kept being referenced concurrently; live records preserved, segment kept");
+        }
         stage("committed (old segment not yet deleted)");
         self.segs.retire(sid)?;
         self.durable_txn(|tx| {

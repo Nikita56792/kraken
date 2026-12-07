@@ -130,16 +130,15 @@ fn optimize_preserves_content_and_metadata_then_undo() {
 #[test]
 fn auto_policy_picks_codec_by_size() {
     let root = tmp_root("auto");
-    fs::write(root.join("big.txt"), text(2 << 20, 3)).unwrap(); // >= 1 MiB -> LZBITMAP
-    fs::write(root.join("mid.txt"), text(600_000, 4)).unwrap(); // < 1 MiB -> LZFSE, resource fork
-    fs::write(root.join("tiny.txt"), text(2500, 5)).unwrap(); // < 1 MiB -> LZFSE, inline
+    fs::write(root.join("big.txt"), text(2 << 20, 3)).unwrap(); // Auto uses safe LZFSE, resource fork
+    fs::write(root.join("mid.txt"), text(600_000, 4)).unwrap(); // LZFSE, resource fork
+    fs::write(root.join("tiny.txt"), text(2500, 5)).unwrap(); // LZFSE, inline
     let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
     let rep = optimize(&root, &opts(DcCodec::Auto), &pool, &|_| {}).unwrap();
     assert!(rep.errors.is_empty(), "{:?}", rep.errors);
     assert_eq!(rep.compressed_files, 3, "{rep:?}");
-    assert_eq!(rep.codec_files.get("lzbitmap"), Some(&1), "{rep:?}");
-    assert_eq!(rep.codec_files.get("lzfse"), Some(&2), "{rep:?}");
-    assert_eq!(decmpfs_type(&root.join("big.txt")), Some(14));
+    assert_eq!(rep.codec_files.get("lzfse"), Some(&3), "{rep:?}");
+    assert_eq!(decmpfs_type(&root.join("big.txt")), Some(12));
     assert_eq!(decmpfs_type(&root.join("mid.txt")), Some(12));
     assert_eq!(decmpfs_type(&root.join("tiny.txt")), Some(11));
     for (name, seed, len) in [("big.txt", 3, 2 << 20), ("mid.txt", 4, 600_000), ("tiny.txt", 5, 2500)] {
@@ -195,11 +194,11 @@ fn exclude_globs_skip_files_and_prune_dirs() {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
     let compressed = |p: &str| fs::symlink_metadata(root.join(p)).unwrap().st_flags() & UF_COMPRESSED != 0;
 
-    // Dry run with path-style globs: files under Caches match individually.
+    // Dry run with path-style globs: */Caches/* prunes Library/Caches immediately (counted once).
     let opt = Options { apply: false, exclude: vec!["*.sqlite*".into(), "*/Caches/*".into()], ..opts(DcCodec::Auto) };
     let rep = optimize(&root, &opt, &pool, &|_| {}).unwrap();
     assert_eq!(rep.files, 2, "only keep.txt and Library/other.txt are scanned: {rep:?}");
-    assert_eq!(rep.skipped.get("excluded by --exclude (files + pruned dirs)"), Some(&4), "{rep:?}");
+    assert_eq!(rep.skipped.get("excluded by --exclude (files + pruned dirs)"), Some(&3), "{rep:?}");
     // A bare name prunes the directory (counted once) and never descends into it.
     let opt = Options { exclude: vec!["*.sqlite*".into(), "Caches".into()], ..opts(DcCodec::Auto) };
     let rep = optimize(&root, &opt, &pool, &|_| {}).unwrap();

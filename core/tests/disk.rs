@@ -33,6 +33,7 @@ fn config_in(root: &Path, profile: &str) -> DiskConfig {
         profile: profile.into(),
         frontend: "auto".into(),
         jpeg_xl: false,
+        fast_unpack: None,
         kext_features: vec![],
     }
 }
@@ -96,7 +97,7 @@ fn kext_features_are_built_in_and_switched_off_per_disk() {
     let path = t.0.join("cfg/disk.toml");
     config_in(&t.0, "auto").save(&path).unwrap();
     let paths = DiskPaths::new(&path).unwrap();
-    let all: Vec<String> = ["async-writes", "neg-cache", "attr-identity", "clone", "renamex"].iter().map(|s| s.to_string()).collect();
+    let all: Vec<String> = ["async-writes", "neg-cache", "attr-identity", "clone", "renamex", "attr-reply", "complete-dirs"].iter().map(|s| s.to_string()).collect();
     assert_eq!(disk::effective_kext_features(&[]), all, "built in");
     assert!(!fs::read_to_string(&path).unwrap().lines().any(|l| l.starts_with("kext_features")));
     let r = disk::set_option(&paths, "kext-neg-cache", "on").unwrap();
@@ -107,7 +108,7 @@ fn kext_features_are_built_in_and_switched_off_per_disk() {
     assert!(r.contains("on -> off"), "{r}");
     let c = DiskConfig::load(&path).unwrap();
     assert_eq!(c.kext_features, vec!["no-async-writes".to_string(), "no-attr-identity".to_string()]);
-    assert_eq!(disk::effective_kext_features(&c.kext_features), vec!["neg-cache".to_string(), "clone".to_string(), "renamex".to_string()]);
+    assert_eq!(disk::effective_kext_features(&c.kext_features), vec!["neg-cache".to_string(), "clone".to_string(), "renamex".to_string(), "attr-reply".to_string(), "complete-dirs".to_string()]);
     assert!(disk::set_option(&paths, "kext-turbo", "on").is_err());
     assert!(disk::set_option(&paths, "kext-neg-cache", "maybe").is_err());
     disk::set_option(&paths, "kext-async-writes", "on").unwrap();

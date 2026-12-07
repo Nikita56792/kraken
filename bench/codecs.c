@@ -95,15 +95,45 @@ static double run(void *(*fn)(void*), int nt, double *cpu) {
 
 int main(int argc, char **argv) {
   if (argc < 3) { fprintf(stderr, "usage: %s file blocksize_kb [max_mb] [codec-filter]\n", argv[0]); return 1; }
-  int fd = open(argv[1], O_RDONLY); struct stat sb; fstat(fd, &sb);
-  size_t maxb = argc > 3 ? (size_t)atol(argv[3]) << 20 : sb.st_size;
+  int fd = open(argv[1], O_RDONLY);
+  if (fd < 0) { perror(argv[1]); return 1; }
+  struct stat sb;
+  if (fstat(fd, &sb) != 0 || sb.st_size <= 0) {
+    fprintf(stderr, "codecs: empty or unreadable file: %s\n", argv[1]);
+    close(fd);
+    return 1;
+  }
+  size_t maxb = argc > 3 ? (size_t)atol(argv[3]) << 20 : (size_t)sb.st_size;
   srclen = sb.st_size < (off_t)maxb ? (size_t)sb.st_size : maxb;
+  if (srclen == 0) {
+    fprintf(stderr, "codecs: sample size is 0\n");
+    close(fd);
+    return 1;
+  }
   // sample evenly spaced 8MB slices across the file so the subset is representative
   src = malloc(srclen);
-  size_t slice = 8 << 20, nsl = srclen / slice; size_t stride = sb.st_size / (nsl ? nsl : 1);
-  for (size_t i = 0; i < nsl; i++) pread(fd, src + i * slice, slice, i * stride);
-  srclen = nsl * slice;
-  bs = (size_t)atol(argv[2]) << 10; nblocks = (srclen + bs - 1) / bs;
+  if (!src) { perror("malloc"); close(fd); return 1; }
+  size_t slice = 8 << 20, nsl = srclen / slice;
+  if (nsl == 0) {
+    ssize_t got = pread(fd, src, srclen, 0);
+    if (got <= 0) {
+      fprintf(stderr, "codecs: short read on %s\n", argv[1]);
+      free(src); close(fd);
+      return 1;
+    }
+    srclen = (size_t)got;
+  } else {
+    size_t stride = (size_t)sb.st_size / nsl;
+    for (size_t i = 0; i < nsl; i++) pread(fd, src + i * slice, slice, (off_t)(i * stride));
+    srclen = nsl * slice;
+  }
+  bs = (size_t)atol(argv[2]) << 10;
+  if (bs == 0) {
+    fprintf(stderr, "codecs: blocksize_kb must be > 0\n");
+    free(src); close(fd);
+    return 1;
+  }
+  nblocks = (srclen + bs - 1) / bs;
   cbuf = calloc(nblocks, sizeof *cbuf); clen = calloc(nblocks, sizeof *clen); israw = calloc(nblocks, 1);
   codec_t codecs[] = {
     {"lz4",          C_LZ4, 1},
@@ -127,12 +157,15 @@ int main(int argc, char **argv) {
     if (filter && !strstr(filter, cur->name)) continue;
     double cpu; run(comp_worker, 16, &cpu);
     size_t tot = 0; for (size_t b = 0; b < nblocks; b++) tot += clen[b];
-    double cmbps = (srclen / 1048576.0) / cpu;
+    double ratio = tot ? (double)srclen / tot : 0.0;
+    double cmbps = cpu > 0.0 ? (srclen / 1048576.0) / cpu : 0.0;
     double d1c, d1 = run(decomp_worker, 1, &d1c);
     double d12c, d12 = run(decomp_worker, 12, &d12c);
     double d16c, d16 = run(decomp_worker, 16, &d16c);
-    printf("%-15s %6.3f %10.0f %12.0f %12.0f %12.0f\n", cur->name, (double)srclen / tot, cmbps,
-           srclen / 1048576.0 / d1, srclen / 1048576.0 / d12, srclen / 1048576.0 / d16);
+    printf("%-15s %6.3f %10.0f %12.0f %12.0f %12.0f\n", cur->name, ratio, cmbps,
+           d1 > 0.0 ? srclen / 1048576.0 / d1 : 0.0,
+           d12 > 0.0 ? srclen / 1048576.0 / d12 : 0.0,
+           d16 > 0.0 ? srclen / 1048576.0 / d16 : 0.0);
     fflush(stdout);
     for (size_t b = 0; b < nblocks; b++) { free(cbuf[b]); cbuf[b] = NULL; }
   }

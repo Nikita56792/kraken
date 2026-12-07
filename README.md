@@ -16,9 +16,9 @@
 
 | Уровень | Для чего | Результат на этом Mac |
 |---|---|---|
-| **Tier 1 — `apfs-optimize`** | программы и любые редко меняемые файлы на обычном APFS; распаковывает ядро | Office + VS Code: 8.96 → 2.29 ГБ (**3.92×**); программы запускаются, подписи валидны; 47 тыс. файлов — 110% от несжатого; **4 больших файла параллельно — 14 ГБ/с, в 2.2 раза быстрее SSD** |
+| **Tier 1 — `kraken fast` / `apfs-optimize`** | быстрые программы и проекты на обычном APFS без kext; распаковывает ядро | Office + VS Code: 8.96 → 2.29 ГБ (**3.92×**); программы запускаются, подписи валидны; 47 тыс. файлов — 110% от несжатого; **4 больших файла параллельно — 14 ГБ/с, в 2.2 раза быстрее SSD**; доступно прямо в окне **Free Up Space… ▸ Fast Compress (APFS)** |
 | **Tier 2 — движок `kraken`** | игры, ассеты, модели, датасеты, архивы | Office: 7.09 → 1.73 ГБ (**4.09×**); ассет игры: **9.9 ГБ/с** последовательно и **20 ГБ/с** пакетно против 5.5 ГБ/с у SSD |
-| **Tier 3 — виртуальный том с записью**: `nfs/kraken-nfs` (NFS-loopback, **без kext**); `fuse/kraken_fuse` — read-only запасной путь через macFUSE-kext | обычный том в Finder: пишем нативно в горячий слой, фоновое запечатывание в сжатое хранилище | mmap, exec, `codesign --deep --strict` работают; чтение больших файлов 4.6–6.7 ГБ/с (APFS 6.3); запись 2.1 ГБ/с (APFS 4.9); мелкие файлы на запись в 13–21 раз медленнее APFS (NFS-клиент); `kill -9` сервера — без потерь подтверждённого |
+| **Tier 3 — виртуальный том с записью**: **KrakenFS** (`kext/` build 12 + `nfs/kraken-nfs --frontend kfs`, режим ядра при сниженном SIP) и автоматический fallback **NFS-loopback** (`nfs/kraken-nfs`, без kext, с кэшем `fast-unpack`); `fuse/kraken_fuse` — read-only запасной путь через macFUSE | обычный том в Finder: сжатие и дедуп в памяти до записи на SSD, нативные xattr, `clonefile`, `renamex_np`, опциональное монтирование до входа (`boot-daemon`) | **KrakenFS (build 12):** `attr-reply`, `complete-dirs`, разделяемые блокировки чтения (`FUSEFS_SHARED_LOCK`), негативный кэш горячих xattr; холодное чтение **6.4–6.7 ГБ/с** (1 поток) и **9.7 ГБ/с** (3 потока) против 5.0–6.6 ГБ/с у SSD; запись до **8.9 ГБ/с** (асинхронно) и **2.35 ГБ/с** длительно с fsync (в 3.3× меньше записи на SSD); **NFS (без kext):** чтение 3.7–5 ГБ/с + `fast-unpack` для скоростных файлов, запись 1.0–1.3 ГБ/с; `kill -9` демона — без потерь подтверждённого |
 | **Фоновая служба Tier 1** — `kraken service` | сжимает выбранные папки по расписанию, только от сети и в простое | Word.app: 1.65 ГБ экономии за 82 с; повторный прогон 2.2 с; LaunchAgent устанавливается/снимается без следов |
 
 GPU и NPU намеренно не используются: декодер LZ4 на Metal написан и измерен — 61 ГБ/с против 84 ГБ/с на 12 P-ядрах при SSD 5.5 ГБ/с (ARCHITECTURE §1.2).
@@ -35,9 +35,17 @@ cargo build --release          # бинарь: core/target/release/kraken
 cargo test --release           # кодеки, движок (включая порчу данных), оптимизатор APFS
 ```
 
-## Tier 1: сжатие и дедуп на месте
+## Tier 1: быстрое сжатие APFS на месте (`kraken fast` / `apfs-optimize`)
 
-По умолчанию выполняется **только пробный прогон**: команда показывает экономию и ничего не меняет.
+Для скоростных программ и проектов на локальном APFS (особенно без kext) можно сжимать папки **на месте** через встроенное в ядро macOS сжатие `decmpfs` + клон-дедупликацию — без символических ссылок и с мгновенной распаковкой на чтении:
+
+```sh
+kraken fast compress ~/Games/SomeGame.app                  # сжать на месте (по умолчанию LZFSE + дедуп; --codec lzfse|lzbitmap|auto, --no-dedup, --dry-run, --json)
+kraken fast status ~/Games/SomeGame.app                    # статистика сжатых/несжатых файлов и экономии на SSD
+kraken fast decompress ~/Games/SomeGame.app                # мгновенно распаковать обратно в обычный APFS
+```
+
+Расширенная команда `apfs-optimize` (по умолчанию **пробный прогон** без `--apply`, поддерживает `--min-age` и `--exclude`):
 
 ```sh
 kraken apfs-optimize ~/Games/SomeGame.app                  # оценка
@@ -111,24 +119,49 @@ core/src/profile.rs   профили ресурсов (потоки, QoS, кэш
 core/src/apfs.rs      Tier 1: clonefile + decmpfs с проверкой через ядро
 core/src/ffi.rs       C ABI пути чтения для файловых front-end'ов
 core/tests/           интеграционные тесты (в т.ч. порча данных, восстановление индекса)
-nfs/                  read-only NFSv3-loopback front-end (Tier 3, без kext; vendored nfsserve с 2 правками)
-fuse/                 read-only macFUSE front-ends (Tier 3, kext): kraken_fuse.c (high-level), kraken_ll.c (low-level)
-bench/                C-бенчмарки SSD, кодеков, дедупа; Metal-декодер LZ4 (gpu_lz4.m)
+nfs/                  Tier 3 front-end с записью (kraken-nfs): режим ядра KrakenFS (src/kfs/) и NFSv3-loopback (без kext)
+kext/                 расширение ядра KrakenFS для macOS/arm64e (локальный том, нативные xattr, clonefile, renamex_np) + mount_krakenfs
+app/                  приложение в строке меню Kraken.app (статус, статистика, Disk Map, Free Up Space, профиль, настройки)
+installer/            сборка установщика dist/Kraken-<версия>.pkg и скрипт удаления uninstall.sh
+fuse/                 read-only macFUSE front-ends (Tier 3, запасной путь): kraken_fuse.c (high-level), kraken_ll.c (low-level)
+bench/                бенчмарки SSD, кодеков, дедупа и end-to-end проверки kfs_smoke/kfs_kill9; Metal-декодер LZ4 (gpu_lz4.m)
+```
+
+## Управление Kraken Disk из CLI
+
+```sh
+kraken disk status [--json]                                # состояние, движок, объём и здоровье
+kraken disk set-profile auto|max|balanced|eco              # переключить профиль на лету (без перезапуска)
+kraken disk set-frontend auto|kext|nfs [--force]           # переключить движок (KrakenFS / NFS)
+kraken disk set-option jpeg-xl on|off                      # сжатие фото JPEG → JPEG XL без потерь
+kraken disk set-option fast-unpack on|off|auto             # кэш мгновенной распаковки скоростных файлов (в NFS по умолчанию on)
+sudo kraken disk boot-daemon install|uninstall|status      # монтирование при старте Mac (до входа в систему, /Library/LaunchDaemons)
+kraken disk compact-db                                     # безопасное оффлайн-уплотнение kraken.redb (диск должен быть остановлен)
+kraken disk clean-backups [--apply]                        # поиск и удаление устаревших бэкапов формата/снимков в хранилище
 ```
 
 ## Приложение в меню-баре — `app/Kraken.app`
 
-Приложение только показывает Kraken Disk и даёт выбрать профиль; всю работу делает сам диск (`kraken disk`: LaunchAgent поднимает сервер и монтирует том при входе, сжатие, дедуп, проверка целостности и сборка мусора идут в фоне). Меню целиком:
+Приложение показывает состояние Kraken Disk, статистику, карту диска, инструмент переноса и быстрого APFS-сжатия файлов и настройки; всю работу с томом делает сам диск (`kraken disk`: per-user LaunchAgent при входе или опциональный системный boot LaunchDaemon до входа; сжатие, дедуп, проверка целостности и сборка мусора идут в фоне). Меню целиком:
 
 ```
-● Kraken Disk · mounted · 1.5 GB stored as 532 MB (2.89×)
+● Kraken Disk · mounted · 204 GB stored as 87 GB (2.38×)
 Open Disk            ⌘O   (до настройки — «Set Up Disk…»; если диск остановлен — запускает его и открывает)
-Statistics…          ⌘I   логический объём, на SSD, сэкономлено, коэффициент, файлы, ещё не сжато,
-                          можно освободить, последняя проверка целостности, здоровье, профиль (обновляется раз в 5 с)
-Profile ▸                 Auto / Maximum performance / Balanced / Economy (с пояснением под каждым)
-Preferences…         ⌘,   место и имя диска («Change…» = повторный setup), профиль, «Start Kraken at login»
-Quit Kraken          ⌘Q   диск остаётся смонтированным — его обслуживает собственный LaunchAgent
+Statistics…          ⌘I   логический объём, на SSD, сэкономлено, коэффициент, файлы, сжимается сейчас,
+                          последняя проверка целостности, профиль, экономия медиа (обновляется раз в 1–5 с)
+Disk Map…            ⌘M   кольцевая диаграмма (sunburst) и таблица по размеру / месту на SSD и коэффициенту сжатия
+Free Up Space…       ⌘U   поиск на Mac и внешних дисках: «Fast Compress (APFS)» / «Decompress» на месте на SSD (без kext)
+                          или «Move to Kraken Disk» с проверкой и символическими ссылками
+Profile ▸                 Auto / Maximum performance / Balanced / Economy (с пояснением под каждым; применяется на лету)
+Preferences…         ⌘,   место и имя диска («Change…»), профиль, JPEG XL для фото (с оценкой экономии),
+                          статус движка (переключение через CLI `kraken disk set-frontend`),
+                          «Fast unpack high-speed files on use (NFS)»,
+                          «Mount at Mac startup (before login)» (LaunchDaemon / LaunchAgent),
+                          «Start Kraken at login»
+Quit Kraken          ⌘Q   диск остаётся смонтированным — его обслуживает собственный LaunchAgent / LaunchDaemon
 ```
+
+Дополнительно в Finder доступно действие **Services ▸ «Kraken: Create Link»** (`kraken link`) для создания символической ссылки рядом с выбранным файлом, папкой или программой.
 
 Первый запуск (конфигурации нет): окно «Create your Kraken Disk» — место (по умолчанию `~/Library/Kraken/Disk`), имя («Kraken Disk»), профиль и одна кнопка «Create Disk», которая запускает `kraken disk setup --store … --name … --profile …`, показывает ход, регистрирует автозапуск приложения (`~/Library/LaunchAgents/com.kraken.app.plist` → `open -g -a Kraken.app`, выключается в Preferences), ждёт монтирования и открывает диск в Finder. До нажатия окно пишет, что именно будет установлено. Больше приложение систему не меняет.
 

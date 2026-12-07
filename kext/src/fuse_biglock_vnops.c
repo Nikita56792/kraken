@@ -25,7 +25,7 @@ FUSE_VNOP_EXPORT
 int
 fuse_biglock_vnop_access(struct vnop_access_args *ap)
 {
-	nodelocked_vnop(ap->a_vp, fuse_vnop_access, ap);
+	nodelocked_shared_vnop(ap->a_vp, fuse_vnop_access, ap);
 }
 
 /*
@@ -177,7 +177,7 @@ FUSE_VNOP_EXPORT
 int
 fuse_biglock_vnop_getxattr(struct vnop_getxattr_args *ap)
 {
-	nodelocked_vnop(ap->a_vp, fuse_vnop_getxattr, ap);
+	nodelocked_shared_vnop(ap->a_vp, fuse_vnop_getxattr, ap);
 }
 #endif /* M_OSXFUSE_ENABLE_XATTR */
 
@@ -282,7 +282,7 @@ FUSE_VNOP_EXPORT
 int
 fuse_biglock_vnop_listxattr(struct vnop_listxattr_args *ap)
 {
-	nodelocked_vnop(ap->a_vp, fuse_vnop_listxattr, ap);
+	nodelocked_shared_vnop(ap->a_vp, fuse_vnop_listxattr, ap);
 }
 #endif /* M_OSXFUSE_ENABLE_XATTR */
 
@@ -303,7 +303,7 @@ fuse_biglock_vnop_lookup(struct vnop_lookup_args *ap)
 	 * has the flags ISLASTCN and LOCKPARENT set, and if the flag
 	 * FSNODELOCKHELD is not set. We only have access to the ISLASTCN and
 	 * LOCKPARENT flags, so we can't do this but should we, and why? */
-	nodelocked_vnop(ap->a_dvp, fuse_vnop_lookup, ap);
+	nodelocked_shared_vnop(ap->a_dvp, fuse_vnop_lookup, ap);
 }
 
 /*
@@ -452,7 +452,7 @@ FUSE_VNOP_EXPORT
 int
 fuse_biglock_vnop_pathconf(struct vnop_pathconf_args *ap)
 {
-	nodelocked_vnop(ap->a_vp, fuse_vnop_pathconf, ap);
+	nodelocked_shared_vnop(ap->a_vp, fuse_vnop_pathconf, ap);
 }
 
 /*
@@ -488,7 +488,7 @@ FUSE_VNOP_EXPORT
 int
 fuse_biglock_vnop_readdir(struct vnop_readdir_args *ap)
 {
-	nodelocked_vnop(ap->a_vp, fuse_vnop_readdir, ap);
+	nodelocked_shared_vnop(ap->a_vp, fuse_vnop_readdir, ap);
 }
 
 /*
@@ -503,7 +503,7 @@ FUSE_VNOP_EXPORT
 int
 fuse_biglock_vnop_readlink(struct vnop_readlink_args *ap)
 {
-	nodelocked_vnop(ap->a_vp, fuse_vnop_readlink, ap);
+	nodelocked_shared_vnop(ap->a_vp, fuse_vnop_readlink, ap);
 }
 
 /*
@@ -574,7 +574,7 @@ FUSE_VNOP_EXPORT
 int
 fuse_biglock_vnop_renamex(struct vnop_renamex_args *ap)
 {
-	nodelocked_quad_vnop(ap->a_tdvp, ap->a_fdvp, ap->a_fvp, ap->a_tvp,
+	nodelocked_quad_vnop(ap->a_fdvp, ap->a_tdvp, ap->a_fvp, ap->a_tvp,
 		fuse_vnop_renamex, ap);
 }
 
@@ -594,11 +594,7 @@ FUSE_VNOP_EXPORT
 int
 fuse_biglock_vnop_rename(struct vnop_rename_args *ap)
 {
-	/* Note: Do we really know that all vnodes are FUSE vnodes? I hope so,
-	 * and it seems that HFS makes similar assumptions.
-	 * Of course, how could we operate on vnodes that we don't know anything
-	 * about? */
-	nodelocked_quad_vnop(ap->a_tdvp, ap->a_fdvp, ap->a_fvp, ap->a_tvp,
+	nodelocked_quad_vnop(ap->a_fdvp, ap->a_tdvp, ap->a_fvp, ap->a_tvp,
 		fuse_vnop_rename, ap);
 }
 

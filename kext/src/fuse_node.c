@@ -129,6 +129,9 @@ FSNodeGetOrCreateFileVNodeByID(vnode_t              *vnPtr,
             fvdat->filesize            = size;
             fvdat->nlookup             = 0;
             fvdat->vtype               = vtyp;
+            fvdat->absent_xattrs       = 0;
+            fvdat->xattr_gen           = 0;
+            bzero(&fvdat->xattr_valid, sizeof(fvdat->xattr_valid));
 
             /* locking */
             fvdat->createlock = lck_mtx_alloc_init(fuse_lock_group,
@@ -265,8 +268,9 @@ fuse_vget_i(vnode_t              *vpp,
         return EINVAL;
     }
 
-    err = FSNodeGetOrCreateFileVNodeByID(vpp, flags & ~FN_KFS_NEWDIR, feo, mp,
-                                         dvp, context, NULL);
+    err = FSNodeGetOrCreateFileVNodeByID(vpp,
+                                         flags & ~(FN_KFS_NEWDIR | FN_KFS_NEWNODE),
+                                         feo, mp, dvp, context, NULL);
     if (err) {
         return err;
     }
@@ -278,6 +282,26 @@ fuse_vget_i(vnode_t              *vpp,
      */
     if ((flags & FN_KFS_NEWDIR) && VTOFUD(*vpp)->nlookup == 0) {
         fuse_dir_make_complete(*vpp);
+    }
+
+    /*
+     * KrakenFS (build 12): initialize provenance and hot-xattr negative cache
+     * on a brand-new node (nlookup == 0) BEFORE fuse_vncache_enter() drops the
+     * biglock and exposes the vnode to concurrent lookup/setxattr callers.
+     * FSNodeGetOrCreateFileVNodeByID() already populated attr_valid via
+     * cache_attrs().
+     */
+    if ((flags & FN_KFS_NEWNODE) && VTOFUD(*vpp)->nlookup == 0) {
+        struct fuse_vnode_data *fvdat = VTOFUD(*vpp);
+
+        fvdat->prov_gen++;
+        fvdat->prov_state = 1;
+        if (!fuse_isnoattrcache(*vpp) &&
+            (fvdat->attr_valid.tv_sec != 0 || fvdat->attr_valid.tv_nsec != 0)) {
+            fvdat->xattr_gen++;
+            fvdat->absent_xattrs = KFS_XATTR_ALL_HOT;
+            fvdat->xattr_valid = fvdat->attr_valid;
+        }
     }
 
     /*
@@ -405,7 +429,20 @@ fuse_vncache_purge_negatives(vnode_t dvp)
     if (!fuse_isnegativevncache_mp(vnode_mount(dvp))) {
         return;
     }
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+    struct fuse_data *data = fuse_get_mpdata(vnode_mount(dvp));
+    bool biglock_locked = (data != NULL && fuse_biglock_have_lock(data->biglock));
+
+    if (biglock_locked) {
+        fuse_biglock_unlock(data->biglock);
+    }
+#endif /* M_OSXFUSE_ENABLE_BIG_LOCK */
     cache_purge_negatives(dvp);
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+    if (biglock_locked) {
+        fuse_biglock_lock(data->biglock);
+    }
+#endif
 }
 
 /*

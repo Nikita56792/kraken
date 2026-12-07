@@ -1,4 +1,4 @@
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read};
 use std::sync::Arc;
 
 use anyhow::anyhow;
@@ -8,8 +8,13 @@ use tracing::{debug, error, trace, warn};
 
 use crate::context::RPCContext;
 use crate::rpc::*;
+use crate::transaction_tracker::BeginResult;
 use crate::xdr::*;
 use crate::{mount, mount_handlers, nfs, nfs_handlers, portmap, portmap_handlers};
+
+/// Cache serialized replies up to 4 KiB in the duplicate request cache so retransmitted
+/// metadata/mutation RPCs get their exact original reply without caching large READ payloads.
+const MAX_CACHED_REPLY: usize = 4096;
 
 // Information from RFC 5531
 // https://datatracker.ietf.org/doc/html/rfc5531
@@ -20,7 +25,7 @@ const NFS_METADATA_PROGRAM: u32 = 200024;
 
 async fn handle_rpc(
     input: &mut impl Read,
-    output: &mut impl Write,
+    output: &mut Vec<u8>,
     context: &RPCContext,
 ) -> Result<bool, anyhow::Error> {
     let mut recv = rpc_msg::default();
@@ -28,43 +33,62 @@ async fn handle_rpc(
     let xid = recv.xid;
     if let rpc_body::CALL(call) = recv.body {
         // kraken: the AUTH_UNIX credentials are not consulted by any handler (the volume is
-        // read-only and exported to the local user), so they are not decoded per request.
+        // exported to the local user), so they are not decoded per request.
         if call.rpcvers != 2 {
             warn!("Invalid RPC version {} != 2", call.rpcvers);
             rpc_vers_mismatch(xid).serialize(output)?;
             return Ok(true);
         }
 
-        if context.transaction_tracker.is_retransmission(xid, context.conn_id) {
-            // This is a retransmission
-            // Drop the message and return
-            debug!("Retransmission detected, xid: {}, client_addr: {}, call: {:?}", xid, context.client_addr, call);
-            return Ok(false);
-        }
+        let tx_guard = match context.transaction_tracker.begin(xid, context.conn_id) {
+            BeginResult::New(guard) => guard,
+            BeginResult::InProgress => {
+                // Retransmission while still executing: original task will send the reply.
+                debug!("Retransmission in progress, xid: {}, client_addr: {}, call: {:?}", xid, context.client_addr, call);
+                return Ok(false);
+            }
+            BeginResult::Replay(cached) => {
+                debug!("Replaying completed xid: {}, client_addr: {}", xid, context.client_addr);
+                output.extend_from_slice(&cached);
+                return Ok(true);
+            }
+        };
 
-        let res = {
-            if call.prog == nfs::PROGRAM {
-                nfs_handlers::handle_nfs(xid, call, input, output, context).await
-            } else if call.prog == portmap::PROGRAM {
-                portmap_handlers::handle_portmap(xid, call, input, output, context)
-            } else if call.prog == mount::PROGRAM {
-                mount_handlers::handle_mount(xid, call, input, output, context).await
-            } else if call.prog == NFS_ACL_PROGRAM
-                || call.prog == NFS_ID_MAP_PROGRAM
-                || call.prog == NFS_METADATA_PROGRAM
-            {
-                trace!("ignoring NFS_ACL packet");
-                prog_unavail_reply_message(xid).serialize(output)?;
-                Ok(())
-            } else {
-                warn!("Unknown RPC Program number {} != {}", call.prog, nfs::PROGRAM);
-                prog_unavail_reply_message(xid).serialize(output)?;
-                Ok(())
+        let start = output.len();
+        let res = if call.prog == nfs::PROGRAM {
+            nfs_handlers::handle_nfs(xid, call, input, output, context).await
+        } else if call.prog == portmap::PROGRAM {
+            portmap_handlers::handle_portmap(xid, call, input, output, context)
+        } else if call.prog == mount::PROGRAM {
+            mount_handlers::handle_mount(xid, call, input, output, context).await
+        } else if call.prog == NFS_ACL_PROGRAM
+            || call.prog == NFS_ID_MAP_PROGRAM
+            || call.prog == NFS_METADATA_PROGRAM
+        {
+            trace!("ignoring NFS_ACL packet");
+            prog_unavail_reply_message(xid).serialize(output)?;
+            Ok(())
+        } else {
+            warn!("Unknown RPC Program number {} != {}", call.prog, nfs::PROGRAM);
+            prog_unavail_reply_message(xid).serialize(output)?;
+            Ok(())
+        };
+
+        match res {
+            Ok(()) => {
+                let cached = if output.len() - start <= MAX_CACHED_REPLY {
+                    Some(output[start..].to_vec())
+                } else {
+                    None
+                };
+                tx_guard.complete(cached);
+                Ok(true)
+            }
+            Err(e) => {
+                drop(tx_guard);
+                Err(e)
             }
         }
-        .map(|_| true);
-        context.transaction_tracker.mark_processed(xid, context.conn_id);
-        res
     } else {
         error!("Unexpectedly received a Reply instead of a Call");
         Err(anyhow!("Bad RPC Call format"))
@@ -93,11 +117,15 @@ async fn handle_rpc(
 /// kraken: reads straight from the (buffered) socket instead of an in-memory DuplexStream
 /// relay, which cost one extra copy and one extra task wake-up per request.
 pub async fn read_fragment<R: AsyncRead + Unpin>(socket: &mut R, append_to: &mut Vec<u8>) -> Result<bool, anyhow::Error> {
+    const MAX_RPC_RECORD: usize = 32 << 20;
     let mut header_buf = [0_u8; 4];
     socket.read_exact(&mut header_buf).await?;
     let fragment_header = u32::from_be_bytes(header_buf);
     let is_last = (fragment_header & (1 << 31)) > 0;
     let length = (fragment_header & ((1 << 31) - 1)) as usize;
+    if length > MAX_RPC_RECORD || append_to.len().saturating_add(length) > MAX_RPC_RECORD {
+        return Err(anyhow!("RPC fragment too large: {} bytes (total {})", length, append_to.len().saturating_add(length)));
+    }
     trace!("Reading fragment length:{}, last:{}", length, is_last);
     let start_offset = append_to.len();
     append_to.resize(append_to.len() + length, 0);
@@ -114,20 +142,16 @@ pub const FRAGMENT_HEADER_LEN: usize = 4;
 pub type SocketMessageType = Result<Vec<u8>, anyhow::Error>;
 
 /// Handles one complete RPC record on its own task; the framed reply (if any) is queued on
-/// `send` for the connection's writer.
-pub fn dispatch_rpc(fragment: Vec<u8>, context: Arc<RPCContext>, send: mpsc::UnboundedSender<SocketMessageType>) {
+/// `permit` for the connection's writer.
+pub fn dispatch_rpc(fragment: Vec<u8>, context: Arc<RPCContext>, permit: mpsc::OwnedPermit<SocketMessageType>) {
     tokio::spawn(async move {
         let mut write_buf: Vec<u8> = Vec::with_capacity(256);
         write_buf.resize(FRAGMENT_HEADER_LEN, 0);
-        let maybe_reply = {
-            let mut write_cursor = Cursor::new(&mut write_buf);
-            write_cursor.set_position(FRAGMENT_HEADER_LEN as u64);
-            handle_rpc(&mut Cursor::new(fragment), &mut write_cursor, &context).await
-        };
+        let maybe_reply = handle_rpc(&mut Cursor::new(fragment), &mut write_buf, &context).await;
         match maybe_reply {
             Err(e) => {
                 error!("RPC Error: {:?}", e);
-                let _ = send.send(Err(e));
+                permit.send(Err(e));
             },
             Ok(true) => {
                 let body_len = write_buf.len() - FRAGMENT_HEADER_LEN;
@@ -135,10 +159,10 @@ pub fn dispatch_rpc(fragment: Vec<u8>, context: Arc<RPCContext>, send: mpsc::Unb
                 // set the last flag
                 let fragment_header = body_len as u32 | (1 << 31);
                 write_buf[..FRAGMENT_HEADER_LEN].copy_from_slice(&fragment_header.to_be_bytes());
-                let _ = send.send(Ok(write_buf));
+                permit.send(Ok(write_buf));
             },
             Ok(false) => {
-                // do not reply
+                // do not reply; permit drops and frees capacity
             },
         }
     });

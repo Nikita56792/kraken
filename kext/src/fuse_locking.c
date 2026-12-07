@@ -60,7 +60,13 @@ fusefs_lock(fusenode_t cp, enum fusefslocktype locktype)
 restart:
     if (locktype == FUSEFS_SHARED_LOCK) {
         lck_rw_lock_shared(cp->nodelock);
-        cp->nodelockowner = FUSEFS_SHARED_OWNER;
+        /*
+         * KrakenFS (build 12): leave nodelockowner as NULL under shared lock
+         * (exclusive unlock always resets it to NULL before dropping the lock).
+         * That avoids concurrent stores/cache-line bouncing across shared
+         * readers while keeping (nodelockowner == current_thread()) exact for
+         * exclusive lock holders.
+         */
     } else {
         lck_rw_lock_exclusive(cp->nodelock);
         cp->nodelockowner = thread;
@@ -117,6 +123,30 @@ out:
 }
 
 /*
+ * KrakenFS (build 12): strict, immutable, globally transitive total order used
+ * identically by fusefs_lockpair() and fusefs_lockfour().
+ *
+ * 1. Directories (vtype == VDIR) strictly before non-directories (!= VDIR).
+ * 2. Tie-break by pointer address ((uintptr_t)a < (uintptr_t)b).
+ *
+ * Both vtype and the fusenode pointer address are immutable for the entire
+ * lifetime of the node, and parent_nodeid is never read without locks, making
+ * this order 100% transitive for any subset of 2..4 vnodes and immune to
+ * concurrent rename/exchange.
+ */
+static bool
+fusefs_node_before(fusenode_t a, fusenode_t b)
+{
+    bool a_dir = (a->vtype == VDIR);
+    bool b_dir = (b->vtype == VDIR);
+
+    if (a_dir != b_dir) {
+        return a_dir; /* directories strictly before non-directories */
+    }
+    return ((uintptr_t)a < (uintptr_t)b);
+}
+
+/*
  * Lock a pair of fusenodes.
  */
 __private_extern__
@@ -127,20 +157,23 @@ fusefs_lockpair(fusenode_t cp1, fusenode_t cp2, enum fusefslocktype locktype)
     int error;
 
     /*
-     * If cnodes match then just lock one.
+     * If either cnode is NULL or both match, handle without pair ordering.
      */
-    if (cp1 == cp2) {
+    if (cp1 == NULL && cp2 == NULL) {
+        return 0;
+    }
+    if (cp1 == NULL) {
+        return fusefs_lock(cp2, locktype);
+    }
+    if (cp2 == NULL || cp1 == cp2) {
         return fusefs_lock(cp1, locktype);
     }
 
     /*
-     * Lock in cnode parent-child order (if there is a relationship);
-     * otherwise lock in cnode address order.
+     * Lock in the global total order fusefs_node_before().
+     * Matches fusefs_lockfour() 100% to prevent ABBA deadlocks.
      */
-    if ((cp1->vtype == VDIR) && (cp1->nodeid == cp2->parent_nodeid)) {
-        first = cp1;
-        last = cp2;
-    } else if (cp1 < cp2) {
+    if (fusefs_node_before(cp1, cp2)) {
         first = cp1;
         last = cp2;
     } else {
@@ -148,11 +181,11 @@ fusefs_lockpair(fusenode_t cp1, fusenode_t cp2, enum fusefslocktype locktype)
         last = cp1;
     }
 
-    if ( (error = fusefs_lock(first, locktype))) {
+    if ((error = fusefs_lock(first, locktype))) {
         return error;
     }
 
-    if ( (error = fusefs_lock(last, locktype))) {
+    if ((error = fusefs_lock(last, locktype))) {
         fusefs_unlock(first);
         return error;
     }
@@ -161,38 +194,10 @@ fusefs_lockpair(fusenode_t cp1, fusenode_t cp2, enum fusefslocktype locktype)
 }
 
 /*
- * Check ordering of two fusenodes. Return true if they are are in-order.
- */
-static int
-fusefs_isordered(fusenode_t cp1, fusenode_t cp2)
-{
-    if (cp1 == cp2) {
-        return 0;
-    }
-
-    if (cp1 == NULL || cp2 == (fusenode_t)0xffffffff) {
-        return 1;
-    }
-
-    if (cp2 == NULL || cp1 == (fusenode_t)0xffffffff) {
-        return 0;
-    }
-
-    if (cp1->nodeid == cp2->parent_nodeid) {
-        return 1;  /* cp1 is the parent and should go first */
-    }
-
-    if (cp2->nodeid == cp1->parent_nodeid) {
-        return 0;  /* cp1 is the child and should go last */
-    }
-
-    return (cp1 < cp2);  /* fall-back is to use address order */
-}
-
-/*
- * Acquire 4 fusenode locks.
- *   - locked in fusenode parent-child order (if there is a relationship)
- *     otherwise lock in fusenode address order (lesser address first).
+ * Acquire up to 4 fusenode locks.
+ *   - KrakenFS (build 12): deduplicate NULLs/duplicates and sort by the
+ *     immutable global total order fusefs_node_before() (matching
+ *     fusefs_lockpair() 100% to prevent ABBA deadlocks).
  *   - all or none of the locks are taken
  *   - only one lock taken per fusenode (dup fusenodes are skipped)
  *   - some of the fusenode pointers may be null
@@ -202,51 +207,48 @@ int
 fusefs_lockfour(fusenode_t cp1, fusenode_t cp2, fusenode_t cp3, fusenode_t cp4,
                 enum fusefslocktype locktype)
 {
-    fusenode_t a[3];
-    fusenode_t b[3];
+    fusenode_t raw[4] = { cp1, cp2, cp3, cp4 };
     fusenode_t list[4];
-    fusenode_t tmp;
-    int i, j, k;
+    int n = 0;
+    int i, j;
     int error;
 
-    if (fusefs_isordered(cp1, cp2)) {
-        a[0] = cp1; a[1] = cp2;
-    } else {
-        a[0] = cp2; a[1] = cp1;
-    }
-
-    if (fusefs_isordered(cp3, cp4)) {
-        b[0] = cp3; b[1] = cp4;
-    } else {
-        b[0] = cp4; b[1] = cp3;
-    }
-
-    a[2] = (fusenode_t)0xffffffff;  /* sentinel value */
-    b[2] = (fusenode_t)0xffffffff;  /* sentinel value */
-
-    /*
-     * Build the lock list, skipping over duplicates
-     */
-    for (i = 0, j = 0, k = 0; (i < 2 || j < 2); ) {
-        tmp = fusefs_isordered(a[i], b[j]) ? a[i++] : b[j++];
-        if (k == 0 || tmp != list[k-1])
-            list[k++] = tmp;
-    }
-
-    /*
-     * Now we can lock using list[0 - k].
-     * Skip over NULL entries.
-     */
-    for (i = 0; i < k; ++i) {
-        if (list[i])
-            if ((error = fusefs_lock(list[i], locktype))) {
-                /* Drop any locks we acquired. */
-                while (--i >= 0) {
-                    if (list[i])
-                        fusefs_unlock(list[i]);
-                }
-                return error;
+    /* Collect unique non-NULL nodes. */
+    for (i = 0; i < 4; ++i) {
+        if (raw[i] == NULL) {
+            continue;
+        }
+        bool dup = false;
+        for (j = 0; j < n; ++j) {
+            if (list[j] == raw[i]) {
+                dup = true;
+                break;
             }
+        }
+        if (!dup) {
+            list[n++] = raw[i];
+        }
+    }
+
+    /* Insertion sort by the global total order fusefs_node_before(). */
+    for (i = 1; i < n; ++i) {
+        fusenode_t key = list[i];
+        j = i - 1;
+        while (j >= 0 && fusefs_node_before(key, list[j])) {
+            list[j + 1] = list[j];
+            --j;
+        }
+        list[j + 1] = key;
+    }
+
+    /* Acquire locks in sorted order; unwind on failure. */
+    for (i = 0; i < n; ++i) {
+        if ((error = fusefs_lock(list[i], locktype))) {
+            while (--i >= 0) {
+                fusefs_unlock(list[i]);
+            }
+            return error;
+        }
     }
 
     return 0;
@@ -259,29 +261,41 @@ __private_extern__
 void
 fusefs_unlock(fusenode_t cp)
 {
-    u_int32_t c_flag;
+    u_int32_t c_flag = 0;
     vnode_t vp = NULLVP;
 #if M_OSXFUSE_RSRC_FORK
     vnode_t rvp = NULLVP;
 #endif
 
-    c_flag = cp->c_flag;
-    cp->c_flag &= ~(C_NEED_DVNODE_PUT | C_NEED_DATA_SETSIZE);
+    /*
+     * KrakenFS (build 12): only an exclusive lock holder may clear deferred
+     * c_flag bits or nodelockowner. Shared readers must not write to cp->c_flag
+     * or cp->nodelockowner (which could race with another shared reader inside
+     * the biglock).
+     */
+    if (cp->nodelockowner == current_thread()) {
+        c_flag = cp->c_flag;
+        if (c_flag & (C_NEED_DVNODE_PUT | C_NEED_DATA_SETSIZE
 #if M_OSXFUSE_RSRC_FORK
-    cp->c_flag &= ~(C_NEED_RVNODE_PUT | C_NEED_RSRC_SETSIZE);
+                      | C_NEED_RVNODE_PUT | C_NEED_RSRC_SETSIZE
 #endif
-
-    if (c_flag & (C_NEED_DVNODE_PUT | C_NEED_DATA_SETSIZE)) {
-        vp = cp->vp;
+            )) {
+            cp->c_flag &= ~(C_NEED_DVNODE_PUT | C_NEED_DATA_SETSIZE);
+#if M_OSXFUSE_RSRC_FORK
+            cp->c_flag &= ~(C_NEED_RVNODE_PUT | C_NEED_RSRC_SETSIZE);
+#endif
+            if (c_flag & (C_NEED_DVNODE_PUT | C_NEED_DATA_SETSIZE)) {
+                vp = cp->vp;
+            }
+#if M_OSXFUSE_RSRC_FORK
+            if (c_flag & (C_NEED_RVNODE_PUT | C_NEED_RSRC_SETSIZE)) {
+                rvp = cp->c_rsrc_vp;
+            }
+#endif
+        }
+        cp->nodelockowner = NULL;
     }
 
-#if M_OSXFUSE_RSRC_FORK
-    if (c_flag & (C_NEED_RVNODE_PUT | C_NEED_RSRC_SETSIZE)) {
-        rvp = cp->c_rsrc_vp;
-    }
-#endif
-
-    cp->nodelockowner = NULL;
     fusefs_lck_rw_done(cp->nodelock);
 
     /* Perform any vnode post processing after fusenode lock is dropped. */
@@ -307,60 +321,73 @@ fusefs_unlock(fusenode_t cp)
 }
 
 /*
- * Unlock a pair of fusenodes.
+ * Unlock a pair of fusenodes (reverse of fusefs_lockpair() order).
  */
 __private_extern__
 void
 fusefs_unlockpair(fusenode_t cp1, fusenode_t cp2)
 {
-    fusefs_unlock(cp1);
-    if (cp2 != cp1) {
+    if (cp1 == NULL && cp2 == NULL) {
+        return;
+    }
+    if (cp1 == NULL) {
+        fusefs_unlock(cp2);
+        return;
+    }
+    if (cp2 == NULL || cp1 == cp2) {
+        fusefs_unlock(cp1);
+        return;
+    }
+    if (fusefs_node_before(cp1, cp2)) {
+        fusefs_unlock(cp2);
+        fusefs_unlock(cp1);
+    } else {
+        fusefs_unlock(cp1);
         fusefs_unlock(cp2);
     }
 }
 
 /*
- * Unlock a group of fusenodes.
+ * Unlock a group of fusenodes (reverse of fusefs_lockfour() order).
  */
 __private_extern__
 void
 fusefs_unlockfour(fusenode_t cp1, fusenode_t cp2,
                   fusenode_t cp3, fusenode_t cp4)
 {
+    fusenode_t raw[4] = { cp1, cp2, cp3, cp4 };
     fusenode_t list[4];
-    int i, k = 0;
+    int n = 0;
+    int i, j;
 
-    if (cp1) {
-        fusefs_unlock(cp1);
-        list[k++] = cp1;
+    for (i = 0; i < 4; ++i) {
+        if (raw[i] == NULL) {
+            continue;
+        }
+        bool dup = false;
+        for (j = 0; j < n; ++j) {
+            if (list[j] == raw[i]) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            list[n++] = raw[i];
+        }
     }
 
-    if (cp2) {
-        for (i = 0; i < k; ++i) {
-            if (list[i] == cp2)
-                goto skip1;
+    for (i = 1; i < n; ++i) {
+        fusenode_t key = list[i];
+        j = i - 1;
+        while (j >= 0 && fusefs_node_before(key, list[j])) {
+            list[j + 1] = list[j];
+            --j;
         }
-        fusefs_unlock(cp2);
-        list[k++] = cp2;
+        list[j + 1] = key;
     }
 
-skip1:
-    if (cp3) {
-        for (i = 0; i < k; ++i) {
-            if (list[i] == cp3)
-                goto skip2;
-        }
-        fusefs_unlock(cp3);
-        list[k++] = cp3;
-    }
-
-skip2:
-    if (cp4) {
-        for (i = 0; i < k; ++i) {
-            if (list[i] == cp4)
-                return;
-        }
-        fusefs_unlock(cp4);
+    for (i = n - 1; i >= 0; --i) {
+        fusefs_unlock(list[i]);
     }
 }
 

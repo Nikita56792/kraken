@@ -4,10 +4,22 @@
 #   bench/probe_mount.sh <mountpoint> [bigfile-rel-path] [tree-rel-path] [orig-bigfile]
 M="${1:?mountpoint}"; BIG="${2:-OxygenNotIncluded.app/Contents/Game/OxygenNotIncluded.app/Contents/Resources/Data/sharedassets0.assets.resS}"
 TREE="${3:-Microsoft Word.app}"; ORIG="${4:-/Applications/$BIG}"
-T() { local secs=$1; shift; timeout "$secs" "$@"; }
+run_timeout() {
+    _secs="$1"; shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$_secs" "$@"
+        return $?
+    fi
+    /usr/bin/python3 -c 'import subprocess, sys
+try:
+    sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)
+except subprocess.TimeoutExpired:
+    sys.exit(124)' "$_secs" "$@"
+}
+T() { _secs="$1"; shift; run_timeout "$_secs" "$@"; }
 fail() { echo "ABORT: $*"; exit 1; }
 
-printf "%-34s" "1 mount present";      T 3 sh -c "mount | grep -q ' $M '" && echo ok || fail "not mounted"
+printf "%-34s" "1 mount present";      T 3 sh -c 'mount | grep -qF " on $1 ("' _ "$M" && echo ok || fail "not mounted"
 printf "%-34s" "2 ls root";            T 3 ls "$M" >/dev/null && echo ok || fail "ls hangs/fails"
 printf "%-34s" "3 read sizes 4K..8M";  T 10 python3 - "$M/$BIG" <<'EOF' || fail "read broken"
 import os, sys, signal
@@ -23,7 +35,7 @@ EOF
 printf "%-34s" "4 first 4 MB match original";  T 10 python3 -c "
 import sys; a=open(sys.argv[1],'rb').read(4<<20); b=open(sys.argv[2],'rb').read(4<<20)
 print('ok' if a==b and len(a)==4<<20 else 'DIFF'); sys.exit(0 if a==b else 1)" "$M/$BIG" "$ORIG" || fail "content differs"
-printf "%-34s" "5 mmap+exec (tools/bin/zstd)"; T 10 sh -c "'$M/tools/bin/zstd' --version >/dev/null 2>&1" && echo ok || echo "FAIL (exec/mmap)"
+printf "%-34s" "5 mmap+exec (tools/bin/zstd)"; T 10 sh -c '"$1/tools/bin/zstd" --version >/dev/null 2>&1' _ "$M" && echo ok || echo "FAIL (exec/mmap)"
 
 printf "%-34s" "6 seq read, 15 s cap";  T 20 python3 - "$M/$BIG" <<'EOF'
 import os, sys, time, signal
@@ -35,7 +47,9 @@ while time.time() - t0 < 15:
     n += len(b)
 el = time.time() - t0; print(f"{n/1048576/el:.0f} MB/s ({n/1e9:.2f} GB in {el:.1f}s)")
 EOF
-printf "%-34s" "7 find -type f, 20 s cap"; /usr/bin/time -p timeout 20 sh -c "find '$M/$TREE' -type f | wc -l" 2>&1 | tr '\n' ' '; echo
+printf "%-34s" "7 find -type f, 20 s cap"; /usr/bin/time -p sh -c 'run_t() { if command -v timeout >/dev/null 2>&1; then timeout "$@"; else /usr/bin/python3 -c "import subprocess,sys
+try: sys.exit(subprocess.run(sys.argv[2:],timeout=float(sys.argv[1])).returncode)
+except subprocess.TimeoutExpired: sys.exit(124)" "$@"; fi; }; run_t 20 sh -c '\''find "$1/$2" -type f | wc -l'\'' _ "$1" "$2"' _ "$M" "$TREE" 2>&1 | tr '\n' ' '; echo
 printf "%-34s" "8 16-thread small files, 30 s cap"; T 35 python3 - "$M/$TREE" <<'EOF'
 import os, sys, time, signal
 from concurrent.futures import ThreadPoolExecutor

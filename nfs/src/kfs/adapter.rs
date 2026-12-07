@@ -68,14 +68,21 @@ impl Pool {
     }
 
     pub fn spawn(&self, f: impl FnOnce() + Send + 'static) {
-        self.q.lock().unwrap().0.push_back(Box::new(f));
+        let mut q = self.q.lock().unwrap();
+        if q.1 {
+            return;
+        }
+        q.0.push_back(Box::new(f));
         self.cv.notify_one();
     }
 
-    /// Waits until nothing is queued or running (false on timeout), then stops the workers.
+    /// Rejects new tasks immediately, waits until all already-queued and running tasks finish
+    /// (false on timeout), and stops the workers.
     pub fn drain(&self, timeout: Duration) -> bool {
         let t0 = Instant::now();
         let mut q = self.q.lock().unwrap();
+        q.1 = true;
+        self.cv.notify_all();
         while !q.0.is_empty() || self.busy.load(SeqCst) > 0 {
             let left = timeout.saturating_sub(t0.elapsed());
             if left.is_zero() {
@@ -83,7 +90,6 @@ impl Pool {
             }
             q = self.idle.wait_timeout(q, left).unwrap().0;
         }
-        q.1 = true;
         self.cv.notify_all();
         true
     }
@@ -215,6 +221,37 @@ fn name(n: &OsStr) -> Vec<u8> {
     n.as_bytes().to_vec()
 }
 
+/// Propagates the caller's `(uid, gid)` to a newly created object when another user or group
+/// creates under `allow_other` (no-op when the caller matches the daemon's uid and gid).
+/// Rolls back the newly created entry if the subsequent `setattr` fails.
+fn chown_new(
+    core: &KfsCore,
+    parent: u64,
+    name: &[u8],
+    res: Result<(u64, kraken_core::meta::Inode), i32>,
+    uid: u32,
+    gid: u32,
+) -> Result<(u64, kraken_core::meta::Inode), i32> {
+    let (ino, i) = res?;
+    let (daemon_uid, daemon_gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    if !(uid == daemon_uid && gid == daemon_gid) && (i.uid != uid || i.gid != gid) {
+        match core.setattr(ino, Changes { uid: Some(uid), gid: Some(gid), ..Default::default() }) {
+            Ok(updated) => return Ok((ino, updated)),
+            Err(e) => {
+                if core.store.lookup_child(parent, name).ok().flatten() == Some(ino) {
+                    if i.kind == kraken_core::meta::Kind::Dir {
+                        let _ = core.store.rmdir(parent, name);
+                    } else {
+                        let _ = core.store.unlink(parent, name);
+                    }
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok((ino, i))
+}
+
 impl Filesystem for KfsFs {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> std::io::Result<()> {
         // The largest WRITE the kernel may send (the session buffer holds 16 MiB + headers).
@@ -227,8 +264,14 @@ impl Filesystem for KfsFs {
         };
         // Writes larger than a page (osxfuse 3 honours max_write regardless; ask when offered).
         let _ = config.add_capabilities(InitFlags::FUSE_BIG_WRITES);
-        // Renaming the volume in Finder (setattrlist ATTR_VOL_NAME → SETVOLNAME).
-        let _ = config.add_capabilities(InitFlags::FUSE_VOL_RENAME);
+        #[cfg(target_os = "macos")]
+        {
+            // Renaming the volume in Finder (setattrlist ATTR_VOL_NAME → SETVOLNAME),
+            // case-insensitive namespace semantics, and creation times (crtime / getxtimes).
+            let _ = config.add_capabilities(InitFlags::FUSE_VOL_RENAME);
+            let _ = config.add_capabilities(InitFlags::FUSE_CASE_INSENSITIVE);
+            let _ = config.add_capabilities(InitFlags::FUSE_XTIMES);
+        }
         let abi = config.kernel_abi();
         *self.negotiated.lock().unwrap() = Some(format!("FUSE ABI {}.{}, max_write {} KiB, capabilities {:#x}", abi.0, abi.1, max_write >> 10, config.capabilities().bits()));
         Ok(())
@@ -296,14 +339,14 @@ impl Filesystem for KfsFs {
         }
     }
 
-    fn mknod(&self, _req: &Request, parent: INodeNo, n: &OsStr, mode: u32, umask: u32, _rdev: u32, reply: ReplyEntry) {
-        let n = name(n);
-        self.entry_on_pool(reply, parent.0, move |c| c.mknod(parent.0, &n, mode & !umask));
+    fn mknod(&self, req: &Request, parent: INodeNo, n: &OsStr, mode: u32, umask: u32, _rdev: u32, reply: ReplyEntry) {
+        let (n, uid, gid) = (name(n), req.uid(), req.gid());
+        self.entry_on_pool(reply, parent.0, move |c| chown_new(c, parent.0, &n, c.mknod(parent.0, &n, mode & !umask), uid, gid));
     }
 
-    fn mkdir(&self, _req: &Request, parent: INodeNo, n: &OsStr, mode: u32, umask: u32, reply: ReplyEntry) {
-        let n = name(n);
-        self.entry_on_pool(reply, parent.0, move |c| c.mkdir(parent.0, &n, mode & !umask));
+    fn mkdir(&self, req: &Request, parent: INodeNo, n: &OsStr, mode: u32, umask: u32, reply: ReplyEntry) {
+        let (n, uid, gid) = (name(n), req.uid(), req.gid());
+        self.entry_on_pool(reply, parent.0, move |c| chown_new(c, parent.0, &n, c.mkdir(parent.0, &n, mode & !umask), uid, gid));
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, n: &OsStr, reply: ReplyEmpty) {
@@ -316,9 +359,9 @@ impl Filesystem for KfsFs {
         self.attrs_meta(reply, move |c| c.rmdir(parent.0, &n).map(|()| vec![parent.0]));
     }
 
-    fn symlink(&self, _req: &Request, parent: INodeNo, link_name: &OsStr, target: &Path, reply: ReplyEntry) {
-        let (n, t) = (name(link_name), target.as_os_str().as_bytes().to_vec());
-        self.entry_on_pool(reply, parent.0, move |c| c.symlink(parent.0, &n, &t));
+    fn symlink(&self, req: &Request, parent: INodeNo, link_name: &OsStr, target: &Path, reply: ReplyEntry) {
+        let (n, t, uid, gid) = (name(link_name), target.as_os_str().as_bytes().to_vec(), req.uid(), req.gid());
+        self.entry_on_pool(reply, parent.0, move |c| chown_new(c, parent.0, &n, c.symlink(parent.0, &n, &t), uid, gid));
     }
 
     fn rename(&self, _req: &Request, parent: INodeNo, n: &OsStr, newparent: INodeNo, newname: &OsStr, flags: RenameFlags, reply: ReplyEmpty) {
@@ -357,15 +400,14 @@ impl Filesystem for KfsFs {
 
     fn write(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, data: &[u8], _wflags: WriteFlags, _flags: OpenFlags, _lock: Option<LockOwner>, reply: ReplyWrite) {
         if self.inline_writes {
-            // Straight from the session's request buffer: no copy of the (up to 16 MiB) payload
-            // and no hand-off to a pool thread. The session thread is busy for the pwrite; the
-            // other session threads keep serving (writes to one file are serial anyway).
-            // Measured (1 GiB, 8 MiB WRITEs): 3.7 → 4.9 GB/s; the kernel → daemon path itself
-            // carries ~10.5 GB/s (replying without storing).
-            return match self.core.write(ino.0, offset, data) {
-                Ok(n) => reply.written(n),
-                Err(e) => reply.error(err(e)),
-            };
+            // Only small, uncontended writes run inline on the session thread so large writes
+            // (ring back-pressure FULL_WAIT) or lock contention never stall the session threads.
+            if let Some(r) = self.core.try_write_inline(ino.0, offset, data) {
+                return match r {
+                    Ok(n) => reply.written(n),
+                    Err(e) => reply.error(err(e)),
+                };
+            }
         }
         // The request buffer is reused for the next request: copy (≤ max_write, far cheaper
         // than the pwrite it feeds).
@@ -492,10 +534,10 @@ impl Filesystem for KfsFs {
         Self::empty(reply, self.core.access(ino.0, mask.bits(), req.uid(), req.gid()));
     }
 
-    fn create(&self, _req: &Request, parent: INodeNo, n: &OsStr, mode: u32, umask: u32, flags: i32, reply: ReplyCreate) {
-        let (core, ttl, n, with) = (self.core.clone(), self.ttl, name(n), self.attr_reply);
+    fn create(&self, req: &Request, parent: INodeNo, n: &OsStr, mode: u32, umask: u32, flags: i32, reply: ReplyCreate) {
+        let (core, ttl, n, with, uid, gid) = (self.core.clone(), self.ttl, name(n), self.attr_reply, req.uid(), req.gid());
         let truncate = flags & libc::O_TRUNC != 0;
-        let run = move || match core.create(parent.0, &n, mode & !umask, flags) {
+        let run = move || match core.create_for(parent.0, &n, mode & !umask, flags, uid, gid) {
             Ok((ino, i, fh)) => {
                 let attr = core.attr(ino, &i);
                 // kfs_attr_reply: followed by the directory's attributes after the create.

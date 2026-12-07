@@ -32,8 +32,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        // Folders an interrupted "Move Anyway" take-over set aside go back first.
-        for f in SpaceWindow.restoreStaged() { NSLog("Kraken: could not put back %@", f) }
+        // Folders an interrupted "Move Anyway" take-over set aside go back first (off main thread).
+        DispatchQueue.global(qos: .utility).async {
+            for f in SpaceWindow.restoreStaged() { NSLog("Kraken: could not put back %@", f) }
+        }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.toolTip = "Kraken Disk"
         buildMenu()
@@ -44,8 +46,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         LoginItem.repairIfMoved()
         // Finder ▸ Services ▸ "Kraken: Create Link" (Info.plist NSServices).
         NSApp.servicesProvider = LinkService.shared
-        NSUpdateDynamicServices()
+        DispatchQueue.main.async {
+            NSUpdateDynamicServices()
+        }
+        #if DEBUG
         TestHooks.install(menu: menu, profileMenu: profileMenu, statusItem: statusItem)
+        #endif
         update()
     }
 
@@ -128,7 +134,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         statsItem.isEnabled = setUp
         mapItem.isEnabled = setUp
-        spaceItem.isEnabled = setUp
+        let hasCLI: Bool = {
+            if case .noCLI = d.phase { return false }
+            return Paths.kraken != nil
+        }()
+        spaceItem.isEnabled = setUp || hasCLI
         profileItem.isEnabled = setUp
         let current = d.effectiveProfile
         for i in profileMenu.items {
@@ -141,7 +151,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.toolTip = "\(d.displayName) — \(d.phaseText)"
 
         // First run: offer the setup sheet once per launch.
-        if case .notSetUp = d.phase, !offeredSetup, ProcessInfo.processInfo.environment["KRAKEN_APP_NO_AUTOSETUP"] == nil {
+        #if DEBUG
+        let autoSetupAllowed = ProcessInfo.processInfo.environment["KRAKEN_APP_NO_AUTOSETUP"] == nil
+        #else
+        let autoSetupAllowed = true
+        #endif
+        if case .notSetUp = d.phase, !offeredSetup, autoSetupAllowed {
             offeredSetup = true
             SetupWindow.show(mode: .create)
         } else if d.phase.isSetUp {

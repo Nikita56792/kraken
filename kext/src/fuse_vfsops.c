@@ -295,15 +295,17 @@ fuse_vfsop_mount(mount_t mp, __unused vnode_t devvp, user_addr_t udata,
      * kernel. The 'if' ordering is important here.
      */
     if (fusefs_args.altflags & FUSE_MOPT_ALLOW_ROOT) {
-        int is_member = 0;
-        if ((kauth_cred_ismember_gid(kauth_cred_get(), fuse_admin_group,
-                                     &is_member) == 0) && is_member) {
-            mntopts |= FSESS_ALLOW_ROOT;
-        } else {
-            IOLog("krakenfs: caller not a member of osxfuse admin group (%d)\n",
-                  fuse_admin_group);
-            return EPERM;
+        /* KrakenFS (build 12): allow root (uid 0) just like ALLOW_OTHER. */
+        if (!fuse_vfs_context_issuser(context)) {
+            int is_member = 0;
+            if ((kauth_cred_ismember_gid(kauth_cred_get(), fuse_admin_group,
+                                         &is_member) != 0) || !is_member) {
+                IOLog("krakenfs: caller not a member of osxfuse admin group (%d)\n",
+                      fuse_admin_group);
+                return EPERM;
+            }
         }
+        mntopts |= FSESS_ALLOW_ROOT;
     } else if (fusefs_args.altflags & FUSE_MOPT_ALLOW_OTHER) {
         if (!fuse_allow_other && !fuse_vfs_context_issuser(context)) {
             int is_member = 0;
@@ -430,7 +432,7 @@ fuse_vfsop_mount(mount_t mp, __unused vnode_t devvp, user_addr_t udata,
      * and a reboot -- decides when a volume starts using them.
      */
     if (fusefs_args.altflags & FUSE_MOPT_KFS_NEG_CACHE) {
-        if (fusefs_args.altflags & FUSE_MOPT_NO_VNCACHE) {
+        if (mntopts & FSESS_NO_VNCACHE) {
             return EINVAL;
         }
         mntopts |= FSESS_KFS_NEG_CACHE;
@@ -445,7 +447,7 @@ fuse_vfsop_mount(mount_t mp, __unused vnode_t devvp, user_addr_t udata,
      * must not do.
      */
     if ((fusefs_args.altflags & FUSE_MOPT_KFS_COMPLETE_DIRS) &&
-        (fusefs_args.altflags & FUSE_MOPT_NO_VNCACHE)) {
+        (mntopts & FSESS_NO_VNCACHE)) {
         return EINVAL;
     }
 
@@ -480,24 +482,20 @@ fuse_vfsop_mount(mount_t mp, __unused vnode_t devvp, user_addr_t udata,
         return ENXIO;
     }
 
-#if M_OSXFUSE_ENABLE_BIG_LOCK
-    biglock = data->biglock;
-    fuse_biglock_lock(biglock);
-#endif
-
     if (data->mount_state != FM_NOTMOUNTED) {
-#if M_OSXFUSE_ENABLE_BIG_LOCK
-        fuse_biglock_unlock(biglock);
-#endif
         fuse_device_unlock(fdev);
         return EALREADY;
     }
 
     if (!(data->dataflags & FSESS_OPENED)) {
         fuse_device_unlock(fdev);
-        err = ENXIO;
-        goto out;
+        return ENXIO;
     }
+
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+    biglock = data->biglock;
+    fuse_biglock_lock(biglock);
+#endif
 
     data->mount_state = FM_MOUNTED;
     OSAddAtomic(1, (SInt32 *)&fuse_mount_count);
@@ -574,17 +572,18 @@ out:
             OSAddAtomic(-1, (SInt32 *)&fuse_mount_count);
         }
         if (data) {
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+            assert(biglock == data->biglock);
+            fuse_biglock_unlock(biglock);
+#endif
             data->mount_state = FM_NOTMOUNTED;
             if (!(data->dataflags & FSESS_OPENED)) {
-#if M_OSXFUSE_ENABLE_BIG_LOCK
-                assert(biglock == data->biglock);
-                fuse_biglock_unlock(biglock);
-#endif
                 fuse_device_close_final(fdev);
                 /* data is gone now */
             }
         }
         fuse_device_unlock(fdev);
+        return err;
     } else {
         vnode_t fuse_rootvp = NULLVP;
         err = fuse_vfsop_root(mp, &fuse_rootvp, context);
@@ -605,6 +604,18 @@ out:
         fuse_biglock_lock(biglock);
 #endif
         if (err) {
+            /*
+             * KrakenFS: rootvp was created without our reference; clear
+             * data->rootvp and force-flush any vnodes before detaching mp data.
+             */
+            data->rootvp = NULLVP;
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+            fuse_biglock_unlock(biglock);
+#endif
+            (void)vflush(mp, NULLVP, FORCECLOSE);
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+            fuse_biglock_lock(biglock);
+#endif
             goto out; /* go back and follow error path */
         } else {
             struct vfsioattr ioattr;
@@ -619,13 +630,7 @@ out:
     }
 
 #if M_OSXFUSE_ENABLE_BIG_LOCK
-    fuse_device_lock(fdev);
-    data = fuse_device_get_mpdata(fdev); /* ...and again */
-    if (data) {
-        assert(data->biglock == biglock);
-        fuse_biglock_unlock(biglock);
-    }
-    fuse_device_unlock(fdev);
+    fuse_biglock_unlock(biglock);
 #endif
 
     return err;
@@ -709,6 +714,9 @@ fuse_vfsop_unmount(mount_t mp, int mntflags, vfs_context_t context)
     fuse_biglock_lock(data->biglock);
 #endif
     if (err) {
+        fuse_device_lock(fdev);
+        data->mount_state = FM_MOUNTED;
+        fuse_device_unlock(fdev);
 #if M_OSXFUSE_ENABLE_BIG_LOCK
         fuse_biglock_unlock(data->biglock);
 #endif
@@ -716,6 +724,9 @@ fuse_vfsop_unmount(mount_t mp, int mntflags, vfs_context_t context)
     }
 
     if (vnode_isinuse(fuse_rootvp, 1) && !(flags & FORCECLOSE)) {
+        fuse_device_lock(fdev);
+        data->mount_state = FM_MOUNTED;
+        fuse_device_unlock(fdev);
 #if M_OSXFUSE_ENABLE_BIG_LOCK
         fuse_biglock_unlock(data->biglock);
 #endif
@@ -787,7 +798,7 @@ fuse_vfsop_unmount(mount_t mp, int mntflags, vfs_context_t context)
     return 0;
 }
 
-static errno_t
+__private_extern__ errno_t
 fuse_vfsop_root(mount_t mp, struct vnode **vpp, vfs_context_t context)
 {
     int err = 0;
@@ -1137,18 +1148,20 @@ fuse_vfsop_getattr(mount_t mp, struct vfs_attr *attr, vfs_context_t context)
     int err = 0;
     bool deading = false;
     bool faking = false;
-    bool cached = false; /* KrakenFS: served from data->sfc_* */
+    bool cached = false;      /* KrakenFS: served from data->sfc_* */
+    bool skip_statfs = false; /* KrakenFS (build 12): caller did not ask for space/file counters */
+    bool need_statfs;
 
     struct fuse_dispatcher  fdi;
     struct fuse_data       *data;
 
-    uint64_t blocks;
-	uint64_t bfree;
-	uint64_t bavail;
-	uint64_t files;
-	uint64_t ffree;
-	uint32_t bsize;
-	uint32_t frsize;
+    uint64_t blocks = 0;
+    uint64_t bfree = 0;
+    uint64_t bavail = 0;
+    uint64_t files = 0;
+    uint64_t ffree = 0;
+    uint32_t bsize = 0;
+    uint32_t frsize = 0;
 
     fuse_trace_printf_vfsop();
 
@@ -1168,20 +1181,92 @@ fuse_vfsop_getattr(mount_t mp, struct vfs_attr *attr, vfs_context_t context)
         goto dostatfs;
     }
 
+    /*
+     * KrakenFS (build 12): only send FUSE_STATFS when the caller actually asked
+     * for space or file counters; callers querying capabilities, attributes,
+     * volume name, or block sizes need no daemon round trip.
+     */
+    need_statfs =
+        VFSATTR_IS_ACTIVE(attr, f_blocks)    ||
+        VFSATTR_IS_ACTIVE(attr, f_bfree)     ||
+        VFSATTR_IS_ACTIVE(attr, f_bavail)    ||
+        VFSATTR_IS_ACTIVE(attr, f_bused)     ||
+        VFSATTR_IS_ACTIVE(attr, f_files)     ||
+        VFSATTR_IS_ACTIVE(attr, f_ffree)     ||
+        VFSATTR_IS_ACTIVE(attr, f_filecount);
+
+    if (!need_statfs) {
+        if (!fdata_dead_get(data) && data->sfc_time_ns != 0) {
+            cached = true;
+        } else {
+            skip_statfs = true;
+            bsize = data->iosize;
+            frsize = data->blocksize;
+        }
+        goto dostatfs;
+    }
+
     {
-        /* KrakenFS: a STATFS answer younger than 1 s is reused. */
+        /*
+         * KrakenFS: a STATFS answer younger than 1 s is reused.
+         * Build 12: if another thread is already fetching FUSE_STATFS, wait
+         * briefly so concurrent VFS_GETATTR calls coalesce instead of
+         * stampeding the daemon.
+         */
         uint64_t now_ns;
         absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
-        if (data->sfc_time_ns != 0 && now_ns - data->sfc_time_ns < 1000000000ULL) {
+        if (!fdata_dead_get(data) && data->sfc_time_ns != 0 &&
+            now_ns - data->sfc_time_ns < 1000000000ULL) {
             cached = true;
             goto dostatfs;
         }
+
+        if (!fdata_dead_get(data) && data->sfc_mtx != NULL && data->sfc_inflight) {
+            struct timespec ts = { 1, 0 };
+            int wait_err = 0;
+
+            fuse_lck_mtx_lock(data->sfc_mtx);
+            if (data->sfc_inflight) {
+                wait_err = fuse_msleep(&data->sfc_inflight, data->sfc_mtx,
+                                       PDROP | PINOD | PCATCH, "kfs_statfs",
+                                       &ts, data);
+            } else {
+                fuse_lck_mtx_unlock(data->sfc_mtx);
+            }
+
+            absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+            if (!fdata_dead_get(data) && data->sfc_time_ns != 0 &&
+                now_ns - data->sfc_time_ns < 1000000000ULL) {
+                cached = true;
+                goto dostatfs;
+            }
+            if (fdata_dead_get(data)) {
+                deading = true;
+                faking = true;
+                goto dostatfs;
+            }
+            if (wait_err == EINTR || wait_err == ERESTART) {
+                return wait_err;
+            }
+        }
+    }
+
+    if (data->sfc_mtx != NULL) {
+        fuse_lck_mtx_lock(data->sfc_mtx);
+        data->sfc_inflight = true;
+        fuse_lck_mtx_unlock(data->sfc_mtx);
     }
 
     fdisp_init(&fdi, 0);
     fdisp_make(&fdi, FUSE_STATFS, mp, FUSE_ROOT_ID, context);
     err = fdisp_wait_answ(&fdi);
     if (err) {
+        if (data->sfc_mtx != NULL) {
+            fuse_lck_mtx_lock(data->sfc_mtx);
+            data->sfc_inflight = false;
+            fuse_wakeup(&data->sfc_inflight);
+            fuse_lck_mtx_unlock(data->sfc_mtx);
+        }
         /*
          * If we cannot communicate with the daemon (most likely because it's
          * dead), we still want to portray that we are a bonafide file system so
@@ -1206,6 +1291,8 @@ dostatfs:
         bsize = 0;
         frsize = 0;
 
+    } else if (skip_statfs) {
+        /* bsize/frsize already taken from data->iosize / data->blocksize */
     } else if (cached) {
         blocks = data->sfc_blocks;
         bfree = data->sfc_bfree;
@@ -1240,6 +1327,12 @@ dostatfs:
             uint64_t now_ns;
             absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
             data->sfc_time_ns = now_ns;
+        }
+        if (data->sfc_mtx != NULL) {
+            fuse_lck_mtx_lock(data->sfc_mtx);
+            data->sfc_inflight = false;
+            fuse_wakeup(&data->sfc_inflight);
+            fuse_lck_mtx_unlock(data->sfc_mtx);
         }
     }
 
@@ -1315,15 +1408,17 @@ dostatfs:
      *  uint16_t f_carbon_fsid <-    // handled here
      */
 
-    VFSATTR_RETURN(attr, f_filecount, files);
     VFSATTR_RETURN(attr, f_bsize, frsize);
     VFSATTR_RETURN(attr, f_iosize, bsize);
-    VFSATTR_RETURN(attr, f_blocks, blocks);
-    VFSATTR_RETURN(attr, f_bfree, bfree);
-    VFSATTR_RETURN(attr, f_bavail, bavail);
-    VFSATTR_RETURN(attr, f_bused, (blocks - bfree));
-    VFSATTR_RETURN(attr, f_files, files);
-    VFSATTR_RETURN(attr, f_ffree, ffree);
+    if (!skip_statfs) {
+        VFSATTR_RETURN(attr, f_filecount, files);
+        VFSATTR_RETURN(attr, f_blocks, blocks);
+        VFSATTR_RETURN(attr, f_bfree, bfree);
+        VFSATTR_RETURN(attr, f_bavail, bavail);
+        VFSATTR_RETURN(attr, f_bused, (blocks - bfree));
+        VFSATTR_RETURN(attr, f_files, files);
+        VFSATTR_RETURN(attr, f_ffree, ffree);
+    }
 
     /* f_fsid and f_owner handled elsewhere. */
 
@@ -1356,7 +1451,7 @@ dostatfs:
     VFSATTR_RETURN(attr, f_signature, OSSwapBigToHostInt16(FUSEFS_SIGNATURE));
     VFSATTR_RETURN(attr, f_carbon_fsid, 0);
 
-    if (!faking && !cached) {
+    if (!faking && !cached && !skip_statfs) {
         fuse_ticket_release(fdi.tick);
     }
 
@@ -1409,13 +1504,31 @@ fuse_sync_callback(vnode_t vp, void *cargs)
      */
     fuse_async_write_drain(vp);
 
-    for (type = 0; type < FUFH_MAXTYPE; type++) {
-        fufh = &(fvdat->fufh[type]);
-        if (FUFH_IS_VALID(fufh)) {
-            (void)fuse_internal_fsync_fh(vp, args->context, fufh,
-                                         FUSE_OP_FOREGROUNDED);
+#if M_OSXFUSE_ENABLE_INTERIM_FSNODE_LOCK
+    if (fusefs_lock(fvdat, FUSEFS_EXCLUSIVE_LOCK) != 0) {
+        return VNODE_RETURNED;
+    }
+#endif
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+    fuse_biglock_lock(data->biglock);
+#endif
+
+    if (!fuse_isdeadfs_mp(mp)) {
+        for (type = 0; type < FUFH_MAXTYPE; type++) {
+            fufh = &(fvdat->fufh[type]);
+            if (FUFH_IS_VALID(fufh)) {
+                (void)fuse_internal_fsync_fh(vp, args->context, fufh,
+                                             FUSE_OP_FOREGROUNDED);
+            }
         }
     }
+
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+    fuse_biglock_unlock(data->biglock);
+#endif
+#if M_OSXFUSE_ENABLE_INTERIM_FSNODE_LOCK
+    fusefs_unlock(fvdat);
+#endif
 
     /*
      * In general:

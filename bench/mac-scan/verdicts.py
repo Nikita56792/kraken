@@ -1,6 +1,7 @@
 import os, json, subprocess, sys
+from pathlib import Path
 S = sys.argv[1]; H = os.path.expanduser('~')
-EST = '/Users/nikitasyzdykov/Desktop/kraken/core/target/release/examples/estimate'
+EST = os.environ.get('KRAKEN_ESTIMATE_BIN') or str(Path(__file__).resolve().parents[2] / 'core/target/release/examples/estimate')
 sizes = [(p, b) for p, b in json.load(open(f'{S}/sizes.json')) if b >= 300e6]
 def verdict(p):
     n = os.path.basename(p); low = p.lower()

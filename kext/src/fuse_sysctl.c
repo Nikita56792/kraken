@@ -89,6 +89,8 @@ uint32_t fuse_complete_dirs_enabled  = 1;                                  // rw
 uint32_t fuse_attr_replies           = 0;                                  // r
 uint32_t fuse_dir_absent_hits        = 0;                                  // r
 int32_t  fuse_dirset_bytes_current   = 0;                                  // r
+/* KrakenFS (build 12): hot macOS xattr negative cache hits (marks build 12+). */
+uint32_t fuse_xattr_neg_hits         = 0;                                  // r
 
 
 #define OSXFUSE_SYSCTL_ROOT  FUSE_PP_CAT(_vfs_generic_, OSXFUSE_NAME_LITERAL)
@@ -177,9 +179,10 @@ sysctl_osxfuse_control_kill_handler SYSCTL_HANDLER_ARGS
     if (!arg1) {
         error = EPERM;
     } else {
-        error = SYSCTL_IN(req, arg1, sizeof(int));
+        int val = -1;
+        error = SYSCTL_IN(req, &val, sizeof(int));
         if (error == 0) {
-            error = fuse_device_kill(*(int *)arg1, req->p);
+            error = fuse_device_kill(val, req->p);
         }
         fuse_kill = -1; /* set it back */
     }
@@ -206,9 +209,10 @@ sysctl_osxfuse_control_print_vnodes_handler SYSCTL_HANDLER_ARGS
     if (!arg1) {
         error = EPERM;
     } else {
-        error = SYSCTL_IN(req, arg1, sizeof(int));
+        int val = -1;
+        error = SYSCTL_IN(req, &val, sizeof(int));
         if (error == 0) {
-            error = fuse_device_print_vnodes(*(int *)arg1, req->p);
+            error = fuse_device_print_vnodes(val, req->p);
         }
         fuse_print_vnodes = -1; /* set it back */
     }
@@ -292,16 +296,20 @@ sysctl_osxfuse_tunables_userkernel_bufsize_handler SYSCTL_HANDLER_ARGS
     if (!arg1) {
         error = EPERM;
     } else {
-        error = SYSCTL_IN(req, arg1, sizeof(uint32_t));
+        uint32_t incoming = 0;
+        error = SYSCTL_IN(req, &incoming, sizeof(uint32_t));
         if (error == 0) {
-            uint32_t incoming = *(uint32_t *)arg1;
-            incoming = fuse_round_page_32(incoming);
             if (incoming > FUSE_MAX_USERKERNEL_BUFSIZE) {
                 error = E2BIG;
-            } else if (incoming < FUSE_MIN_USERKERNEL_BUFSIZE) {
-                error = EINVAL;
             } else {
-                fuse_userkernel_bufsize = incoming;
+                incoming = fuse_round_page_32(incoming);
+                if (incoming > FUSE_MAX_USERKERNEL_BUFSIZE) {
+                    error = E2BIG;
+                } else if (incoming < FUSE_MIN_USERKERNEL_BUFSIZE) {
+                    error = EINVAL;
+                } else {
+                    fuse_userkernel_bufsize = incoming;
+                }
             }
         }
     }
@@ -431,6 +439,9 @@ OSXFUSE_SYSCTL_INT(OSXFUSE_SYSCTL(counters), OID_AUTO, dir_absent_hits,
 OSXFUSE_SYSCTL_INT(OSXFUSE_SYSCTL(counters), OID_AUTO, async_write_waits,
                    CTLFLAG_RD, &fuse_async_writes_waits, 0,
                    "write-behind WRITEs that waited for a free slot");
+OSXFUSE_SYSCTL_INT(OSXFUSE_SYSCTL(counters), OID_AUTO, xattr_neg_hits,
+                   CTLFLAG_RD, &fuse_xattr_neg_hits, 0,
+                   "hot xattr ENOATTR lookups answered from per-vnode cache");
 
 #if OSXFUSE_ENABLE_MACFUSE_MODE
 
@@ -603,6 +614,7 @@ static struct sysctl_oid *fuse_sysctl_list[] =
     &OSXFUSE_SYSCTL_VAR(counters_attr_replies),
     &OSXFUSE_SYSCTL_VAR(counters_dir_absent_hits),
     &OSXFUSE_SYSCTL_VAR(counters_async_write_waits),
+    &OSXFUSE_SYSCTL_VAR(counters_xattr_neg_hits),
     &OSXFUSE_SYSCTL_VAR(resourceusage_filehandles),
     &OSXFUSE_SYSCTL_VAR(resourceusage_filehandles_zombies),
     &OSXFUSE_SYSCTL_VAR(resourceusage_ipc_iovs),

@@ -86,9 +86,21 @@ stop_server() { # SIGTERM our own server only; exit status must be 0 and the mou
   mounted "$M" && { echo "still mounted"; rc=1; }
   return $rc
 }
+run_timeout() {
+  local secs="$1"; shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@"
+    return $?
+  fi
+  "$PY" -c 'import subprocess, sys
+try:
+    sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)
+except subprocess.TimeoutExpired:
+    sys.exit(124)' "$secs" "$@"
+}
 cleanup() {
   [ -n "$PID" ] && stop_server >/dev/null 2>&1
-  mounted "$M" && timeout 10 umount "$M" 2>/dev/null
+  mounted "$M" && run_timeout 10 umount "$M" 2>/dev/null
   [ "${KFS_KEEP:-0}" = 1 ] || rm -rf "$S"
 }
 trap cleanup EXIT
@@ -165,7 +177,7 @@ tree_copy() { local t0 t1; t0=$($PY -c 'import time; print(time.time())'); ditto
 check "ditto tree (small-file copy time)" tree_copy
 # The same ditto onto the internal SSD: the time baseline, and the reference the mounted copy
 # is verified against (ditto itself does not keep every attribute of every source file).
-check "ditto tree to internal SSD (baseline)" bash -c "t0=\$($PY -c 'import time;print(time.time())'); ditto '$SRC' '$S/tree-ssd' && $PY -c \"import time,sys; print(f'{time.time()-float(sys.argv[1]):.1f} s')\" \$t0"
+check "ditto tree to internal SSD (baseline)" bash -c 't0=$("$1" -c "import time;print(time.time())"); ditto "$2" "$3" && "$1" -c "import time,sys; print(f\"{time.time()-float(sys.argv[1]):.1f} s\")" "$t0"' _ "$PY" "$SRC" "$S/tree-ssd"
 
 # ---------------------------------------------------------------- verification
 VERIFY=$(cat <<'EOF'
@@ -223,7 +235,7 @@ check "verify tree (SHA-256, modes, xattrs)" $PY -c "$VERIFY" "$S/tree-ssd" "$M/
 rm -rf "$S/tree-ssd"
 # macOS' quarantine policy re-stamps a copied quarantine (time, agent) on this volume; what
 # Gatekeeper relies on — the flags and the event UUID — must survive.
-check "quarantine xattr (flags + UUID kept)" bash -c "xattr -p com.apple.quarantine '$M/fixtures/quarantined.dmg' | grep -Eq '^0083;[0-9a-f]+;[^;]*;9A1B2C3D-0000-0000-0000-000000000000' && xattr -p com.apple.quarantine '$M/fixtures/quarantined.dmg'"
+check "quarantine xattr (flags + UUID kept)" bash -c 'xattr -p com.apple.quarantine "$1" | grep -Eq "^0083;[0-9a-f]+;[^;]*;9A1B2C3D-0000-0000-0000-000000000000" && xattr -p com.apple.quarantine "$1"' _ "$M/fixtures/quarantined.dmg"
 check "Finder tags (mdls-free: xattr plist)" $PY -c "
 import xa, plistlib, sys; t = plistlib.loads(xa.getxattr(sys.argv[1], 'com.apple.metadata:_kMDItemUserTags'))
 assert t == ['Red\n6', 'Work'], t; print(t)" "$M/fixtures/tagged.txt"
@@ -248,7 +260,7 @@ xa.removexattr(p, 'user.k')
 try: xa.getxattr(p, 'user.k'); raise SystemExit('removed xattr still there')
 except OSError as e: assert e.errno == errno.ENOATTR, e
 print('ok')" "$M/fixtures/plain.txt"
-check "chflags hidden kept" bash -c "ls -lO '$M/fixtures/sub/big-xattr.bin' | grep -q hidden && echo hidden"
+check "chflags hidden kept" bash -c 'ls -lO "$1" | grep -q hidden && echo hidden' _ "$M/fixtures/sub/big-xattr.bin"
 # Creation time: settable (setattrlist ATTR_CMN_CRTIME, what SetFile/Finder use) and kept. (ditto
 # carries it only through an APFS clone — onto any other volume, APFS or HFS+ images included,
 # the copy gets a new one; so a ditto copy is not the reference here.)
@@ -257,12 +269,12 @@ if SetFile -d "01/02/2003 04:05:06" "$M/crtime.txt" 2>/dev/null; then
   CT=$(stat -f %B "$M/crtime.txt"); CT_WANT=$(date -j -f "%m/%d/%Y %H:%M:%S" "01/02/2003 04:05:06" +%s)
   if [ "$CT" = "$CT_WANT" ]; then row "creation time settable + kept" PASS "$CT"; else row "creation time settable + kept" FAIL "got $CT, want $CT_WANT"; fi
 else row "creation time settable + kept" INFO "SetFile not available"; fi
-check "no ._ AppleDouble files" bash -c "n=\$(find '$M' -name '._*' | wc -l | tr -d ' '); [ \"\$n\" = 0 ] && echo 0"
+check "no ._ AppleDouble files" bash -c 'n=$(find "$1" -name "._*" | wc -l | tr -d " "); [ "$n" = 0 ] && echo 0' _ "$M"
 
 # ---------------------------------------------------------------- exec, mmap
-check "exec Mach-O + script from the mount" bash -c "'$M/fixtures/kraken-copy' --version && '$M/fixtures/script.sh' ok"
+check "exec Mach-O + script from the mount" bash -c '"$1" --version && "$2" ok' _ "$M/fixtures/kraken-copy" "$M/fixtures/script.sh"
 APPBIN=$(find "$M/tree" -path '*/Contents/MacOS/*' -type f -perm -u+x 2>/dev/null | head -1)
-if [ -n "$APPBIN" ]; then check "app binary maps (otool -L)" bash -c "otool -L '$APPBIN' | head -2 | tail -1"; fi
+if [ -n "$APPBIN" ]; then check "app binary maps (otool -L)" bash -c 'otool -L "$1" | head -2 | tail -1' _ "$APPBIN"; fi
 check "mmap read + MAP_SHARED write" $PY -c "
 import mmap, os, sys, hashlib
 src = sys.argv[1]; p = sys.argv[2] + '/mm.bin'
@@ -376,10 +388,10 @@ open(f'{d}/doc', 'wb').write(b'old'); g = open(f'{d}/doc', 'rb')
 open(f'{d}/doc.new', 'wb').write(b'new'); os.rename(f'{d}/doc.new', f'{d}/doc')
 assert g.read() == b'old' and open(f'{d}/doc', 'rb').read() == b'new'
 print('ok')" "$M"
-check "rm -rf tree (then empty)" bash -c "cp -R '$M/fixtures' '$M/todelete' && rm -rf '$M/todelete' && [ ! -e '$M/todelete' ] && echo ok"
+check "rm -rf tree (then empty)" bash -c 'cp -R "$1" "$2" && rm -rf "$2" && [ ! -e "$2" ] && echo ok' _ "$M/fixtures" "$M/todelete"
 
 # ---------------------------------------------------------------- big file: speed
-check "write big file ($BIG_MB MB)" bash -c "t0=\$($PY -c 'import time;print(time.time())'); cp '$S/big.src' '$M/big.bin' && $PY -c \"import time,sys; t=time.time()-float(sys.argv[1]); print(f'{int(sys.argv[2])/t:.0f} MB/s')\" \$t0 $BIG_MB"
+check "write big file ($BIG_MB MB)" bash -c 't0=$("$1" -c "import time;print(time.time())"); cp "$2" "$3" && "$1" -c "import time,sys; t=time.time()-float(sys.argv[1]); print(f\"{int(sys.argv[2])/t:.0f} MB/s\")" "$t0" "$4"' _ "$PY" "$S/big.src" "$M/big.bin" "$BIG_MB"
 check "real-time ingest drained" backlog_zero
 READ=$(cat <<'EOF'
 import os, sys, time, hashlib, fcntl
@@ -414,7 +426,7 @@ check "tree re-verified after remount" $PY -c "$VERIFY" "$F" "$M/fixtures"
 # ---------------------------------------------------------------- stop, store check
 [ -n "${CT_WANT:-}" ] && { CT2=$(stat -f %B "$M/crtime.txt"); if [ "$CT2" = "$CT_WANT" ]; then row "creation time after remount" PASS "$CT2"; else row "creation time after remount" FAIL "got $CT2"; fi; }
 stop_check "final stop (exit 0, unmounted)"
-check "store fsck" bash -c "set -o pipefail; '$KRAKEN' fsck '$STORE' 2>&1 | tail -3"
+check "store fsck" bash -c 'set -o pipefail; "$1" fsck "$2" 2>&1 | tail -3' _ "$KRAKEN" "$STORE"
 grep -E 'prefetch:|serving|shutdown|error|panic' "$LOG" | tail -5 | sed 's/^/  log: /'
 
 echo; echo "===================== kfs smoke: summary ====================="

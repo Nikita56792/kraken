@@ -32,44 +32,111 @@ static _Atomic unsigned long n_lookup, n_getattr, n_opendir, n_readdir, n_readdi
     n_access, n_forget, n_release, n_releasedir, n_readlink, n_statfs;
 static _Atomic unsigned long long read_ns, lookup_ns, opendir_ns;
 static _Atomic unsigned long hist[32];
-static double mono_ns(void) { static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb); return mach_absolute_time() * (double)tb.numer / tb.denom; }
+static mach_timebase_info_data_t tb_info;
+static pthread_once_t tb_once = PTHREAD_ONCE_INIT;
+static void tb_init(void) { mach_timebase_info(&tb_info); }
+static double mono_ns(void) {
+  pthread_once(&tb_once, tb_init);
+  return mach_absolute_time() * (double)tb_info.numer / tb_info.denom;
+}
 
 // ---- per-thread reusable reply buffer ---------------------------------------------------------------
 // fuse_reply_buf() copies synchronously into /dev/fuse, so one buffer per worker thread is enough.
 // This avoids the malloc/munmap + page-fault cost per read that the high-level layer pays.
 struct tbuf { char *p; size_t cap; };
+static char tbuf_empty_sentinel[1];
 static pthread_key_t tbuf_key; static pthread_once_t tbuf_once = PTHREAD_ONCE_INIT;
 static void tbuf_destroy(void *v) { struct tbuf *t = v; free(t->p); free(t); }
 static void tbuf_init(void) { pthread_key_create(&tbuf_key, tbuf_destroy); }
 static char *tbuf_get(size_t n) {
+  if (n == 0) return tbuf_empty_sentinel;
   pthread_once(&tbuf_once, tbuf_init);
   struct tbuf *t = pthread_getspecific(tbuf_key);
   if (!t) { t = calloc(1, sizeof *t); if (!t) return NULL; pthread_setspecific(tbuf_key, t); }
-  if (t->cap < n) { free(t->p); t->p = malloc(n); t->cap = t->p ? n : 0; }
+  if (t->cap < n) {
+    char *p = malloc(n);
+    if (!p) return NULL;
+    free(t->p);
+    t->p = p;
+    t->cap = n;
+  }
   return t->p;
 }
 
-// ---- parent map: child dir ino -> parent ino, filled by lookup, used for ".." ------------------------
-// The engine has no parent pointer in its C ABI; every directory except the root is necessarily looked
-// up through its parent before it can be opened, so recording that edge is enough.
-static struct { uint64_t *k, *v; size_t cap, n; pthread_rwlock_t lock; } pmap = { .lock = PTHREAD_RWLOCK_INITIALIZER };
+// ---- parent map: child dir ino -> (parent ino, lookup refcount), filled by lookup/readdirplus, ------
+// ---- evicted on forget, used for ".." ---------------------------------------------------------------
+static struct { uint64_t *k, *v, *rc; size_t cap, n; pthread_rwlock_t lock; } pmap = { .lock = PTHREAD_RWLOCK_INITIALIZER };
 static size_t pmap_slot(uint64_t key, size_t cap) { return (size_t)((key * 0x9E3779B97F4A7C15ull) >> 20) & (cap - 1); }
 static void pmap_put(uint64_t child, uint64_t parent) {
+  if (child == FUSE_ROOT_ID || child == 0) return;
   pthread_rwlock_wrlock(&pmap.lock);
   if ((pmap.n + 1) * 2 > pmap.cap) {
     size_t ncap = pmap.cap ? pmap.cap * 2 : 4096;
-    uint64_t *nk = calloc(ncap, sizeof *nk), *nv = calloc(ncap, sizeof *nv);
-    if (!nk || !nv) { free(nk); free(nv); pthread_rwlock_unlock(&pmap.lock); return; }
+    uint64_t *nk = calloc(ncap, sizeof *nk), *nv = calloc(ncap, sizeof *nv), *nr = calloc(ncap, sizeof *nr);
+    if (!nk || !nv || !nr) { free(nk); free(nv); free(nr); pthread_rwlock_unlock(&pmap.lock); return; }
     for (size_t i = 0; i < pmap.cap; i++) if (pmap.k[i]) {
       size_t s = pmap_slot(pmap.k[i], ncap); while (nk[s]) s = (s + 1) & (ncap - 1);
-      nk[s] = pmap.k[i]; nv[s] = pmap.v[i];
+      nk[s] = pmap.k[i]; nv[s] = pmap.v[i]; nr[s] = pmap.rc[i];
     }
-    free(pmap.k); free(pmap.v); pmap.k = nk; pmap.v = nv; pmap.cap = ncap;
+    free(pmap.k); free(pmap.v); free(pmap.rc); pmap.k = nk; pmap.v = nv; pmap.rc = nr; pmap.cap = ncap;
   }
   size_t s = pmap_slot(child, pmap.cap);
   while (pmap.k[s] && pmap.k[s] != child) s = (s + 1) & (pmap.cap - 1);
-  if (!pmap.k[s]) { pmap.k[s] = child; pmap.n++; }
+  if (!pmap.k[s]) { pmap.k[s] = child; pmap.rc[s] = 1; pmap.n++; }
+  else { pmap.rc[s]++; }
   pmap.v[s] = parent;
+  pthread_rwlock_unlock(&pmap.lock);
+}
+static void pmap_inc(uint64_t ino) {
+  if (ino == FUSE_ROOT_ID || ino == 0) return;
+  pthread_rwlock_wrlock(&pmap.lock);
+  if (pmap.cap) {
+    size_t s = pmap_slot(ino, pmap.cap);
+    while (pmap.k[s]) {
+      if (pmap.k[s] == ino) { pmap.rc[s]++; break; }
+      s = (s + 1) & (pmap.cap - 1);
+    }
+  }
+  pthread_rwlock_unlock(&pmap.lock);
+}
+static void pmap_forget(uint64_t child, uint64_t nlookup) {
+  if (child == FUSE_ROOT_ID || child == 0) return;
+  pthread_rwlock_wrlock(&pmap.lock);
+  if (pmap.cap) {
+    size_t mask = pmap.cap - 1;
+    size_t s = pmap_slot(child, pmap.cap);
+    while (pmap.k[s]) {
+      if (pmap.k[s] == child) {
+        if (pmap.rc[s] > nlookup) {
+          pmap.rc[s] -= nlookup;
+        } else {
+          pmap.n--;
+          size_t hole = s;
+          size_t cur = (hole + 1) & mask;
+          while (pmap.k[cur]) {
+            size_t home = pmap_slot(pmap.k[cur], pmap.cap);
+            if (((cur - home) & mask) >= ((cur - hole) & mask)) {
+              pmap.k[hole] = pmap.k[cur];
+              pmap.v[hole] = pmap.v[cur];
+              pmap.rc[hole] = pmap.rc[cur];
+              hole = cur;
+            }
+            cur = (cur + 1) & mask;
+          }
+          pmap.k[hole] = 0; pmap.v[hole] = 0; pmap.rc[hole] = 0;
+        }
+        break;
+      }
+      s = (s + 1) & mask;
+    }
+  }
+  pthread_rwlock_unlock(&pmap.lock);
+}
+static void pmap_free(void) {
+  pthread_rwlock_wrlock(&pmap.lock);
+  free(pmap.k); free(pmap.v); free(pmap.rc);
+  pmap.k = pmap.v = pmap.rc = NULL;
+  pmap.cap = pmap.n = 0;
   pthread_rwlock_unlock(&pmap.lock);
 }
 static uint64_t pmap_get(uint64_t child) {
@@ -82,13 +149,22 @@ static uint64_t pmap_get(uint64_t child) {
 }
 
 // ---- attribute conversion ----------------------------------------------------------------------------
+static struct timespec ns_to_timespec(int64_t ns) {
+  int64_t sec = ns / 1000000000LL;
+  int64_t rem = ns % 1000000000LL;
+  if (rem < 0) {
+    sec -= 1;
+    rem += 1000000000LL;
+  }
+  return (struct timespec){ .tv_sec = (time_t)sec, .tv_nsec = (long)rem };
+}
 static void to_stat(const KrakenStat *k, struct stat *st) {
   memset(st, 0, sizeof *st);
   st->st_ino = k->ino; st->st_size = (off_t)k->size; st->st_mode = k->mode; st->st_uid = k->uid; st->st_gid = k->gid;
   st->st_nlink = k->nlink; st->st_flags = k->flags & ~0x20u; st->st_blksize = 65536; st->st_blocks = (k->size + 511) / 512;
-  st->st_mtimespec.tv_sec = k->mtime_ns / 1000000000; st->st_mtimespec.tv_nsec = k->mtime_ns % 1000000000;
-  st->st_ctimespec.tv_sec = k->ctime_ns / 1000000000; st->st_ctimespec.tv_nsec = k->ctime_ns % 1000000000;
-  st->st_birthtimespec.tv_sec = k->btime_ns / 1000000000; st->st_birthtimespec.tv_nsec = k->btime_ns % 1000000000;
+  st->st_mtimespec = ns_to_timespec(k->mtime_ns);
+  st->st_ctimespec = ns_to_timespec(k->ctime_ns);
+  st->st_birthtimespec = ns_to_timespec(k->btime_ns);
   st->st_atimespec = st->st_mtimespec;
 }
 static int fill_stat(uint64_t ino, struct stat *st) {
@@ -103,8 +179,9 @@ static int fill_stat(uint64_t ino, struct stat *st) {
 static void k_lookup(fuse_req_t req, fuse_ino_t parent, const char *name) {
   n_lookup++;
   double t0 = trace ? mono_ns() : 0;
+  bool is_dot = (strcmp(name, ".") == 0 || strcmp(name, "..") == 0);
   int64_t ino;
-  if (name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0)))
+  if (is_dot)
     ino = name[1] ? (int64_t)pmap_get(parent) : (int64_t)parent;
   else
     ino = kraken_lookup_child(store, parent, name, strlen(name));
@@ -114,11 +191,20 @@ static void k_lookup(fuse_req_t req, fuse_ino_t parent, const char *name) {
   int rc = fill_stat((uint64_t)ino, &e.attr);
   if (rc < 0) { fuse_reply_err(req, -rc); return; }
   e.ino = (fuse_ino_t)ino;
-  if (S_ISDIR(e.attr.st_mode) && (uint64_t)ino != parent) pmap_put((uint64_t)ino, parent);
+  if (S_ISDIR(e.attr.st_mode)) {
+    if (is_dot)
+      pmap_inc((uint64_t)ino);
+    else if ((uint64_t)ino != parent)
+      pmap_put((uint64_t)ino, parent);
+  }
   if (trace) lookup_ns += (unsigned long long)(mono_ns() - t0);
   fuse_reply_entry(req, &e);
 }
-static void k_forget(fuse_req_t req, fuse_ino_t ino, uint64_t nlookup) { (void)ino; (void)nlookup; n_forget++; fuse_reply_none(req); }
+static void k_forget(fuse_req_t req, fuse_ino_t ino, uint64_t nlookup) {
+  n_forget++;
+  pmap_forget((uint64_t)ino, nlookup);
+  fuse_reply_none(req);
+}
 static void k_getattr(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
   (void)fi; n_getattr++;
   struct stat st;
@@ -130,6 +216,7 @@ static void k_readlink(fuse_req_t req, fuse_ino_t ino) {
   char buf[4096];
   int64_t n = kraken_readlink(store, ino, (uint8_t *)buf, sizeof buf - 1);
   if (n < 0) { fuse_reply_err(req, (int)-n); return; }
+  if ((size_t)n >= sizeof buf) { fuse_reply_err(req, ERANGE); return; }
   buf[n] = 0;
   fuse_reply_readlink(req, buf);
 }
@@ -147,6 +234,7 @@ static void k_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi) {
 }
 static void k_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, struct fuse_file_info *fi) {
   (void)fi;
+  if (off < 0) { fuse_reply_err(req, EINVAL); return; }
   { int b = 0; size_t x = size; while (x > 1) { x >>= 1; b++; } hist[b < 31 ? b : 31]++; n_read++; }
   char *buf = tbuf_get(size);
   if (!buf) { fuse_reply_err(req, ENOMEM); return; }
@@ -178,7 +266,7 @@ static int dirl_add(struct dirl *d, const char *name, size_t len, uint64_t ino) 
   d->n++;
   return 0;
 }
-static int collect_cb(void *ctx, const char *name, size_t len, uint64_t ino) { return dirl_add(ctx, name, len, ino) < 0; }
+static int collect_cb(void *ctx, const char *name, size_t len, uint64_t ino) { return dirl_add(ctx, name, len, ino); }
 static void dirl_free(struct dirl *d) {
   if (!d) return;
   for (size_t i = 0; i < d->n; i++) free(d->e[i].name);
@@ -211,7 +299,7 @@ static void k_readdir(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, st
   fuse_reply_buf(req, buf, pos);
 }
 static void k_readdirplus(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, struct fuse_file_info *fi) {
-  (void)ino; n_readdirplus++;
+  n_readdirplus++;
   struct dirl *d = (struct dirl *)(uintptr_t)fi->fh;
   char *buf = tbuf_get(size);
   if (!d || !buf) { fuse_reply_err(req, d ? ENOMEM : EBADF); return; }
@@ -221,6 +309,9 @@ static void k_readdirplus(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off
     e.ino = i < 2 ? 0 : d->e[i].ino;   // "." and "..": attrs only, no dentry / lookup count (libfuse convention)
     size_t n = fuse_add_direntry_plus(req, buf + pos, size - pos, d->e[i].name, &e, (off_t)(i + 1));
     if (n > size - pos) break;
+    if (i >= 2 && S_ISDIR(d->e[i].st.st_mode) && d->e[i].ino != (uint64_t)ino) {
+      pmap_put(d->e[i].ino, (uint64_t)ino);
+    }
     pos += n;
   }
   fuse_reply_buf(req, buf, pos);
@@ -256,16 +347,27 @@ static struct { pthread_mutex_t lock; int state; uint64_t logical, on_disk, file
 static int cached_statfs(uint64_t *logical, uint64_t *on_disk, uint64_t *files) {
   if (getenv("KRAKEN_STATFS_LIVE")) return kraken_statfs(store, logical, on_disk, files);
   pthread_mutex_lock(&sfc.lock);
-  if (sfc.state == 0) sfc.state = kraken_statfs(store, &sfc.logical, &sfc.on_disk, &sfc.files) < 0 ? -1 : 1;
-  int ok = sfc.state > 0;
+  if (sfc.state == 0) {
+    uint64_t l = 0, d = 0, f = 0;
+    int rc = kraken_statfs(store, &l, &d, &f);
+    if (rc < 0) {
+      pthread_mutex_unlock(&sfc.lock);
+      return rc;
+    }
+    sfc.logical = l;
+    sfc.on_disk = d;
+    sfc.files = f;
+    sfc.state = 1;
+  }
   *logical = sfc.logical; *on_disk = sfc.on_disk; *files = sfc.files;
   pthread_mutex_unlock(&sfc.lock);
-  return ok ? 0 : -EIO;
+  return 0;
 }
 static void k_statfs(fuse_req_t req, fuse_ino_t ino) {
   (void)ino; n_statfs++;
   uint64_t logical, on_disk, files;
-  if (cached_statfs(&logical, &on_disk, &files) < 0) { fuse_reply_err(req, EIO); return; }
+  int rc = cached_statfs(&logical, &on_disk, &files);
+  if (rc < 0) { fuse_reply_err(req, -rc); return; }
   struct statvfs sv; memset(&sv, 0, sizeof sv);
   sv.f_bsize = sv.f_frsize = 4096;
   sv.f_blocks = logical / 4096 + 1; sv.f_bfree = sv.f_bavail = 0;
@@ -336,19 +438,38 @@ int main(int argc, char **argv) {
   if (!store) { fprintf(stderr, "cannot open store %s\n", argv[1]); return 1; }
 
   struct fuse_args args = FUSE_ARGS_INIT(0, NULL);
-  fuse_opt_add_arg(&args, argv[0]);
+  struct fuse_cmdline_opts opts;
+  memset(&opts, 0, sizeof opts);
+  int exit_code = 1;
+
+  if (fuse_opt_add_arg(&args, argv[0]) != 0) goto out_args;
   for (int i = 3; i < argc; i++) {
     char *a = argv[i];
-    if (!strcmp(a, "-o") && i + 1 < argc) { char *o = strdup(argv[++i]); strip_hl_opts(o); if (*o) { fuse_opt_add_arg(&args, "-o"); fuse_opt_add_arg(&args, o); } free(o); }
-    else if (!strncmp(a, "-o", 2)) { char *o = strdup(a + 2); strip_hl_opts(o); if (*o) { fuse_opt_add_arg(&args, "-o"); fuse_opt_add_arg(&args, o); } free(o); }
-    else fuse_opt_add_arg(&args, a);
+    if (!strcmp(a, "-o") && i + 1 < argc) {
+      char *o = strdup(argv[++i]);
+      if (!o) { fprintf(stderr, "out of memory\n"); goto out_args; }
+      strip_hl_opts(o);
+      int err = 0;
+      if (*o) { err = fuse_opt_add_arg(&args, "-o") || fuse_opt_add_arg(&args, o); }
+      free(o);
+      if (err) goto out_args;
+    } else if (!strncmp(a, "-o", 2)) {
+      char *o = strdup(a + 2);
+      if (!o) { fprintf(stderr, "out of memory\n"); goto out_args; }
+      strip_hl_opts(o);
+      int err = 0;
+      if (*o) { err = fuse_opt_add_arg(&args, "-o") || fuse_opt_add_arg(&args, o); }
+      free(o);
+      if (err) goto out_args;
+    } else {
+      if (fuse_opt_add_arg(&args, a) != 0) goto out_args;
+    }
   }
-  fuse_opt_add_arg(&args, argv[2]);
-  struct fuse_cmdline_opts opts;
-  if (fuse_parse_cmdline(&args, &opts) != 0) return 2;
-  if (opts.show_help) { fuse_cmdline_help(); fuse_lowlevel_help(); return 0; }
-  if (opts.show_version) { fuse_lowlevel_version(); return 0; }
-  if (!opts.mountpoint) { fprintf(stderr, "no mountpoint\n"); return 2; }
+  if (fuse_opt_add_arg(&args, argv[2]) != 0) goto out_args;
+  if (fuse_parse_cmdline(&args, &opts) != 0) { exit_code = 2; goto out_args; }
+  if (opts.show_help) { fuse_cmdline_help(); fuse_lowlevel_help(); exit_code = 0; goto out_args; }
+  if (opts.show_version) { fuse_lowlevel_version(); exit_code = 0; goto out_args; }
+  if (!opts.mountpoint) { fprintf(stderr, "no mountpoint\n"); exit_code = 2; goto out_args; }
 
   int rc = 1;
   struct fuse_session *se = fuse_session_new(&args, &ops, sizeof ops, NULL);
@@ -359,12 +480,16 @@ int main(int argc, char **argv) {
   if (opts.singlethread) rc = fuse_session_loop(se);
   else {
     struct fuse_loop_config *cfg = fuse_loop_cfg_create();
-    fuse_loop_cfg_set_clone_fd(cfg, opts.clone_fd);
-    fuse_loop_cfg_set_idle_threads(cfg, opts.max_idle_threads);
-    if (opts.max_threads) fuse_loop_cfg_set_max_threads(cfg, opts.max_threads);
-    rc = fuse_session_loop_mt(se, cfg);
-    fuse_loop_cfg_destroy(cfg);
+    if (!cfg) { fprintf(stderr, "out of memory\n"); rc = 1; }
+    else {
+      fuse_loop_cfg_set_clone_fd(cfg, opts.clone_fd);
+      fuse_loop_cfg_set_idle_threads(cfg, opts.max_idle_threads);
+      if (opts.max_threads) fuse_loop_cfg_set_max_threads(cfg, opts.max_threads);
+      rc = fuse_session_loop_mt(se, cfg);
+      fuse_loop_cfg_destroy(cfg);
+    }
   }
+  exit_code = rc ? 1 : 0;
   fuse_session_unmount(se);
 out_sig:
   fuse_remove_signal_handlers(se);
@@ -373,6 +498,7 @@ out_se:
 out_args:
   free(opts.mountpoint);
   fuse_opt_free_args(&args);
+  pmap_free();
   kraken_close(store);
-  return rc ? 1 : 0;
+  return exit_code;
 }

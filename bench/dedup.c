@@ -38,7 +38,12 @@ int main(int argc, char **argv) {
     while (pos < (size_t)got) {
       size_t len = !strcmp(mode, "file") ? got - pos : !strcmp(mode, "cdc") ? cdc_next(buf + pos, got - pos, avg) : ((size_t)got - pos < avg ? got - pos : avg);
       XXH128_hash_t h = XXH3_128bits(buf + pos, len); size_t i = h.low64 & (tsz - 1); int dup = 0;
-      while (tab[i].used) { if (tab[i].h.low64 == h.low64 && tab[i].h.high64 == h.high64) { dup = 1; break; } i = (i + 1) & (tsz - 1); }
+      size_t probes = 0;
+      while (tab[i].used) {
+        if (tab[i].h.low64 == h.low64 && tab[i].h.high64 == h.high64) { dup = 1; break; }
+        if (++probes >= tsz) { fprintf(stderr, "dedup: hash table full (%zu slots)\n", tsz); return 1; }
+        i = (i + 1) & (tsz - 1);
+      }
       if (!dup) {
         tab[i].used = 1; tab[i].h = h; nu++; ubytes += len;
         if (!getenv("NOCOMP") && len <= (1 << 20)) {
@@ -50,6 +55,8 @@ int main(int argc, char **argv) {
     }
   }
   printf("%-5s avg=%3zuK files=%llu (<4K: %llu, %.1fMB) total=%.2fGB chunks=%llu uniq=%llu dedup=%.3fx | +lz4 %.3fx | +zstd3 %.3fx\n",
-         mode, avg >> 10, nfiles, small, smallbytes / 1048576.0, total / 1e9, nch, nu, (double)total / ubytes,
-         (double)total / lzt, (double)total / zst);
+         mode, avg >> 10, nfiles, small, smallbytes / 1048576.0, total / 1e9, nch, nu,
+         ubytes ? (double)total / ubytes : 0.0,
+         lzt ? (double)total / lzt : 0.0,
+         zst ? (double)total / zst : 0.0);
 }

@@ -40,6 +40,10 @@ final class Command: @unchecked Sendable {
     private var timedOut = false
     private var cancelled = false
     private var reported = false
+    private var outLeft = false
+    private var errLeft = false
+    private var termLeft = false
+    private var timeoutWork: DispatchWorkItem?
     let display: String
 
     init(exe: String, args: [String], env: [String: String] = [:], cwd: String? = nil, qos: QualityOfService? = nil) {
@@ -66,6 +70,46 @@ final class Command: @unchecked Sendable {
         return s.unicodeScalars.allSatisfy(safe.contains) ? s : "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
+    private func leaveOut(_ group: DispatchGroup) {
+        lock.lock()
+        let shouldLeave = !outLeft
+        outLeft = true
+        lock.unlock()
+        if shouldLeave {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            group.leave()
+        }
+    }
+
+    private func leaveErr(_ group: DispatchGroup) {
+        lock.lock()
+        let shouldLeave = !errLeft
+        errLeft = true
+        lock.unlock()
+        if shouldLeave {
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            group.leave()
+        }
+    }
+
+    private func leaveTerm(_ group: DispatchGroup) {
+        lock.lock()
+        let shouldLeave = !termLeft
+        termLeft = true
+        lock.unlock()
+        if shouldLeave {
+            group.leave()
+        }
+    }
+
+    private func cancelTimeout() {
+        lock.lock()
+        let w = timeoutWork
+        timeoutWork = nil
+        lock.unlock()
+        w?.cancel()
+    }
+
     /// Launches. `onLine` fires on the main queue for every complete output line;
     /// `completion` fires on the main queue exactly once.
     func run(timeout: TimeInterval = 120,
@@ -74,32 +118,50 @@ final class Command: @unchecked Sendable {
         let started = Date()
         let group = DispatchGroup()
 
+        group.enter() // outPipe
+        group.enter() // errPipe
+        group.enter() // terminationHandler
+
         func attach(_ pipe: Pipe, isErr: Bool) {
-            group.enter()
             let h = pipe.fileHandleForReading
+            lock.lock()
+            let alreadyLeft = isErr ? errLeft : outLeft
+            lock.unlock()
+            if alreadyLeft { return }
             // Strong capture on purpose: the caller may discard the Command; the handlers (cleared
-            // at EOF) and the group.notify block keep it alive exactly until the process is done.
+            // at EOF or on launch failure) and the group.notify block keep it alive until done.
             h.readabilityHandler = { fh in
                 let data = fh.availableData
                 if data.isEmpty {
-                    fh.readabilityHandler = nil
-                    group.leave()
+                    if isErr { self.leaveErr(group) } else { self.leaveOut(group) }
                     return
                 }
                 self.ingest(data, isErr: isErr, onLine: onLine)
             }
         }
+        // Attach readability handlers BEFORE process.run() so a fast-exiting child can never race
+        // terminationHandler/leaveOut and leave a strong self capture stranded on a closed pipe.
         attach(outPipe, isErr: false)
         attach(errPipe, isErr: true)
 
-        group.enter()
-        process.terminationHandler = { _ in group.leave() }
+        process.terminationHandler = { _ in
+            self.cancelTimeout()
+            // If a grandchild inherited stdout/stderr FDs, give the pipes a short grace window to
+            // drain EOF and then detach cleanly so we never hang waiting for an unrelated process.
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.2) {
+                self.leaveOut(group)
+                self.leaveErr(group)
+            }
+            self.leaveTerm(group)
+        }
 
         do {
             try process.run()
         } catch {
-            outPipe.fileHandleForReading.readabilityHandler = nil
-            errPipe.fileHandleForReading.readabilityHandler = nil
+            process.terminationHandler = nil
+            leaveOut(group)
+            leaveErr(group)
+            leaveTerm(group)
             let r = CommandResult(display: display, exitCode: 127,
                                   output: error.localizedDescription,
                                   timedOut: false, cancelled: false, duration: 0)
@@ -113,29 +175,46 @@ final class Command: @unchecked Sendable {
                 self.lock.lock(); self.timedOut = true; self.lock.unlock()
                 self.terminate()
             }
+            lock.lock(); timeoutWork = deadline; lock.unlock()
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: deadline)
         }
 
         group.notify(queue: .global(qos: .utility)) {
-            self.flushPartial(onLine: onLine)
+            self.cancelTimeout()
             self.lock.lock()
             let alreadyReported = self.reported
+            if alreadyReported {
+                self.lock.unlock()
+                return
+            }
+            var rest: [String] = []
+            if !self.outBuf.isEmpty { self.stdoutText += String(decoding: self.outBuf, as: UTF8.self) + "\n" }
+            for buf in [self.outBuf, self.errBuf] where !buf.isEmpty {
+                rest.append(String(decoding: buf, as: UTF8.self))
+            }
+            self.outBuf.removeAll(); self.errBuf.removeAll()
+            for l in rest { self.text += l + "\n" }
             self.reported = true
             let out = self.text
             let so = self.stdoutText
             let to = self.timedOut
             let cx = self.cancelled
-            self.lock.unlock()
-            if alreadyReported { return }
             let r = CommandResult(display: self.display, exitCode: self.process.terminationStatus,
                                   output: out, stdout: so, timedOut: to, cancelled: cx,
                                   duration: Date().timeIntervalSince(started))
-            onMain { completion(r) }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if let onLine { for l in rest { onLine(l) } }
+                    completion(r)
+                }
+            }
+            self.lock.unlock()
         }
     }
 
     private func ingest(_ data: Data, isErr: Bool, onLine: (@MainActor (String) -> Void)?) {
         lock.lock()
+        if reported { lock.unlock(); return }
         if isErr { errBuf.append(data) } else { outBuf.append(data) }
         var lines: [String] = []
         // Split on \n and \r so the CLI's in-place progress lines still surface.
@@ -148,23 +227,10 @@ final class Command: @unchecked Sendable {
         }
         if isErr { drain(&errBuf) } else { drain(&outBuf) }
         for l in lines { text += l + "\n"; if !isErr { stdoutText += l + "\n" } }
-        lock.unlock()
-        guard !lines.isEmpty, let onLine else { return }
-        onMain { for l in lines { onLine(l) } }
-    }
-
-    private func flushPartial(onLine: (@MainActor (String) -> Void)?) {
-        lock.lock()
-        var rest: [String] = []
-        if !outBuf.isEmpty { stdoutText += String(decoding: outBuf, as: UTF8.self) + "\n" }
-        for buf in [outBuf, errBuf] where !buf.isEmpty {
-            rest.append(String(decoding: buf, as: UTF8.self))
+        if !lines.isEmpty, let onLine {
+            DispatchQueue.main.async { MainActor.assumeIsolated { for l in lines { onLine(l) } } }
         }
-        outBuf.removeAll(); errBuf.removeAll()
-        for l in rest { text += l + "\n" }
         lock.unlock()
-        guard !rest.isEmpty, let onLine else { return }
-        onMain { for l in rest { onLine(l) } }
     }
 
     var isRunning: Bool { process.isRunning }

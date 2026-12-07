@@ -165,7 +165,7 @@ fn sniff_riff(head: &[u8], size: u64, be: bool) -> Option<AudioRegion> {
                 // A header written before the length was known (streaming writers) says 0: the
                 // samples run to the end of the file, however far it grows. A length past the
                 // current end is kept (the file may still be growing); chunks clip it anyway.
-                let end = if len == 0 { u64::MAX } else { start + len };
+                let end = if len == 0 { u64::MAX } else { start.checked_add(len)? };
                 let _ = size;
                 return Some(AudioRegion { fmt, start, end });
             }
@@ -186,13 +186,19 @@ fn sniff_w64(head: &[u8], size: u64) -> Option<AudioRegion> {
             return None;
         }
         if guid == W64_FMT_GUID {
-            fmt = wave_fmt(head.get(at + 24..at + 24 + (len as usize - 24).min(40))?, false);
+            let body_len = usize::try_from(len - 24).unwrap_or(usize::MAX).min(40);
+            fmt = wave_fmt(head.get(at + 24..at + 24 + body_len)?, false);
         } else if guid == W64_DATA_GUID {
             let start = at as u64 + 24;
             let _ = size;
-            return Some(AudioRegion { fmt: fmt?, start, end: at as u64 + len });
+            let end = (at as u64).checked_add(len)?;
+            return Some(AudioRegion { fmt: fmt?, start, end });
         }
-        at = at.checked_add((len as usize).div_ceil(8) * 8)?;
+        if len > head.len() as u64 {
+            return None;
+        }
+        let step = usize::try_from(len).ok()?.checked_add(7)? & !7usize;
+        at = at.checked_add(step)?;
     }
     None
 }
@@ -316,7 +322,7 @@ impl BitReader<'_> {
     #[inline(always)]
     fn peek64(&self) -> Result<u64> {
         let byte = self.pos >> 3;
-        let Some(b) = self.buf.get(byte..byte + 8) else { bail!("audio: bit stream overrun") };
+        let Some(b) = byte.checked_add(8).and_then(|end| self.buf.get(byte..end)) else { bail!("audio: bit stream overrun") };
         Ok(u64::from_be_bytes(b.try_into().unwrap()) << (self.pos & 7))
     }
 
@@ -353,9 +359,12 @@ impl BitReader<'_> {
     /// Invariant: `ptr * 8 == pos + count`; bits of `buf` below `count` are stream bits.
     #[inline(always)]
     fn rice_block(&mut self, k: u32, out: &mut [i32]) -> Result<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
         // Every fast-path sample advances `ptr` by at most 8 bytes: when the whole partition fits
         // the buffer, the loads need no per-sample bounds check.
-        if (self.pos >> 3) + 8 * (out.len() + 2) <= self.buf.len() {
+        if (self.pos >> 3).checked_add(8 * (out.len() + 2)).is_some_and(|end| end <= self.buf.len()) {
             self.rice_run::<false>(k, out)
         } else {
             self.rice_run::<true>(k, out)
@@ -367,10 +376,10 @@ impl BitReader<'_> {
         let buf = self.buf;
         let load = |at: usize| -> Result<u64> {
             if CHECKED {
-                let Some(b) = buf.get(at..at + 8) else { bail!("audio: bit stream overrun") };
+                let Some(b) = at.checked_add(8).and_then(|end| buf.get(at..end)) else { bail!("audio: bit stream overrun") };
                 Ok(u64::from_be_bytes(b.try_into().unwrap()))
             } else {
-                // SAFETY: checked by `rice_block`: at + 8 <= buf.len() for every sample.
+                // SAFETY: checked by `rice_block` and re-verified after `rice_slow`: at + 8 <= buf.len() for every sample.
                 Ok(u64::from_be(unsafe { std::ptr::read_unaligned(buf.as_ptr().add(at) as *const u64) }))
             }
         };
@@ -378,7 +387,7 @@ impl BitReader<'_> {
         let mut ptr = (pos >> 3) + 7;
         let mut bits = load(pos >> 3)? << (pos & 7);
         let mut count = 56 - (pos & 7) as u32;
-        for o in out.iter_mut() {
+        for idx in 0..out.len() {
             bits |= load(ptr)? >> count;
             ptr += ((63 - count) >> 3) as usize;
             count |= 56;
@@ -392,13 +401,23 @@ impl BitReader<'_> {
             } else {
                 self.pos = ptr * 8 - count as usize;
                 let u = self.rice_slow(k)?;
+                out[idx] = ((u >> 1) as i32) ^ -((u & 1) as i32);
+                let rem = &mut out[idx + 1..];
+                if rem.is_empty() {
+                    return Ok(());
+                }
+                // `rice_slow` may advance `self.pos` by > 8 bytes, invalidating the unchecked
+                // buffer invariant. Re-verify the bound or finish the block in checked mode.
+                if !CHECKED && (self.pos >> 3).checked_add(8 * (rem.len() + 2)).is_none_or(|end| end > buf.len()) {
+                    return self.rice_run::<true>(k, rem);
+                }
                 let pos = self.pos;
                 ptr = (pos >> 3) + 7;
                 bits = load(pos >> 3)? << (pos & 7);
                 count = 56 - (pos & 7) as u32;
-                u
+                continue;
             };
-            *o = ((u >> 1) as i32) ^ -((u & 1) as i32);
+            out[idx] = ((u >> 1) as i32) ^ -((u & 1) as i32);
         }
         self.pos = ptr * 8 - count as usize;
         Ok(())
@@ -419,6 +438,7 @@ impl BitReader<'_> {
             q += 56;
             self.pos += 56;
             ensure!(self.pos <= self.limit, "audio: unterminated Rice code");
+            ensure!(q <= (u32::MAX as u64) >> k, "audio: Rice value out of range");
         }
         let rem = self.get(k)? as u64;
         let u = (q << k) | rem;
@@ -1189,13 +1209,14 @@ pub fn decode(payload: &[u8], fmt: PcmFormat, phase: u8, out: &mut [u8]) -> Resu
     ensure!((phase as usize) < frame, "audio: phase {phase} outside a {frame}-byte frame");
     let mut at = 1usize;
     let flags = *payload.first().ok_or_else(|| anyhow::anyhow!("audio: empty payload"))?;
-    let start = get_varint(payload, &mut at)? as usize;
-    let post = get_varint(payload, &mut at)? as usize;
-    let side_len = get_varint(payload, &mut at)? as usize;
+    let start = usize::try_from(get_varint(payload, &mut at)?).map_err(|_| anyhow::anyhow!("audio: bad start"))?;
+    let post = usize::try_from(get_varint(payload, &mut at)?).map_err(|_| anyhow::anyhow!("audio: bad post"))?;
+    let side_len = usize::try_from(get_varint(payload, &mut at)?).map_err(|_| anyhow::anyhow!("audio: bad side_len"))?;
     ensure!(start.checked_add(post).is_some_and(|s| s <= out.len()), "audio: header does not fit the chunk");
     let end = out.len() - post;
-    let side_packed = payload.get(at..at + side_len).ok_or_else(|| anyhow::anyhow!("audio: truncated side bytes"))?;
-    at += side_len;
+    let side_end = at.checked_add(side_len).ok_or_else(|| anyhow::anyhow!("audio: truncated side bytes"))?;
+    let side_packed = payload.get(at..side_end).ok_or_else(|| anyhow::anyhow!("audio: truncated side bytes"))?;
+    at = side_end;
     let audio_len = end - start;
     let lead = ((frame - phase as usize) % frame).min(audio_len);
     let nf = (audio_len - lead) / frame;
@@ -1206,7 +1227,7 @@ pub fn decode(payload: &[u8], fmt: PcmFormat, phase: u8, out: &mut [u8]) -> Resu
         let unpacked;
         let side: &[u8] = if flags & 1 != 0 {
             let mut v = vec![0u8; side_n];
-            let got = zstd::bulk::Decompressor::new()?.decompress_to_buffer(side_packed, &mut v)?;
+            let got = crate::codec::with_dctx(|dc| Ok(dc.decompress_to_buffer(side_packed, &mut v)?))?;
             ensure!(got == side_n, "audio: side bytes decoded to {got}, expected {side_n}");
             unpacked = v;
             &unpacked

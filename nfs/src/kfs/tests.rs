@@ -397,7 +397,8 @@ fn unlinked_open_files_stay_readable() {
     assert_eq!(c.lookup(ROOT_INO, b"tmp"), Err(libc::ENOENT));
     assert_eq!(read_all(c, f, 65536), data, "an open file outlives its last name");
     assert_eq!(c.write(f, 0, b"still writable").unwrap(), 14);
-    assert!(c.getattr(f).is_ok());
+    let fi = c.getattr(f).unwrap();
+    assert_eq!(c.attr(f, &fi).nlink, 0, "unlinked open file reports nlink == 0");
     assert!(!names(c, ROOT_INO).iter().any(|n| n.contains("orphans")), "the orphan directory is not listed");
     assert_eq!(c.lookup(ROOT_INO, ORPHANS), Err(libc::ENOENT));
     // A second open, then both released: gone.
@@ -687,13 +688,13 @@ fn kext_features_follow_the_loaded_kext_build() {
             _ => false,
         }
     };
-    // Built in: build 8 and 10 features; build 11's only when switched on in disk.toml.
+    // Built in: build 8, 10, and 11 features; an older kext only receives what its build supports.
     let b10 = super::kext_feature_options_with(&all, build(10));
     assert_eq!(b10.join(","), "kfs_async_writes,kfs_neg_cache,kfs_attr_identity,kfs_clone,kfs_renamex");
-    assert_eq!(super::kext_feature_options_with(&all, build(11)).join(","), b10.join(","), "build 11 options are opt-in");
-    let on = kraken_core::disk::effective_kext_features(&["attr-reply".into(), "complete-dirs".into()]);
-    assert_eq!(super::kext_feature_options_with(&on, build(11)).join(","), "kfs_async_writes,kfs_neg_cache,kfs_attr_identity,kfs_clone,kfs_renamex,kfs_attr_reply,kfs_complete_dirs");
-    assert_eq!(super::kext_feature_options_with(&on, build(10)).join(","), b10.join(","), "never on an older kext");
+    assert_eq!(super::kext_feature_options_with(&all, build(11)).join(","), "kfs_async_writes,kfs_neg_cache,kfs_attr_identity,kfs_clone,kfs_renamex,kfs_attr_reply,kfs_complete_dirs");
+    let off = kraken_core::disk::effective_kext_features(&["no-attr-reply".into(), "no-complete-dirs".into()]);
+    assert_eq!(super::kext_feature_options_with(&off, build(11)).join(","), b10.join(","), "no-<feature> disables built-in features");
+    assert_eq!(super::kext_feature_options_with(&all, build(10)).join(","), b10.join(","), "never on an older kext");
     let b8 = super::kext_feature_options_with(&all, build(8));
     assert_eq!(b8.join(","), "kfs_async_writes,kfs_neg_cache,kfs_attr_identity");
     assert!(super::kext_feature_options_with(&all, build(7)).is_empty());
@@ -702,7 +703,8 @@ fn kext_features_follow_the_loaded_kext_build() {
 #[test]
 fn options_and_mount_options() {
     let o = super::Options::new(super::Frontend::Kfs, "/tmp/x".into(), "My, Disk".into()).unwrap();
-    assert_eq!(o.mount_options().join(","), format!("volname=My  Disk,fsname=kraken,iosize=8388608,local,default_permissions,allow_other,nosyncwrites,daemon_timeout={},native_xattr", o.daemon_timeout));
+    let allow = if kraken_core::disk::can_use_allow_other() { "allow_other," } else { "" };
+    assert_eq!(o.mount_options().join(","), format!("volname=My  Disk,fsname=kraken,iosize=8388608,local,default_permissions,{allow}nosyncwrites,daemon_timeout={},native_xattr", o.daemon_timeout));
     assert_eq!(o.blksize(), 1 << 20);
     assert!(o.threads >= 2);
     // disk.toml kext features go last (only those the loaded kext supports: kext_feature_options).
@@ -796,4 +798,109 @@ fn clonefile() {
     assert!(c.clonefile((0, 0), d, ROOT_INO, b"as root", CloneAttr::default()).is_ok(), "root may");
     let (problems, _, _, _) = st.fsck().unwrap();
     assert!(problems.is_empty(), "{problems:?}");
+}
+
+#[test]
+fn clonefile_root_rejected() {
+    use kraken_core::store::CloneAttr;
+    let t = setup("clone-root");
+    let c = t.c();
+    let (sub, _) = c.mkdir(ROOT_INO, b"sub", 0o755).unwrap();
+    assert_eq!(c.clonefile((0, 0), ROOT_INO, ROOT_INO, b"root-copy", CloneAttr::default()).map(|_| ()), Err(libc::EINVAL));
+    assert_eq!(c.clonefile((0, 0), ROOT_INO, sub, b"root-copy", CloneAttr::default()).map(|_| ()), Err(libc::EINVAL));
+    assert!(c.lookup(ROOT_INO, b"root-copy").is_err());
+    assert!(c.lookup(sub, b"root-copy").is_err());
+}
+
+#[test]
+fn prefetch_repeated_reads_do_not_run_away() {
+    let t = setup_with("pf-repeat", PrefetchConfig { block: 4 << 20, ahead: 64 << 20, budget: 128 << 20 });
+    let c = t.c();
+    let (f, data) = sealed_file(&t, b"big", 20 << 20, 77);
+    // Repeated reads of 0..4096 must never ramp up the sequential streak or prefetch ahead.
+    for _ in 0..32 {
+        assert_eq!(&*c.read(f, 0, 4096).unwrap(), &data[..4096]);
+    }
+    assert!(c.prefetch.quiesce(Duration::from_secs(10)));
+    assert_eq!(c.prefetch.used(), 0, "repeated reads must not schedule prefetch");
+    assert_eq!(c.prefetch.blocks_filled.load(Relaxed), 0);
+}
+
+#[test]
+fn create_o_trunc_serializes_with_writes() {
+    let t = setup("trunc-race");
+    let c = t.c();
+    let f = put(c, ROOT_INO, b"target", &vec![b'x'; 256 << 10]);
+    let (ino, i, _fh) = c.create(ROOT_INO, b"target", 0o644, libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC).unwrap();
+    assert_eq!(ino, f);
+    assert_eq!(i.size, 0);
+    assert!(read_all(c, f, 4096).is_empty());
+    c.release(f, libc::O_RDWR);
+}
+
+#[test]
+fn setxattr_rejects_oversized_position() {
+    let t = setup("xattr-bound");
+    let c = t.c();
+    let f = put(c, ROOT_INO, b"f", b"data");
+    let rf = RESOURCE_FORK.as_bytes();
+    assert_eq!(c.setxattr(f, rf, b"boom", 0, XATTR_MAX_SIZE as u32), Err(libc::EFBIG));
+    assert_eq!(c.setxattr(f, rf, b"boom", 0, u32::MAX), Err(libc::EFBIG));
+    assert_eq!(c.getxattr(f, rf, 0, 0), Err(libc::ENOATTR));
+}
+
+#[test]
+fn activity_arm_and_touch_wakes_waiter() {
+    let act = Arc::new(Activity::new());
+    let t0 = std::time::Instant::now();
+    for _ in 0..50 {
+        let a = act.clone();
+        let ready = Arc::new(std::sync::Barrier::new(2));
+        let r2 = ready.clone();
+        let handle = std::thread::spawn(move || {
+            a.arm();
+            r2.wait();
+            std::thread::park_timeout(Duration::from_secs(2));
+            a.used_within(Duration::from_secs(5))
+        });
+        ready.wait();
+        act.touch();
+        assert!(handle.join().unwrap(), "waiter must observe touch and wake promptly");
+    }
+    assert!(t0.elapsed() < Duration::from_secs(2), "lost Activity wakeup: {:?}", t0.elapsed());
+}
+
+#[test]
+fn pool_rejects_spawns_after_drain() {
+    let pool = Pool::new(2);
+    let ran = Arc::new(AtomicU64::new(0));
+    let r1 = ran.clone();
+    pool.spawn(move || {
+        r1.fetch_add(1, Relaxed);
+    });
+    assert!(pool.drain(Duration::from_secs(5)));
+    assert_eq!(ran.load(Relaxed), 1);
+    let r2 = ran.clone();
+    pool.spawn(move || {
+        r2.fetch_add(1, Relaxed);
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(ran.load(Relaxed), 1, "tasks spawned after drain must be ignored");
+}
+
+#[test]
+fn try_write_inline_skips_sealed_files_and_from_time_saturates() {
+    let t = setup("inline-sealed");
+    let c = t.c();
+    let (f, _) = sealed_file(&t, b"sealed.bin", 64 << 10, 7);
+    assert!(c.try_write_inline(f, 0, b"hello").is_none(), "sealed files must offload writes to the worker pool");
+    let (hot_ino, _, _) = c.create(ROOT_INO, b"hot.bin", 0o644, libc::O_RDWR).unwrap();
+    assert_eq!(c.try_write_inline(hot_ino, 0, b"hello"), Some(Ok(5)), "hot files can write inline");
+    c.release(hot_ino, libc::O_RDWR);
+
+    // Extreme SystemTime values must saturate cleanly rather than wrap u128 as i64.
+    let far_future = std::time::UNIX_EPOCH + Duration::from_secs(20_000_000_000);
+    assert_eq!(from_time(far_future), i64::MAX);
+    let far_past = std::time::UNIX_EPOCH - Duration::from_secs(20_000_000_000);
+    assert_eq!(from_time(far_past), i64::MIN);
 }

@@ -4,10 +4,12 @@
 </head><body>
 <h2>Done</h2>
 <ul>
-<li><b>Kraken Disk</b> is open in Finder (folder ~/Kraken Disk). Drag files and apps onto it — about half a minute later they are compressed automatically.</li>
+<li><b>Kraken Disk</b> is open in Finder (folder ~/Kraken Disk). Drag files and apps onto it — they are compressed and deduplicated in real time while you copy.</li>
 <li>Open files and launch apps right from the disk, via an alias or from the Dock.</li>
-<li>The Kraken menu-bar icon shows statistics, the profile (keep <b>Auto</b>) and preferences.</li>
-<li>If macOS asks whether an app may access files on a “network volume”, click Allow.</li>
+<li>The Kraken menu-bar icon shows statistics, Disk Map, <b>Free Up Space…</b>, profile (keep <b>Auto</b>), and Preferences.</li>
+<li>For high-speed apps and projects on local SSD without a kernel extension, use <b>Free Up Space… ▸ Fast Compress (APFS)</b> (instant kernel decompression, zero kext).</li>
+<li>In <b>Preferences…</b> you can also enable <b>Mount at Mac startup (before login)</b> so symlinks into Kraken Disk work immediately at boot.</li>
+<li>In NFS compatibility mode only: if macOS asks whether an app may access files on a “network volume”, click Allow (in KrakenFS kernel mode the volume is local and this prompt does not appear).</li>
 </ul>
 <p class="m">If the disk did not appear, open Kraken in the menu bar — it shows the reason and a retry button. Install log: ~/Library/Logs/Kraken/install.log.</p>
 <p class="m">Uninstall: run <code>/Applications/Kraken.app/Contents/Resources/uninstall.sh</code> in Terminal (files on the disk are kept; with <code>--delete-data</code> they are deleted).</p>

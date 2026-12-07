@@ -35,7 +35,7 @@ fuse_vfsop_mount(mount_t mp, vnode_t devvp, user_addr_t data,
 static errno_t
 fuse_vfsop_unmount(mount_t mp, int mntflags, vfs_context_t context);
 
-static errno_t
+__private_extern__ errno_t
 fuse_vfsop_root(mount_t mp, vnode_t *vpp, vfs_context_t context);
 
 static errno_t

@@ -35,6 +35,8 @@ else
     say "$BUNDLE_ID is not loaded"
 fi
 
+/bin/launchctl bootout system/com.kraken.krakenfs.load 2>/dev/null || true
+
 if [ -e "$PLIST" ]; then
     say "removing $PLIST"
     /bin/rm -f "$PLIST"

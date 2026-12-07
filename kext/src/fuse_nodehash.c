@@ -1045,6 +1045,12 @@ HNodeLookupRealQuickIfExists(fuse_device_t dev,
     while (thisNode != NULL) {
         assert(thisNode->magic == gMagic);
         if ((thisNode->dev == dev) && (thisNode->ino == ino)) {
+            struct fuse_vnode_data *fvdat =
+                (struct fuse_vnode_data *)FSNodeGenericFromHNode(thisNode);
+            if (fvdat != NULL && (fvdat->flag & FN_REVOKED)) {
+                thisNode = LIST_NEXT(thisNode, hashLink);
+                continue;
+            }
             break;
         }
         thisNode = LIST_NEXT(thisNode, hashLink);
@@ -1084,8 +1090,24 @@ HNodeLookupRealQuickIfExists(fuse_device_t dev,
 #endif
             needsUnlock = false;
             if (err == 0) {
-                assert(resultVN == NULL);
-                resultVN = candidateVN;
+                struct fuse_vnode_data *fvdat = VTOFUD(candidateVN);
+                if (fvdat != NULL && (fvdat->flag & FN_REVOKED)) {
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+                    if (biglock_locked) {
+                        fuse_biglock_unlock(mntdata->biglock);
+                    }
+#endif
+                    vnode_put(candidateVN);
+#if M_OSXFUSE_ENABLE_BIG_LOCK
+                    if (biglock_locked) {
+                        fuse_biglock_lock(mntdata->biglock);
+                    }
+#endif
+                    err = ENOENT;
+                } else {
+                    assert(resultVN == NULL);
+                    resultVN = candidateVN;
+                }
             } else {
                 err = EAGAIN;
             }

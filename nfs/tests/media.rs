@@ -115,7 +115,7 @@ fn jpeg_xl_option_converts_and_restores_existing_files() {
     let mut e = Env { root: root.clone(), child: None };
     let store = root.join("store");
     let cfg_path = root.join("disk.toml");
-    DiskConfig { store: store.to_string_lossy().into_owned(), mountpoint: root.join("mnt").to_string_lossy().into_owned(), name: "T".into(), port: PORT, profile: "balanced".into(), jpeg_xl: false, frontend: "auto".into(), kext_features: vec![] }
+    DiskConfig { store: store.to_string_lossy().into_owned(), mountpoint: root.join("mnt").to_string_lossy().into_owned(), name: "T".into(), port: PORT, profile: "balanced".into(), jpeg_xl: false, fast_unpack: None, frontend: "auto".into(), kext_features: vec![] }
         .save(&cfg_path)
         .unwrap();
     let paths = DiskPaths::new(&cfg_path).unwrap();

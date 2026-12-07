@@ -13,7 +13,10 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 HERE="$ROOT/installer"
 OUT="$ROOT/dist"
-WORK="$OUT/work"
+# Stage on local APFS temp storage rather than under $OUT: when the repo itself lives on a
+# KrakenFS/FUSE volume, pkgbuild's .TemporaryItems BOM creation fails on that volume.
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/kraken-pkg-work.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
 BUILD=1
 for a in "$@"; do
     case "$a" in
@@ -29,18 +32,25 @@ if [ $BUILD = 1 ]; then
     echo "== building kraken and kraken-nfs (release)"
     (cd "$ROOT/core" && cargo build --release)
     (cd "$ROOT/nfs" && cargo build --release)
-fi
-if [ $BUILD = 1 ]; then
     echo "== building the KrakenFS kernel extension"
     "$ROOT/kext/build.sh" >/dev/null
+    echo "== building Kraken.app"
+    "$ROOT/app/build.sh" --bundle-cli
+else
+    for f in "$ROOT/core/target/release/kraken" "$ROOT/nfs/target/release/kraken-nfs" \
+             "$ROOT/kext/build/KrakenFS.kext/Contents/MacOS/KrakenFS" "$ROOT/kext/build/mount_krakenfs" \
+             "$ROOT/app/Kraken.app/Contents/MacOS/Kraken"; do
+        [ -e "$f" ] || { echo "missing prebuilt artifact (--no-build): $f" >&2; exit 1; }
+    done
 fi
-echo "== building Kraken.app"
-"$ROOT/app/build.sh" --bundle-cli
 
 echo "== staging"
 rm -rf "$WORK"
 mkdir -p "$WORK/root" "$WORK/scripts"
 ditto "$ROOT/app/Kraken.app" "$WORK/root/Kraken.app"
+if [ $BUILD = 0 ]; then
+    cp "$ROOT/core/target/release/kraken" "$ROOT/nfs/target/release/kraken-nfs" "$WORK/root/Kraken.app/Contents/Resources/"
+fi
 install -m 755 "$HERE/uninstall.sh" "$WORK/root/Kraken.app/Contents/Resources/uninstall.sh"
 # KrakenFS (kernel mode): the kext, its setuid mount helper and install/uninstall scripts, in the
 # layout kext/install.sh expects; postinstall runs it when the Mac allows ad-hoc kexts.
@@ -61,7 +71,7 @@ done
 # copy with the same bundle id (e.g. the development build in app/) instead.
 pkgbuild --analyze --root "$WORK/root" "$WORK/component.plist" >/dev/null
 plutil -replace 0.BundleIsRelocatable -bool NO "$WORK/component.plist"
-plutil -replace 0.BundleIsVersionChecked -bool NO "$WORK/component.plist"
+plutil -replace 0.BundleIsVersionChecked -bool YES "$WORK/component.plist"
 plutil -replace 0.BundleOverwriteAction -string upgrade "$WORK/component.plist"
 
 echo "== pkgbuild $PKG_VERSION"
@@ -81,23 +91,27 @@ grep -v -e '^write: Permission denied$' -e '^pkgbuild: ' "$WORK/pkgbuild.log" >&
 
 sed "s/__VERSION__/$PKG_VERSION/" "$HERE/distribution.xml" > "$WORK/distribution.xml"
 PKG="$OUT/Kraken-$VERSION.pkg"
+PKG_TMP="$WORK/Kraken-$VERSION.pkg"
 echo "== productbuild"
 productbuild --distribution "$WORK/distribution.xml" \
     --resources "$HERE/resources" \
     --package-path "$WORK" \
-    "$PKG" >/dev/null
+    "$PKG_TMP" >/dev/null
 
 # The app as Installer will lay it down must still carry a valid signature.
 rm -rf "$WORK/expanded"
-pkgutil --expand-full "$PKG" "$WORK/expanded" >/dev/null
+pkgutil --expand-full "$PKG_TMP" "$WORK/expanded" >/dev/null
 codesign --verify --strict --deep "$WORK/expanded/Kraken-component.pkg/Payload/Kraken.app"
 rm -rf "$WORK/expanded"
+
+mkdir -p "$OUT"
+cp "$PKG_TMP" "$PKG"
 
 # Staging copies must not stay registered with LaunchServices: each would offer the app's Finder
 # service ("Kraken: Create Link") a second time. Same for the dev build in app/.
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 for a in "$WORK/root/Kraken.app" "$ROOT/app/Kraken.app"; do "$LSREGISTER" -u "$a" >/dev/null 2>&1 || true; done
-rm -rf "$WORK"
+rm -rf "$WORK" "$OUT/work"
 
 echo "built $PKG ($(du -h "$PKG" | cut -f1 | tr -d ' '), version $PKG_VERSION)"
 echo "install: open \"$PKG\""

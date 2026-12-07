@@ -89,6 +89,9 @@
 		vnode_t vp = (vnode); \
 		struct fuse_data *data __unused = \
 			fuse_get_mpdata(vnode_mount(vp)); \
+		if (data == NULL) { \
+			return ENXIO; \
+		} \
 		fuse_biglock_lock(data->biglock); \
 		res = vnop(args); \
 		fuse_biglock_unlock(data->biglock); \
@@ -105,8 +108,35 @@
 		vnode_t vp = (vnode); \
 		struct fuse_data *data __unused = \
 			fuse_get_mpdata(vnode_mount(vp)); \
+		if (data == NULL) { \
+			return ENXIO; \
+		} \
 		struct fuse_vnode_data *node = VTOFUD(vp); \
 		fuse_nodelock_lock(node, FUSEFS_EXCLUSIVE_LOCK); \
+		fuse_biglock_lock(data->biglock); \
+		res = vnop(args); \
+		fuse_biglock_unlock(data->biglock); \
+		fuse_nodelock_unlock(node); \
+		return res; \
+	} while(0)
+
+/**
+ * KrakenFS (build 12): wrapper that surrounds a read-only vnop call with
+ * biglock locking and shared single-node locking. Concurrent readers on the
+ * same vnode proceed in parallel while waiting on daemon IPC or uiomove(),
+ * while writers taking FUSEFS_EXCLUSIVE_LOCK keep full mutual exclusion.
+ */
+#define nodelocked_shared_vnop(vnode, vnop, args) \
+	do { \
+		int res; \
+		vnode_t vp = (vnode); \
+		struct fuse_data *data __unused = \
+			fuse_get_mpdata(vnode_mount(vp)); \
+		if (data == NULL) { \
+			return ENXIO; \
+		} \
+		struct fuse_vnode_data *node = VTOFUD(vp); \
+		fuse_nodelock_lock(node, FUSEFS_SHARED_LOCK); \
 		fuse_biglock_lock(data->biglock); \
 		res = vnop(args); \
 		fuse_biglock_unlock(data->biglock); \
@@ -122,8 +152,14 @@
 	do { \
 		int res; \
 		vnode_t vp1 = (vnode1), vp2 = (vnode2); \
-		struct fuse_data *data __unused = \
-			fuse_get_mpdata(vnode_mount(vp1)); \
+		mount_t mp = vnode_mount(vp1); \
+		if (vp2 && vnode_mount(vp2) != mp) { \
+			return EXDEV; \
+		} \
+		struct fuse_data *data __unused = fuse_get_mpdata(mp); \
+		if (data == NULL) { \
+			return ENXIO; \
+		} \
 		struct fuse_vnode_data *node1 = vp1 ? VTOFUD(vp1) : NULL; \
 		struct fuse_vnode_data *node2 = vp2 ? VTOFUD(vp2) : NULL; \
 		fuse_nodelock_lock_pair(node1, node2, FUSEFS_EXCLUSIVE_LOCK); \
@@ -143,7 +179,16 @@
 		int res; \
 		vnode_t vp1 = (vnode1), vp2 = (vnode2), vp3 = (vnode3), \
 			vp4 = (vnode4); \
-		struct fuse_data *data __unused = fuse_get_mpdata(vnode_mount(vp1)); \
+		mount_t mp = vnode_mount(vp1); \
+		if ((vp2 && vnode_mount(vp2) != mp) || \
+		    (vp3 && vnode_mount(vp3) != mp) || \
+		    (vp4 && vnode_mount(vp4) != mp)) { \
+			return EXDEV; \
+		} \
+		struct fuse_data *data __unused = fuse_get_mpdata(mp); \
+		if (data == NULL) { \
+			return ENXIO; \
+		} \
 		struct fuse_vnode_data *node1 = vp1 ? VTOFUD(vp1) : NULL; \
 		struct fuse_vnode_data *node2 = vp2 ? VTOFUD(vp2) : NULL; \
 		struct fuse_vnode_data *node3 = vp3 ? VTOFUD(vp3) : NULL; \

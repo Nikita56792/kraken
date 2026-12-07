@@ -94,11 +94,14 @@ enum DiskCmd {
     Status {
         #[arg(long)] json: bool,
         #[arg(long, default_value = kraken_core::disk::DEFAULT_LABEL)] label: String,
+        /// Target macOS user (when running as root / for a boot LaunchDaemon)
+        #[arg(long)] user: Option<String>,
     },
     /// Change the resource profile: auto | max | balanced | eco (applied live where possible)
     SetProfile {
         profile: String,
         #[arg(long, default_value = kraken_core::disk::DEFAULT_LABEL)] label: String,
+        #[arg(long)] user: Option<String>,
     },
     /// Choose the front-end: auto (kext when loaded, else NFS) | kext | nfs. A running disk served
     /// by the other one is remounted at the same place (refused while files on it are open)
@@ -107,25 +110,34 @@ enum DiskCmd {
         /// Remount even while programs have files on the volume open
         #[arg(long)] force: bool,
         #[arg(long, default_value = kraken_core::disk::DEFAULT_LABEL)] label: String,
+        #[arg(long)] user: Option<String>,
         #[arg(long, default_value_t = 120)] wait: u64,
     },
-    /// Set an option: `jpeg-xl on|off` (store JPEGs as JPEG XL, lossless; applied live, existing
-    /// files converted / restored in the background)
+    /// Set an option: `jpeg-xl on|off`, `fast-unpack on|off|auto`, or `kext-<feature> on|off`
     SetOption {
         name: String,
         value: String,
+        #[arg(long, default_value = kraken_core::disk::DEFAULT_LABEL)] label: String,
+        #[arg(long)] user: Option<String>,
     },
     /// What storing photos as JPEG XL would free (option off: a sample of the photos is encoded
     /// for real) or cost (option on: exact)
     EstimateJpegXl {
         #[arg(long)] json: bool,
+        #[arg(long, default_value = kraken_core::disk::DEFAULT_LABEL)] label: String,
+        #[arg(long)] user: Option<String>,
     },
     /// Rename the disk (the name Finder shows); its path stays, so links into it keep working.
     /// Renaming it in Finder does the same
-    Rename { name: String },
+    Rename {
+        name: String,
+        #[arg(long, default_value = kraken_core::disk::DEFAULT_LABEL)] label: String,
+        #[arg(long)] user: Option<String>,
+    },
     /// Unmount and stop; stays stopped (also across logins) until `start`
     Stop {
         #[arg(long, default_value = kraken_core::disk::DEFAULT_LABEL)] label: String,
+        #[arg(long)] user: Option<String>,
         /// Refuse (exit 1, nothing stopped) while programs use files on the disk (the installer,
         /// before it replaces the kext)
         #[arg(long)] if_idle: bool,
@@ -133,6 +145,7 @@ enum DiskCmd {
     /// Start and mount again
     Start {
         #[arg(long, default_value = kraken_core::disk::DEFAULT_LABEL)] label: String,
+        #[arg(long)] user: Option<String>,
         #[arg(long, default_value_t = 120)] wait: u64,
     },
     /// Update an installed disk to this build's binaries: the running supervisor hands the mounted
@@ -141,6 +154,7 @@ enum DiskCmd {
     /// on it are open unless --force)
     Upgrade {
         #[arg(long, default_value = kraken_core::disk::DEFAULT_LABEL)] label: String,
+        #[arg(long)] user: Option<String>,
         #[arg(long, default_value_t = 120)] wait: u64,
         #[arg(long)] force: bool,
     },
@@ -153,12 +167,105 @@ enum DiskCmd {
         #[arg(long, default_value_t = 1)] depth: u32,
         /// Largest entries per folder (the rest summed)
         #[arg(long, default_value_t = 30)] limit: usize,
+        /// Sort entries by logical size or on-SSD stored bytes: logical | stored
+        #[arg(long, value_name = "KEY")] sort: Option<String>,
+        /// Force the running server to rebuild the space map
+        #[arg(long)] refresh: bool,
+        /// Emit live progress lines ("progress: <pct> <stage>") on stderr while building the map
+        #[arg(long)] progress: bool,
         #[arg(long)] json: bool,
         #[arg(long, default_value = kraken_core::disk::DEFAULT_LABEL)] label: String,
+        #[arg(long)] user: Option<String>,
+    },
+    /// Find (and with --apply, delete) obsolete format-upgrade and snapshot backup files in the store
+    CleanBackups {
+        /// Delete the obsolete backup files (dry run by default)
+        #[arg(long)] apply: bool,
+        #[arg(long, default_value = kraken_core::disk::DEFAULT_LABEL)] label: String,
+        #[arg(long)] user: Option<String>,
+    },
+    /// Offline compaction of kraken.redb (reclaims free DB pages; disk must be stopped)
+    CompactDb {
+        #[arg(long, default_value = kraken_core::disk::DEFAULT_LABEL)] label: String,
+        #[arg(long)] user: Option<String>,
+    },
+    /// Boot-time LaunchDaemon (/Library/LaunchDaemons): mounts the disk before user login
+    BootDaemon {
+        #[command(subcommand)]
+        cmd: BootDaemonCmd,
     },
     /// Remove the LaunchAgent and its binary copies; the store, config and logs stay
     Uninstall {
         #[arg(long, default_value = kraken_core::disk::DEFAULT_LABEL)] label: String,
+        #[arg(long)] user: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum BootDaemonCmd {
+    /// Print the /Library/LaunchDaemons plist to stdout without installing it
+    Render {
+        /// macOS username the daemon runs as (default: invoking user)
+        #[arg(long)] user: Option<String>,
+        /// macOS group name (default: user's primary group)
+        #[arg(long)] group: Option<String>,
+    },
+    /// Show whether the boot LaunchDaemon is installed and loaded
+    Status {
+        /// macOS username (default: invoking user)
+        #[arg(long)] user: Option<String>,
+        #[arg(long, default_value = kraken_core::disk::DEFAULT_LABEL)] label: String,
+    },
+    /// Install /Library/LaunchDaemons/com.kraken.disk.<user>.plist (requires sudo; disables
+    /// the per-user LaunchAgent so both never run at once)
+    Install {
+        /// macOS username the daemon runs as (default: invoking user)
+        #[arg(long)] user: Option<String>,
+        /// macOS group name (default: user's primary group)
+        #[arg(long)] group: Option<String>,
+        #[arg(long, default_value = kraken_core::disk::DEFAULT_LABEL)] label: String,
+        /// Seconds to wait for the mount
+        #[arg(long, default_value_t = 120)] wait: u64,
+        /// Restart even while programs have files on a live kext volume open
+        #[arg(long)] force: bool,
+    },
+    /// Unload and remove /Library/LaunchDaemons/com.kraken.disk.<user>.plist (requires sudo)
+    Uninstall {
+        /// macOS username (default: invoking user)
+        #[arg(long)] user: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum FastCmd {
+    /// Compress apps/folders in-place on local APFS via kernel decmpfs (instant transparent read,
+    /// zero kext required; applies by default unless --dry-run)
+    Compress {
+        #[arg(required = true)] paths: Vec<PathBuf>,
+        /// decmpfs codec: lzfse (default, safest) | lzbitmap | auto
+        #[arg(long, default_value = "lzfse")] codec: String,
+        /// Skip APFS clone deduplication
+        #[arg(long)] no_dedup: bool,
+        /// Apply in place (default; accepted for compatibility)
+        #[arg(long)] apply: bool,
+        /// Preview savings without modifying any files
+        #[arg(long)] dry_run: bool,
+        /// Emit live newline-delimited JSON progress and final summary
+        #[arg(long)] json: bool,
+    },
+    /// Immediately unpack APFS-compressed files back to raw uncompressed APFS
+    Decompress {
+        #[arg(required = true)] paths: Vec<PathBuf>,
+        /// Preview what would be unpacked without modifying any files
+        #[arg(long)] dry_run: bool,
+        /// Emit live newline-delimited JSON progress and final summary
+        #[arg(long)] json: bool,
+    },
+    /// Report compressed vs uncompressed files, logical vs on-SSD bytes, and ratio on local APFS
+    Status {
+        #[arg(required = true)] paths: Vec<PathBuf>,
+        /// Output JSON
+        #[arg(long)] json: bool,
     },
 }
 
@@ -229,6 +336,8 @@ enum Cmd {
         /// Test hook: print stage markers and pause this long at each stage
         #[arg(long, hide = true, default_value_t = 0)] stage_pause_ms: u64,
     },
+    /// Offline redb compaction for a stopped store (reclaims free pages in kraken.redb)
+    CompactDb { store: PathBuf },
     /// Deep-recompress records written at a fast level (zstd-1/3, lz4) at a high zstd level,
     /// keeping the content transforms; crash-safe, resumable (persistent cursor), bounded per call
     Recompress {
@@ -268,7 +377,7 @@ enum Cmd {
     ApfsOptimize {
         dir: PathBuf,
         #[arg(long)] apply: bool,
-        /// decmpfs codec: auto (LZBITMAP for files >= 1 MiB, LZFSE below) | lzfse | lzbitmap
+        /// decmpfs codec: auto (LZFSE) | lzfse | lzbitmap
         #[arg(long, default_value = "auto")] dc_codec: String,
         #[arg(long)] no_dedup: bool,
         #[arg(long)] no_compress: bool,
@@ -332,6 +441,11 @@ enum Cmd {
         /// One JSON object: {"links": [{target, link}], "errors": [{path, error}]}
         #[arg(long)] json: bool,
     },
+    /// High-speed in-place APFS compression via kernel decmpfs (compress, decompress, status)
+    Fast {
+        #[command(subcommand)]
+        cmd: FastCmd,
+    },
     /// Kraken Disk: a self-maintaining volume (setup, status, profile, start/stop)
     Disk {
         #[command(subcommand)]
@@ -339,10 +453,12 @@ enum Cmd {
     },
 }
 
-fn settings(cli: &Cli) -> Result<Settings> {
+fn settings(cli: &Cli, parse_store_codec: bool) -> Result<Settings> {
     let mut s = Profile::parse(cli.profile.as_deref().unwrap_or("balanced"))?.settings();
-    if let Some(c) = &cli.codec {
-        s.codec = Codec::parse(c)?;
+    if parse_store_codec {
+        if let Some(c) = &cli.codec {
+            s.codec = Codec::parse(c)?;
+        }
     }
     if let Some(mb) = cli.cache_mb {
         s.cache_bytes = mb << 20;
@@ -498,7 +614,7 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<()> {
             println!("  config:   {}", paths.config.display());
             println!("  interval: every {} (StartInterval {}s)", service::human_duration(info.interval.as_secs()), info.interval.as_secs());
             println!("  log:      {}", info.log.display());
-            println!("  loaded:   launchctl print gui/{}/{label}", unsafe { libc::getuid() });
+            println!("  loaded:   launchctl print {}/{label}", service::gui_domain());
         }
         ServiceCmd::Uninstall { label } => {
             let paths = ServicePaths::new(&config_path, None)?;
@@ -517,12 +633,69 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<()> {
     Ok(())
 }
 
+fn resolve_disk_paths(cli: &Cli, label: &str, user: Option<&str>) -> Result<kraken_core::disk::DiskPaths> {
+    use kraken_core::disk::{self, DiskPaths};
+    let rec = disk::resolve_target_user(user, label, cli.config.as_deref())?;
+    let use_target_home = user.is_some()
+        || (unsafe { libc::geteuid() } == 0 && rec.uid != 0)
+        || (label.starts_with(&format!("{}.", disk::DEFAULT_LABEL)) && rec.uid != 0);
+    let home = if use_target_home { rec.home } else { kraken_core::service::home_dir()? };
+    let config_path = match &cli.config {
+        Some(p) => p.clone(),
+        None => DiskPaths::default_config_for_home(&home),
+    };
+    let target_user = (user.is_some() || (use_target_home && rec.uid != 0)).then_some(rec.name);
+    Ok(DiskPaths::new_for_home(&config_path, &home)?.with_target_user(target_user))
+}
+
 fn disk_cmd(cli: &Cli, cmd: &DiskCmd) -> Result<()> {
     use kraken_core::disk::{self, DiskPaths, DiskProfile};
-    let config_path = match &cli.config { Some(p) => p.clone(), None => DiskPaths::default_config()? };
-    let paths = DiskPaths::new(&config_path)?;
+    if let DiskCmd::BootDaemon { cmd } = cmd {
+        let boot_paths = |home: &Path, uname: &str| -> Result<DiskPaths> {
+            let paths = match &cli.config {
+                Some(p) => DiskPaths::new_for_home(p, home)?,
+                None => DiskPaths::new_for_home(&DiskPaths::default_config_for_home(home), home)?,
+            };
+            Ok(paths.with_target_user(Some(uname.to_string())))
+        };
+        match cmd {
+            BootDaemonCmd::Render { user, group } => {
+                let rec = disk::resolve_target_user(user.as_deref(), disk::DEFAULT_LABEL, cli.config.as_deref())?;
+                anyhow::ensure!(rec.uid != 0, "refusing to run boot LaunchDaemon as root (pass --user <username>)");
+                let g = group.as_deref().unwrap_or(&rec.group);
+                disk::validate_group(g)?;
+                let paths = boot_paths(&rec.home, &rec.name)?;
+                let label = disk::boot_daemon_label(&rec.name)?;
+                let program = paths.agent_bin_dir(&label).join("kraken");
+                let config = std::fs::canonicalize(&paths.config).unwrap_or_else(|_| paths.config.clone());
+                print!("{}", disk::render_boot_daemon_plist(&label, &rec.name, g, &rec.home, &program, &config, &paths.log));
+            }
+            BootDaemonCmd::Status { user, label } => {
+                let rec = disk::resolve_target_user(user.as_deref(), disk::DEFAULT_LABEL, cli.config.as_deref())?;
+                anyhow::ensure!(rec.uid != 0, "refusing to manage boot LaunchDaemon for root (pass --user <username>)");
+                let paths = boot_paths(&rec.home, &rec.name)?;
+                print!("{}", disk::boot_daemon_status(&paths, &rec.name, label)?);
+            }
+            BootDaemonCmd::Install { user, group, label, wait, force } => {
+                let rec = disk::resolve_target_user(user.as_deref(), disk::DEFAULT_LABEL, cli.config.as_deref())?;
+                anyhow::ensure!(rec.uid != 0, "refusing to run boot LaunchDaemon as root (pass --user <username>)");
+                let g = group.as_deref().unwrap_or(&rec.group);
+                disk::validate_group(g)?;
+                let paths = boot_paths(&rec.home, &rec.name)?;
+                println!("{}", disk::boot_daemon_install(&paths, &rec.name, g, label, &std::env::current_exe()?, std::time::Duration::from_secs(*wait), *force)?);
+            }
+            BootDaemonCmd::Uninstall { user } => {
+                let rec = disk::resolve_target_user(user.as_deref(), disk::DEFAULT_LABEL, cli.config.as_deref())?;
+                anyhow::ensure!(rec.uid != 0, "refusing to manage boot LaunchDaemon for root (pass --user <username>)");
+                let paths = boot_paths(&rec.home, &rec.name)?;
+                println!("{}", disk::boot_daemon_uninstall(&paths, &rec.name)?);
+            }
+        }
+        return Ok(());
+    }
     match cmd {
         DiskCmd::Setup { store, mountpoint, name, port, label, wait } => {
+            let paths = resolve_disk_paths(cli, label, None)?;
             let opts = disk::SetupOptions { store: store.clone(), mountpoint: mountpoint.clone(), name: name.clone(), profile: cli.profile.clone(), port: *port };
             let progress = |stage: &str| println!("progress: {stage}");
             let r = disk::setup(&paths, label, &opts, &std::env::current_exe()?, std::time::Duration::from_secs(*wait), &progress)?;
@@ -537,8 +710,12 @@ fn disk_cmd(cli: &Cli, cmd: &DiskCmd) -> Result<()> {
             println!("mounted at:");
             println!("{}", r.config.mountpoint);
         }
-        DiskCmd::Serve => disk::serve(&paths)?,
-        DiskCmd::Status { json, label } => {
+        DiskCmd::Serve => {
+            let paths = resolve_disk_paths(cli, disk::DEFAULT_LABEL, None)?;
+            disk::serve(&paths)?;
+        }
+        DiskCmd::Status { json, label, user } => {
+            let paths = resolve_disk_paths(cli, label, user.as_deref())?;
             let st = disk::status(&paths, label)?;
             if *json {
                 println!("{}", serde_json::to_string_pretty(&st)?);
@@ -546,10 +723,20 @@ fn disk_cmd(cli: &Cli, cmd: &DiskCmd) -> Result<()> {
                 disk::print_status(&st);
             }
         }
-        DiskCmd::SetProfile { profile, label: _ } => println!("{}", disk::set_profile(&paths, DiskProfile::parse(profile)?)?),
-        DiskCmd::SetOption { name, value } => println!("{}", disk::set_option(&paths, name, value)?),
-        DiskCmd::Rename { name } => println!("{}", disk::rename(&paths, name)?),
-        DiskCmd::EstimateJpegXl { json } => {
+        DiskCmd::SetProfile { profile, label, user } => {
+            let paths = resolve_disk_paths(cli, label, user.as_deref())?;
+            println!("{}", disk::set_profile(&paths, DiskProfile::parse(profile)?)?);
+        }
+        DiskCmd::SetOption { name, value, label, user } => {
+            let paths = resolve_disk_paths(cli, label, user.as_deref())?;
+            println!("{}", disk::set_option(&paths, name, value)?);
+        }
+        DiskCmd::Rename { name, label, user } => {
+            let paths = resolve_disk_paths(cli, label, user.as_deref())?;
+            println!("{}", disk::rename(&paths, name)?);
+        }
+        DiskCmd::EstimateJpegXl { json, label, user } => {
+            let paths = resolve_disk_paths(cli, label, user.as_deref())?;
             let e = disk::jpeg_xl_estimate(&paths)?;
             if *json {
                 println!("{}", serde_json::to_string(&e)?);
@@ -561,34 +748,486 @@ fn disk_cmd(cli: &Cli, cmd: &DiskCmd) -> Result<()> {
                     e.pending_files, h(e.pending_bytes), h(e.est_saving_bytes), e.sampled_files, e.secs);
             }
         }
-        DiskCmd::Stop { label, if_idle } => {
+        DiskCmd::Stop { label, user, if_idle } => {
+            let paths = resolve_disk_paths(cli, label, user.as_deref())?;
             if *if_idle {
                 disk::ensure_idle(&paths)?;
             }
-            println!("{}", disk::stop(&paths, label)?)
+            println!("{}", disk::stop(&paths, label)?);
         }
-        DiskCmd::Start { label, wait } => {
+        DiskCmd::Start { label, user, wait } => {
+            let paths = resolve_disk_paths(cli, label, user.as_deref())?;
             let progress = |stage: &str| println!("progress: {stage}");
-            println!("{}", disk::start(&paths, label, &std::env::current_exe()?, std::time::Duration::from_secs(*wait), &progress)?)
+            println!("{}", disk::start(&paths, label, &std::env::current_exe()?, std::time::Duration::from_secs(*wait), &progress)?);
         }
-        DiskCmd::Upgrade { label, wait, force } => {
+        DiskCmd::Upgrade { label, user, wait, force } => {
+            let paths = resolve_disk_paths(cli, label, user.as_deref())?;
             let progress = |stage: &str| println!("progress: {stage}");
-            println!("{}", disk::upgrade(&paths, label, &std::env::current_exe()?, std::time::Duration::from_secs(*wait), *force, &progress)?)
+            println!("{}", disk::upgrade(&paths, label, &std::env::current_exe()?, std::time::Duration::from_secs(*wait), *force, &progress)?);
         }
-        DiskCmd::SetFrontend { frontend, force, label, wait } => {
+        DiskCmd::SetFrontend { frontend, force, label, user, wait } => {
+            let paths = resolve_disk_paths(cli, label, user.as_deref())?;
             let progress = |stage: &str| println!("progress: {stage}");
             let fe = disk::Frontend::parse(frontend)?;
-            println!("{}", disk::set_frontend(&paths, label, fe, &std::env::current_exe()?, std::time::Duration::from_secs(*wait), *force, &progress)?)
+            println!("{}", disk::set_frontend(&paths, label, fe, &std::env::current_exe()?, std::time::Duration::from_secs(*wait), *force, &progress)?);
         }
-        DiskCmd::Usage { path, depth, limit, json, label: _ } => {
-            let v = disk::usage(&paths, path, *depth, *limit)?;
+        DiskCmd::Usage { path, depth, limit, sort, refresh, progress, json, label, user } => {
+            let paths = resolve_disk_paths(cli, label, user.as_deref())?;
+            if let Some(s) = sort {
+                anyhow::ensure!(matches!(s.as_str(), "logical" | "stored"), "unknown --sort {s:?} (logical | stored)");
+            }
+            let emit = |stage: &str, pct: u8| {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "progress: {pct} {stage}");
+                let _ = std::io::stderr().flush();
+            };
+            let v = disk::usage_with_progress(&paths, path, *depth, *limit, sort.as_deref(), *refresh, if *progress { Some(&emit) } else { None })?;
             if *json {
                 println!("{}", serde_json::to_string(&v)?);
             } else {
                 disk::print_usage(&v);
             }
         }
-        DiskCmd::Uninstall { label } => println!("{}", disk::uninstall(&paths, label)?),
+        DiskCmd::CleanBackups { apply, label, user } => {
+            let paths = resolve_disk_paths(cli, label, user.as_deref())?;
+            let cfg = paths.load_config().context("not set up (run `kraken disk setup`)")?;
+            let store = paths.store_path(&cfg)?;
+            let r = disk::clean_backups(&store, *apply)?;
+            if r.files.is_empty() {
+                println!("no obsolete backup files found in {}", store.display());
+            } else {
+                for (p, sz) in &r.files {
+                    println!("  {:>8.3} GB  {}", gb(*sz), p.display());
+                }
+                if r.applied {
+                    println!("removed {} backup file(s), freed {:.3} GB", r.removed, gb(r.total_bytes));
+                } else {
+                    println!("{} obsolete backup file(s), {:.3} GB reclaimable (pass --apply to delete)", r.files.len(), gb(r.total_bytes));
+                }
+            }
+        }
+        DiskCmd::CompactDb { label, user } => {
+            let paths = resolve_disk_paths(cli, label, user.as_deref())?;
+            let t0 = Instant::now();
+            let r = disk::disk_compact_db(&paths)?;
+            let freed = r.bytes_before.saturating_sub(r.bytes_after);
+            println!(
+                "compacted kraken.redb: {:.3} GB -> {:.3} GB (freed {:.3} GB, changed={}, {:.1}s)",
+                gb(r.bytes_before), gb(r.bytes_after), gb(freed), r.compacted, t0.elapsed().as_secs_f64()
+            );
+        }
+        DiskCmd::BootDaemon { .. } => unreachable!(),
+        DiskCmd::Uninstall { label, user } => {
+            let paths = resolve_disk_paths(cli, label, user.as_deref())?;
+            println!("{}", disk::uninstall(&paths, label)?);
+        }
+    }
+    Ok(())
+}
+
+fn fast_cmd(cli: &Cli, cmd: &FastCmd) -> Result<()> {
+    use kraken_core::apfs::{self, DcCodec, DecompressOptions, Hooks, Options};
+    use kraken_core::service;
+    use std::sync::{Arc, Mutex};
+    // Do not parse `cli.codec` as a store Codec (`raw|lz4|zstd-N`): `fast compress --codec`
+    // uses APFS decmpfs codecs (`lzfse|lzbitmap|auto`) and shares the `--codec` flag name.
+    let s = settings(cli, false)?;
+    let pool = s.thread_pool()?;
+    service::STOP.store(false, Relaxed);
+    service::install_signal_handlers();
+    let gate = || service::STOP.load(Relaxed);
+    match cmd {
+        FastCmd::Compress { paths, codec, no_dedup, apply, dry_run, json } => {
+            anyhow::ensure!(!(*apply && *dry_run), "cannot pass both --apply and --dry-run");
+            let do_apply = !*dry_run;
+            let dc_codec = DcCodec::parse(codec)?;
+            let exclude: Vec<String> = service::BUILTIN_EXCLUDES.iter().map(|s| s.to_string()).collect();
+            let opt = Options {
+                codec: dc_codec,
+                apply: do_apply,
+                dedup: !*no_dedup,
+                compress: true,
+                min_gain: 0.10,
+                min_age: std::time::Duration::ZERO,
+                exclude,
+                skip_open: true,
+            };
+            let t0 = Instant::now();
+            let out = Arc::new(Mutex::new(std::io::stdout()));
+            let last_emit: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(Instant::now().checked_sub(std::time::Duration::from_secs(1))));
+            let path_count = paths.len();
+            let mut done_offset = 0u64;
+            let mut total_offset = 0u64;
+            let mut total_files = 0u64;
+            let mut total_bytes = 0u64;
+            let mut total_alloc_before = 0u64;
+            let mut total_compressed = 0u64;
+            let mut total_dups = 0u64;
+            let mut total_skipped = 0u64;
+            let mut total_saved = 0u64;
+            let mut all_errors: Vec<String> = vec![];
+            let mut fatal_errors: Vec<String> = vec![];
+            let mut results: Vec<serde_json::Value> = Vec::with_capacity(paths.len());
+            let mut stopped = false;
+            for (path_index, p) in paths.iter().enumerate() {
+                if gate() {
+                    stopped = true;
+                    break;
+                }
+                let saved_offset = total_saved;
+                let cur_done_offset = done_offset;
+                let cur_total_offset = total_offset;
+                let path_done = Arc::new(AtomicU64::new(0));
+                let path_total = Arc::new(AtomicU64::new(0));
+                let cb: Option<apfs::ProgressCallback> = if *json {
+                    let out = out.clone();
+                    let last = last_emit.clone();
+                    let path_done = path_done.clone();
+                    let path_total = path_total.clone();
+                    Some(Arc::new(move |prog: &apfs::Progress| {
+                        let p_done = path_done.fetch_max(prog.done_files, Relaxed).max(prog.done_files);
+                        let p_total = path_total.fetch_max(prog.total_files, Relaxed).max(prog.total_files);
+                        let mut l = last.lock().unwrap();
+                        let due = l.is_none_or(|prev| prev.elapsed().as_millis() >= 200);
+                        if due || p_done >= p_total {
+                            *l = Some(Instant::now());
+                            let mut w = out.lock().unwrap();
+                            let _ = writeln!(
+                                w,
+                                "{}",
+                                serde_json::json!({
+                                    "event": "progress",
+                                    "stage": prog.stage,
+                                    "path_index": path_index,
+                                    "path_count": path_count,
+                                    "path_done_files": p_done,
+                                    "path_total_files": p_total,
+                                    "done_files": cur_done_offset.saturating_add(p_done),
+                                    "total_files": cur_total_offset.saturating_add(p_total),
+                                    "saved_bytes": saved_offset.saturating_add(prog.saved_bytes),
+                                    "path": prog.path,
+                                })
+                            );
+                            let _ = w.flush();
+                        }
+                    }))
+                } else {
+                    None
+                };
+                let hooks = Hooks { gate: Some(&gate), on_progress: cb, ..Default::default() };
+                match apfs::optimize_with(p, &opt, &pool, &|stage| {
+                    if !*json {
+                        eprintln!("  {}: {stage}...", p.display());
+                    }
+                }, &hooks) {
+                    Ok(r) => {
+                        let p_done = path_done.load(Relaxed);
+                        let p_total = path_total.load(Relaxed).max(p_done);
+                        done_offset = done_offset.saturating_add(p_done);
+                        total_offset = total_offset.saturating_add(p_total);
+                        let saved = r.compress_saved.saturating_add(r.dup_saved);
+                        let r_skipped: u64 = r.skipped.values().copied().sum();
+                        total_files = total_files.saturating_add(r.files);
+                        total_bytes = total_bytes.saturating_add(r.bytes);
+                        total_alloc_before = total_alloc_before.saturating_add(r.alloc_before);
+                        total_compressed = total_compressed.saturating_add(r.compressed_files);
+                        total_dups = total_dups.saturating_add(r.dup_files);
+                        total_skipped = total_skipped.saturating_add(r_skipped);
+                        total_saved = total_saved.saturating_add(saved);
+                        all_errors.extend(r.errors.iter().cloned());
+                        results.push(serde_json::json!({
+                            "path": p.to_string_lossy(),
+                            "files": r.files,
+                            "compressed_files": r.compressed_files,
+                            "dup_files": r.dup_files,
+                            "decompressed_files": 0u64,
+                            "skipped_files": r_skipped,
+                            "saved_bytes": saved,
+                            "errors": r.errors,
+                        }));
+                        if !*json {
+                            let tag = if do_apply { "COMPRESSED" } else { "DRY RUN" };
+                            let alloc_after = r.alloc_before.saturating_sub(saved);
+                            println!(
+                                "{tag} {}: {} files, {:.3} GB -> {:.3} GB ({:.2}x), {} compressed, {} cloned, {:.3} GB saved",
+                                p.display(), r.files, gb(r.alloc_before), gb(alloc_after),
+                                r.alloc_before as f64 / alloc_after.max(1) as f64,
+                                r.compressed_files, r.dup_files, gb(saved)
+                            );
+                            for e in r.errors.iter().take(10) {
+                                println!("  ERROR {e}");
+                            }
+                        }
+                        if r.stopped || gate() {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let err_msg = format!("{}: {e:#}", p.display());
+                        all_errors.push(err_msg.clone());
+                        fatal_errors.push(err_msg.clone());
+                        results.push(serde_json::json!({
+                            "path": p.to_string_lossy(),
+                            "files": 0u64,
+                            "compressed_files": 0u64,
+                            "dup_files": 0u64,
+                            "decompressed_files": 0u64,
+                            "skipped_files": 0u64,
+                            "saved_bytes": 0u64,
+                            "errors": [err_msg],
+                        }));
+                        if !*json {
+                            eprintln!("  ERROR {}", fatal_errors.last().unwrap());
+                        }
+                    }
+                }
+            }
+            let el = t0.elapsed().as_secs_f64();
+            if *json {
+                let mut w = out.lock().unwrap();
+                let _ = writeln!(
+                    w,
+                    "{}",
+                    serde_json::json!({
+                        "event": "done",
+                        "applied": do_apply,
+                        "codec": dc_codec.name(),
+                        "files": total_files,
+                        "logical_bytes": total_bytes,
+                        "alloc_before": total_alloc_before,
+                        "compressed_files": total_compressed,
+                        "dup_files": total_dups,
+                        "decompressed_files": 0u64,
+                        "skipped_files": total_skipped,
+                        "saved_bytes": total_saved,
+                        "stopped": stopped,
+                        "errors": all_errors,
+                        "results": results,
+                        "secs": (el * 10.0).round() / 10.0,
+                    })
+                );
+                let _ = w.flush();
+            } else if paths.len() > 1 {
+                println!(
+                    "total ({:.1}s): {} files, {} compressed, {} cloned, {:.3} GB saved, {} error(s){}",
+                    el, total_files, total_compressed, total_dups, gb(total_saved), all_errors.len(),
+                    if stopped { " (stopped)" } else { "" }
+                );
+            }
+            if stopped {
+                std::process::exit(130);
+            }
+            if !*json && !fatal_errors.is_empty() {
+                bail!("{}", fatal_errors.join("; "));
+            }
+        }
+        FastCmd::Decompress { paths, dry_run, json } => {
+            let do_apply = !*dry_run;
+            let opt = DecompressOptions {
+                apply: do_apply,
+                skip_open: true,
+                min_age: std::time::Duration::ZERO,
+                exclude: vec![],
+                respect_excludes: true,
+            };
+            let t0 = Instant::now();
+            let out = Arc::new(Mutex::new(std::io::stdout()));
+            let last_emit: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(Instant::now().checked_sub(std::time::Duration::from_secs(1))));
+            let path_count = paths.len();
+            let mut done_offset = 0u64;
+            let mut total_offset = 0u64;
+            let mut total_files = 0u64;
+            let mut total_decompressed = 0u64;
+            let mut total_skipped = 0u64;
+            let mut all_errors: Vec<String> = vec![];
+            let mut fatal_errors: Vec<String> = vec![];
+            let mut results: Vec<serde_json::Value> = Vec::with_capacity(paths.len());
+            let mut stopped = false;
+            for (path_index, p) in paths.iter().enumerate() {
+                if gate() {
+                    stopped = true;
+                    break;
+                }
+                let cur_done_offset = done_offset;
+                let cur_total_offset = total_offset;
+                let path_done = Arc::new(AtomicU64::new(0));
+                let path_total = Arc::new(AtomicU64::new(0));
+                let cb: Option<apfs::ProgressCallback> = if *json {
+                    let out = out.clone();
+                    let last = last_emit.clone();
+                    let path_done = path_done.clone();
+                    let path_total = path_total.clone();
+                    Some(Arc::new(move |prog: &apfs::Progress| {
+                        let p_done = path_done.fetch_max(prog.done_files, Relaxed).max(prog.done_files);
+                        let p_total = path_total.fetch_max(prog.total_files, Relaxed).max(prog.total_files);
+                        let mut l = last.lock().unwrap();
+                        let due = l.is_none_or(|prev| prev.elapsed().as_millis() >= 200);
+                        if due || p_done >= p_total {
+                            *l = Some(Instant::now());
+                            let mut w = out.lock().unwrap();
+                            let _ = writeln!(
+                                w,
+                                "{}",
+                                serde_json::json!({
+                                    "event": "progress",
+                                    "stage": prog.stage,
+                                    "path_index": path_index,
+                                    "path_count": path_count,
+                                    "path_done_files": p_done,
+                                    "path_total_files": p_total,
+                                    "done_files": cur_done_offset.saturating_add(p_done),
+                                    "total_files": cur_total_offset.saturating_add(p_total),
+                                    "saved_bytes": 0,
+                                    "path": prog.path,
+                                })
+                            );
+                            let _ = w.flush();
+                        }
+                    }))
+                } else {
+                    None
+                };
+                let hooks = Hooks { gate: Some(&gate), on_progress: cb, ..Default::default() };
+                match apfs::decompress_with_hooks(p, &opt, &pool, &hooks) {
+                    Ok(r) => {
+                        let p_done = path_done.load(Relaxed);
+                        let p_total = path_total.load(Relaxed).max(p_done);
+                        done_offset = done_offset.saturating_add(p_done);
+                        total_offset = total_offset.saturating_add(p_total);
+                        let r_skipped: u64 = r.skipped.values().copied().sum();
+                        total_files = total_files.saturating_add(r.files);
+                        total_decompressed = total_decompressed.saturating_add(r.decompressed_files);
+                        total_skipped = total_skipped.saturating_add(r_skipped);
+                        all_errors.extend(r.errors.iter().cloned());
+                        results.push(serde_json::json!({
+                            "path": p.to_string_lossy(),
+                            "files": r.files,
+                            "compressed_files": 0u64,
+                            "dup_files": 0u64,
+                            "decompressed_files": r.decompressed_files,
+                            "skipped_files": r_skipped,
+                            "saved_bytes": 0u64,
+                            "errors": r.errors,
+                        }));
+                        if !*json {
+                            println!(
+                                "{} {}: {} compressed file(s); {} error(s)",
+                                if do_apply { "decompressed" } else { "would decompress" },
+                                p.display(), r.decompressed_files, r.errors.len()
+                            );
+                            for e in r.errors.iter().take(10) {
+                                println!("  ERROR {e}");
+                            }
+                        }
+                        if r.stopped || gate() {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let err_msg = format!("{}: {e:#}", p.display());
+                        all_errors.push(err_msg.clone());
+                        fatal_errors.push(err_msg.clone());
+                        results.push(serde_json::json!({
+                            "path": p.to_string_lossy(),
+                            "files": 0u64,
+                            "compressed_files": 0u64,
+                            "dup_files": 0u64,
+                            "decompressed_files": 0u64,
+                            "skipped_files": 0u64,
+                            "saved_bytes": 0u64,
+                            "errors": [err_msg],
+                        }));
+                        if !*json {
+                            eprintln!("  ERROR {}", fatal_errors.last().unwrap());
+                        }
+                    }
+                }
+            }
+            let el = t0.elapsed().as_secs_f64();
+            if *json {
+                let mut w = out.lock().unwrap();
+                let _ = writeln!(
+                    w,
+                    "{}",
+                    serde_json::json!({
+                        "event": "done",
+                        "applied": do_apply,
+                        "files": total_files,
+                        "compressed_files": 0u64,
+                        "dup_files": 0u64,
+                        "decompressed_files": total_decompressed,
+                        "skipped_files": total_skipped,
+                        "saved_bytes": 0u64,
+                        "stopped": stopped,
+                        "errors": all_errors,
+                        "results": results,
+                        "secs": (el * 10.0).round() / 10.0,
+                    })
+                );
+                let _ = w.flush();
+            }
+            if stopped {
+                std::process::exit(130);
+            }
+            if !*json && !fatal_errors.is_empty() {
+                bail!("{}", fatal_errors.join("; "));
+            }
+        }
+        FastCmd::Status { paths, json } => {
+            let mut reports = Vec::with_capacity(paths.len());
+            let mut files = 0u64;
+            let mut compressed_files = 0u64;
+            let mut uncompressed_files = 0u64;
+            let mut logical_bytes = 0u64;
+            let mut on_ssd_bytes = 0u64;
+            let mut errors: Vec<String> = vec![];
+            for p in paths {
+                let r = apfs::status(p, &[])?;
+                files = files.saturating_add(r.files);
+                compressed_files = compressed_files.saturating_add(r.compressed_files);
+                uncompressed_files = uncompressed_files.saturating_add(r.uncompressed_files);
+                logical_bytes = logical_bytes.saturating_add(r.logical_bytes);
+                on_ssd_bytes = on_ssd_bytes.saturating_add(r.on_ssd_bytes);
+                errors.extend(r.errors.iter().cloned());
+                if !*json {
+                    println!(
+                        "{}: {} files ({} compressed, {} uncompressed), {:.3} GB logical -> {:.3} GB on SSD ({:.2}x, {:.3} GB saved)",
+                        r.path, r.files, r.compressed_files, r.uncompressed_files,
+                        gb(r.logical_bytes), gb(r.on_ssd_bytes), r.ratio, gb(r.saved_bytes)
+                    );
+                }
+                reports.push(r);
+            }
+            let saved_bytes = logical_bytes.saturating_sub(on_ssd_bytes);
+            let ratio = if logical_bytes == 0 || on_ssd_bytes == 0 {
+                1.0
+            } else {
+                ((logical_bytes as f64 / on_ssd_bytes as f64) * 100.0).round() / 100.0
+            };
+            if *json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "files": files,
+                        "compressed_files": compressed_files,
+                        "uncompressed_files": uncompressed_files,
+                        "logical_bytes": logical_bytes,
+                        "on_ssd_bytes": on_ssd_bytes,
+                        "saved_bytes": saved_bytes,
+                        "ratio": ratio,
+                        "errors": errors,
+                        "paths": reports,
+                    }))?
+                );
+            } else if paths.len() > 1 {
+                println!(
+                    "total: {} files ({} compressed, {} uncompressed), {:.3} GB logical -> {:.3} GB on SSD ({:.2}x, {:.3} GB saved)",
+                    files, compressed_files, uncompressed_files, gb(logical_bytes), gb(on_ssd_bytes), ratio, gb(saved_bytes)
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -607,12 +1246,19 @@ fn main() -> Result<()> {
     if let Cmd::Service { cmd } = &cli.cmd {
         return service_cmd(&cli, cmd);
     }
+    if let Cmd::Fast { cmd } = &cli.cmd {
+        return fast_cmd(&cli, cmd);
+    }
     if let Cmd::Disk { cmd } = &cli.cmd {
         return disk_cmd(&cli, cmd);
     }
-    let s = settings(&cli)?;
+    let needs_store_codec = !matches!(
+        &cli.cmd,
+        Cmd::ApfsOptimize { .. } | Cmd::ApfsDecompress { .. } | Cmd::ApfsBench { .. }
+    );
+    let s = settings(&cli, needs_store_codec)?;
     match &cli.cmd {
-        Cmd::Service { .. } | Cmd::Disk { .. } | Cmd::Scan { .. } | Cmd::Move { .. } | Cmd::Link { .. } => unreachable!(),
+        Cmd::Service { .. } | Cmd::Fast { .. } | Cmd::Disk { .. } | Cmd::Scan { .. } | Cmd::Move { .. } | Cmd::Link { .. } => unreachable!(),
         Cmd::Init { store } => {
             Store::create(store, s)?;
             println!("created store at {}", store.display());
@@ -755,7 +1401,7 @@ fn main() -> Result<()> {
             let st = Store::open(store, s)?;
             let t0 = Instant::now();
             let (n, referenced, rejected) = st.rebuild_chunk_index()?;
-            println!("rebuilt chunk index: {n} chunks ({referenced} referenced, {} unreferenced/garbage), {rejected} corrupt records ignored, {:.1}s", n - referenced, t0.elapsed().as_secs_f64());
+            println!("rebuilt chunk index: {n} chunks ({referenced} referenced, {} unreferenced/garbage), {rejected} corrupt records ignored, {:.1}s", n.saturating_sub(referenced), t0.elapsed().as_secs_f64());
         }
         Cmd::Snapshot { store } => {
             let st = Store::open(store, s)?;
@@ -830,8 +1476,10 @@ fn main() -> Result<()> {
         Cmd::Compact { store, min_garbage_fraction, dry_run, stage_pause_ms } => {
             let st = Store::open(store, s)?;
             let space = |label: &str, x: &kraken_core::store::Stats| {
+                let live_chunks = x.unique_chunks.saturating_sub(x.garbage_chunks);
+                let live_stored = x.stored_chunk_bytes.saturating_add(x.unique_chunks.saturating_mul(64)).saturating_sub(x.garbage_bytes);
                 println!("{label}: segments {:.3} GB, live chunks {} ({:.3} GB stored), garbage {} chunks {:.3} GB, unindexed {:.3} GB",
-                    gb(x.segment_bytes), x.unique_chunks - x.garbage_chunks, gb(x.stored_chunk_bytes + x.unique_chunks * 64 - x.garbage_bytes), x.garbage_chunks, gb(x.garbage_bytes), gb(x.unindexed_bytes));
+                    gb(x.segment_bytes), live_chunks, gb(live_stored), x.garbage_chunks, gb(x.garbage_bytes), gb(x.unindexed_bytes));
             };
             space("before", &st.stats()?);
             let t0 = Instant::now();
@@ -855,10 +1503,23 @@ fn main() -> Result<()> {
             for (ids, why) in &r.skipped { println!("  skipped segments {ids:?}: {why}"); }
             if !r.skipped.is_empty() { std::process::exit(1); }
         }
+        Cmd::CompactDb { store } => {
+            let t0 = Instant::now();
+            let r = kraken_core::disk::compact_db(store)?;
+            let freed = r.bytes_before.saturating_sub(r.bytes_after);
+            println!(
+                "compacted kraken.redb: {:.3} GB -> {:.3} GB (freed {:.3} GB, changed={}, {:.1}s)",
+                gb(r.bytes_before), gb(r.bytes_after), gb(freed), r.compacted, t0.elapsed().as_secs_f64()
+            );
+        }
         Cmd::Recompress { store, level, max_gb, min_saving, dry_run, stage_pause_ms } => {
+            anyhow::ensure!((1..=22).contains(level), "--level must be between 1 and 22 (got {level})");
+            anyhow::ensure!(max_gb.is_finite() && *max_gb > 0.0, "--max-gb must be a finite positive number (got {max_gb})");
+            anyhow::ensure!(min_saving.is_finite() && (0.0..1.0).contains(min_saving), "--min-saving must be finite and in [0.0, 1.0)");
             let st = Store::open(store, s)?;
             let before = st.stats()?;
-            let policy = kraken_core::store::RecompressPolicy { target_level: *level, min_saving: *min_saving, max_bytes: (*max_gb * 1e9) as u64, dry_run: *dry_run };
+            let max_bytes = (*max_gb * 1e9).min(u64::MAX as f64) as u64;
+            let policy = kraken_core::store::RecompressPolicy { target_level: *level, min_saving: *min_saving, max_bytes, dry_run: *dry_run };
             let r = st.recompress_staged(&policy, std::time::Duration::from_millis(*stage_pause_ms))?;
             let read_gb = r.bytes_before as f64 / 1e9;
             println!("{} {} of {} examined segments ({} live chunks, {} re-encoded at zstd-{level}): {:.3} GB → {:.3} GB ({:+.1}%) in {:.1}s{}",
@@ -927,10 +1588,16 @@ fn main() -> Result<()> {
             }
         }
         Cmd::ApfsOptimize { dir, apply, dc_codec, no_dedup, no_compress, min_gain, min_age, exclude, no_open_check } => {
+            anyhow::ensure!(min_gain.is_finite() && (0.0..1.0).contains(min_gain), "--min-gain must be finite and in [0.0, 1.0)");
+            let effective_dc_codec = if dc_codec == "auto" {
+                cli.codec.as_deref().unwrap_or(dc_codec.as_str())
+            } else {
+                dc_codec.as_str()
+            };
             let opt = kraken_core::apfs::Options {
-                codec: kraken_core::apfs::DcCodec::parse(dc_codec)?,
+                codec: kraken_core::apfs::DcCodec::parse(effective_dc_codec)?,
                 apply: *apply, dedup: !no_dedup, compress: !no_compress, min_gain: *min_gain,
-                min_age: std::time::Duration::from_secs(min_age * 60), exclude: exclude.clone(), skip_open: !no_open_check,
+                min_age: std::time::Duration::from_secs(min_age.saturating_mul(60)), exclude: exclude.clone(), skip_open: !no_open_check,
             };
             let pool = s.thread_pool()?;
             let t0 = Instant::now();
@@ -939,7 +1606,7 @@ fn main() -> Result<()> {
             println!("{} {}: {} files, {:.3} GB logical, {:.3} GB allocated  ({:.1}s)", if *apply { "APPLIED" } else { "DRY RUN" }, dir.display(), r.files, gb(r.bytes), gb(r.alloc_before), el);
             println!("  dedup (clones):  {} files, {:.3} GB", r.dup_files, gb(r.dup_saved));
             let per_codec: Vec<String> = r.codec_files.iter().map(|(c, n)| format!("{n} {c}")).collect();
-            println!("  compression:     {} files, {:.3} GB  (codec {dc_codec}: {})", r.compressed_files, gb(r.compress_saved), per_codec.join(", "));
+            println!("  compression:     {} files, {:.3} GB  (codec {effective_dc_codec}: {})", r.compressed_files, gb(r.compress_saved), per_codec.join(", "));
             let total = r.dup_saved + r.compress_saved;
             println!("  total saving:    {:.3} GB -> allocated {:.3} GB ({:.2}x)", gb(total), gb(r.alloc_before - total.min(r.alloc_before)), r.alloc_before as f64 / (r.alloc_before - total.min(r.alloc_before)).max(1) as f64);
             if let Some(d) = r.volume_free_delta { println!("  volume free space change (statfs): {:+.3} GB", d as f64 / 1e9); }
@@ -1035,7 +1702,7 @@ fn print_absorb(r: &kraken_core::store::AbsorbStats, via: &str) {
         r.absorbed, r.candidates, r.secs, r.xattrs_added, r.finder_info, r.resource_forks, r.empty, r.bytes_removed as f64 / 1e6);
     if r.xattrs_kept > 0 {
         println!("  {} attribute(s) the file already had: {} identical, {} replaced by the ._ file's value (counted as added)",
-            r.xattrs_kept, r.xattrs_kept - r.conflicts, r.conflicts);
+            r.xattrs_kept, r.xattrs_kept.saturating_sub(r.conflicts), r.conflicts);
     }
     if r.left() > 0 {
         println!("  left in place: {} without companion, {} malformed, {} foreign (not written by the NFS client), {} not a file, {} too large, {} changed meanwhile, {} failed",
@@ -1061,7 +1728,7 @@ fn scan_cmd(cli: &Cli, min_mb: u64, json: bool, roots: &[PathBuf]) -> Result<()>
         let _ = writeln!(o, "{v}");
         let _ = o.flush();
     };
-    let last = std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    let last: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(std::time::Instant::now().checked_sub(std::time::Duration::from_secs(1)));
     let t0 = std::time::Instant::now();
     let (items, denied) = kraken_core::scan::scan_roots(
         min_mb << 20,
@@ -1069,8 +1736,9 @@ fn scan_cmd(cli: &Cli, min_mb: u64, json: bool, roots: &[PathBuf]) -> Result<()>
         roots,
         &|done, total, p| {
             let mut l = last.lock().unwrap();
-            if json && (l.elapsed().as_millis() >= 200 || done == total) {
-                *l = std::time::Instant::now();
+            let due = l.is_none_or(|prev| prev.elapsed().as_millis() >= 200);
+            if json && (due || done == total) {
+                *l = Some(std::time::Instant::now());
                 emit(serde_json::json!({"event": "progress", "done": done, "total": total, "path": p}));
             }
         },
@@ -1134,8 +1802,12 @@ fn move_cmd(cli: &Cli, paths: &[PathBuf], json: bool, force: bool, no_link: bool
     let config = match &cli.config { Some(p) => p.clone(), None => DiskPaths::default_config()? };
     let cfg = DiskConfig::load(&config).context("Kraken Disk is not set up")?;
     let (mnt, store) = (cfg.mountpoint_path()?, cfg.store_path()?);
-    // Ctrl-C / SIGINT: stop at the next safe point instead of dying mid-copy.
-    unsafe { libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t) };
+    // Ctrl-C / SIGINT and SIGTERM: stop at the next safe point instead of dying mid-copy.
+    kraken_core::relocate::STOP.store(false, std::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        libc::signal(libc::SIGINT, on_interrupt as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_interrupt as *const () as libc::sighandler_t);
+    }
     anyhow::ensure!(kraken_core::disk::disk_mounted_at(&mnt), "Kraken Disk is not mounted at {} (open it from the menu first)", mnt.display());
     let emit = |v: serde_json::Value| {
         use std::io::Write;
@@ -1153,7 +1825,12 @@ fn move_cmd(cli: &Cli, paths: &[PathBuf], json: bool, force: bool, no_link: bool
     };
     let mut failed = 0;
     for p in paths {
-        let p = std::path::absolute(p)?;
+        let abs = std::path::absolute(p)?;
+        let p = match (abs.parent(), abs.file_name()) {
+            (Some(par), Some(name)) => std::fs::canonicalize(par).map(|c| c.join(name)).unwrap_or(abs),
+            _ if abs == Path::new("/") => abs,
+            _ => std::fs::canonicalize(&abs).unwrap_or(abs),
+        };
         emit(serde_json::json!({"event": "start", "path": p}));
         if kraken_core::relocate::STOP.load(std::sync::atomic::Ordering::Relaxed) {
             emit(serde_json::json!({"event": "error", "path": p, "error": "stopped before it started"}));

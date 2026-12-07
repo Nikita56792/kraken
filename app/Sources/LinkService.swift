@@ -29,7 +29,7 @@ final class LinkService: NSObject {
             Alerts.error("Could not create a link", "The kraken command-line tool was not found. Reinstall Kraken.")
             return
         }
-        runCLI(cli, Paths.cliArgs + ["link", "--json"] + paths, timeout: 30) { r in
+        runCLI(cli, Paths.cliArgs + ["link", "--json", "--"] + paths, timeout: 30) { r in
             var made: [URL] = []
             var failures: [String] = []
             if let data = r.stdout.data(using: .utf8),

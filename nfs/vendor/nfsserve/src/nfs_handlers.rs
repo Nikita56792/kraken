@@ -356,12 +356,12 @@ pub async fn nfsproc3_read(
     }
     let id = id.unwrap();
 
-    let obj_attr = match context.vfs.getattr(id).await {
-        Ok(v) => nfs::post_op_attr::attributes(v),
-        Err(_) => nfs::post_op_attr::Void,
-    };
     match context.vfs.read(id, args.offset, args.count).await {
         Ok((bytes, eof)) => {
+            let obj_attr = match context.vfs.getattr(id).await {
+                Ok(v) => nfs::post_op_attr::attributes(v),
+                Err(_) => nfs::post_op_attr::Void,
+            };
             let res = READ3resok {
                 file_attributes: obj_attr,
                 count: bytes.len() as u32,
@@ -373,6 +373,10 @@ pub async fn nfsproc3_read(
             res.serialize(output)?;
         },
         Err(stat) => {
+            let obj_attr = match context.vfs.getattr(id).await {
+                Ok(v) => nfs::post_op_attr::attributes(v),
+                Err(_) => nfs::post_op_attr::Void,
+            };
             error!("read error {:?} --> {:?}", xid, stat);
             make_success_reply(xid).serialize(output)?;
             stat.serialize(output)?;
@@ -452,6 +456,7 @@ pub async fn nfsproc3_fsinfo(
             error!("fsinfo error {:?} --> {:?}", xid, stat);
             make_success_reply(xid).serialize(output)?;
             stat.serialize(output)?;
+            nfs::post_op_attr::Void.serialize(output)?;
         },
     }
     Ok(())
@@ -616,11 +621,11 @@ pub async fn nfsproc3_pathconf(
     };
     let res = PATHCONF3resok {
         obj_attributes: obj_attr,
-        linkmax: 0,
-        name_max: 32768,
+        linkmax: 32767,
+        name_max: 255,
         no_trunc: true,
         chown_restricted: true,
-        case_insensitive: false,
+        case_insensitive: true,
         case_preserving: true,
     };
     debug!(" {:?} ---> {:?}", xid, res);
@@ -698,17 +703,19 @@ pub async fn nfsproc3_fsstat(
         Ok(v) => nfs::post_op_attr::attributes(v),
         Err(_) => nfs::post_op_attr::Void,
     };
-    // kraken: let the filesystem report real usage (tbytes, fbytes, tfiles) instead of 1 TiB free.
-    let (tbytes, fbytes, tfiles) = context.vfs.fsstat().await.unwrap_or((1 << 40, 1 << 40, 1 << 30));
+    // kraken: let the filesystem report real usage (tbytes, fbytes, used_files) instead of 1 TiB free.
+    let (tbytes, fbytes, used_files) = context.vfs.fsstat().await.unwrap_or((1 << 40, 1 << 40, 0));
+    let ffiles = 1u64 << 24;
+    let tfiles = used_files.saturating_add(ffiles);
     let res = FSSTAT3resok {
         obj_attributes: obj_attr,
         tbytes,
         fbytes,
         abytes: fbytes,
         tfiles,
-        ffiles: 0,
-        afiles: 0,
-        invarsec: u32::MAX,
+        ffiles,
+        afiles: ffiles,
+        invarsec: 0,
     };
     make_success_reply(xid).serialize(output)?;
     nfs::nfsstat3::NFS3_OK.serialize(output)?;
@@ -880,10 +887,16 @@ pub async fn nfsproc3_readdirplus(
         return Ok(());
     }*/
     // subtract off the final entryplus* field (which must be false) and the eof
-    let max_bytes_allowed = args.maxcount as usize - 128;
+    let max_bytes_allowed = (args.maxcount as usize).saturating_sub(128);
     // args.dircount is bytes of just fileid, name, cookie.
     // This is hard to ballpark, so we just divide it by 16
     let estimated_max_results = args.dircount / 16;
+    if estimated_max_results == 0 {
+        make_success_reply(xid).serialize(output)?;
+        nfs::nfsstat3::NFS3ERR_TOOSMALL.serialize(output)?;
+        dir_attr.serialize(output)?;
+        return Ok(());
+    }
     let max_dircount_bytes = args.dircount as usize;
     let mut ctr = 0;
     match context.vfs.readdir(dirid, args.cookie, estimated_max_results as usize).await {
@@ -892,9 +905,9 @@ pub async fn nfsproc3_readdirplus(
             let mut accumulated_dircount: usize = 0;
             let mut all_entries_written = true;
 
-            // this is a wrapper around a writer that also just counts the number of bytes
-            // written
-            let mut counting_output = crate::write_counter::WriteCounter::new(output);
+            // Buffer the reply until we know at least one entry fits (or EOF is reached), so we
+            // can return NFS3ERR_TOOSMALL cleanly without having written an NFS3_OK header.
+            let mut counting_output = crate::write_counter::WriteCounter::new(Vec::new());
 
             make_success_reply(xid).serialize(&mut counting_output)?;
             nfs::nfsstat3::NFS3_OK.serialize(&mut counting_output)?;
@@ -907,7 +920,7 @@ pub async fn nfsproc3_readdirplus(
                 let entry = entryplus3 {
                     fileid: entry.fileid,
                     name: entry.name,
-                    cookie: entry.fileid,
+                    cookie: args.cookie.saturating_add(ctr as u64 + 1),
                     name_attributes: nfs::post_op_attr::attributes(obj_attr),
                     name_handle: handle,
                 };
@@ -944,6 +957,12 @@ pub async fn nfsproc3_readdirplus(
                     break;
                 }
             }
+            if ctr == 0 && (!all_entries_written || !result.end) {
+                make_success_reply(xid).serialize(output)?;
+                nfs::nfsstat3::NFS3ERR_TOOSMALL.serialize(output)?;
+                dir_attr.serialize(output)?;
+                return Ok(());
+            }
             // false flag for the final entryplus* linked list
             false.serialize(&mut counting_output)?;
             // eof flag is only valid here if we wrote everything
@@ -954,6 +973,7 @@ pub async fn nfsproc3_readdirplus(
                 debug!("  -- readdir eof {:?}", false);
                 false.serialize(&mut counting_output)?;
             }
+            output.write_all(&counting_output.into_inner())?;
             debug!(
                 "readir {}, has_version {},  start at {}, flushing {} entries, complete {}",
                 dirid, has_version, args.cookie, ctr, all_entries_written
@@ -1005,20 +1025,26 @@ pub async fn nfsproc3_readdir(
     debug!(" -- Dir version {:?}", dirversion);
     let has_version = args.cookieverf != nfs::cookieverf3::default();
     // subtract off the final entryplus* field (which must be false) and the eof
-    let max_bytes_allowed = args.dircount as usize - 128;
+    let max_bytes_allowed = (args.dircount as usize).saturating_sub(128);
     // args.dircount is bytes of just fileid, name, cookie.
     // This is hard to ballpark, so we just divide it by 16
     let estimated_max_results = args.dircount / 16;
+    if estimated_max_results == 0 {
+        make_success_reply(xid).serialize(output)?;
+        nfs::nfsstat3::NFS3ERR_TOOSMALL.serialize(output)?;
+        dir_attr.serialize(output)?;
+        return Ok(());
+    }
     let mut ctr = 0;
-    match context.vfs.readdir_simple(dirid, estimated_max_results as usize).await {
+    match context.vfs.readdir_simple(dirid, args.cookie, estimated_max_results as usize).await {
         Ok(result) => {
             // we count dir_count seperately as it is just a subset of fields
             let mut accumulated_dircount: usize = 0;
             let mut all_entries_written = true;
 
-            // this is a wrapper around a writer that also just counts the number of bytes
-            // written
-            let mut counting_output = crate::write_counter::WriteCounter::new(output);
+            // Buffer the reply until we know at least one entry fits (or EOF is reached), so we
+            // can return NFS3ERR_TOOSMALL cleanly without having written an NFS3_OK header.
+            let mut counting_output = crate::write_counter::WriteCounter::new(Vec::new());
 
             make_success_reply(xid).serialize(&mut counting_output)?;
             nfs::nfsstat3::NFS3_OK.serialize(&mut counting_output)?;
@@ -1028,7 +1054,7 @@ pub async fn nfsproc3_readdir(
                 let entry = entry3 {
                     fileid: entry.fileid,
                     name: entry.name,
-                    cookie: entry.fileid,
+                    cookie: args.cookie.saturating_add(ctr as u64 + 1),
                 };
                 // write the entry into a buffer first
                 let mut write_buf: Vec<u8> = Vec::new();
@@ -1060,6 +1086,12 @@ pub async fn nfsproc3_readdir(
                     break;
                 }
             }
+            if ctr == 0 && (!all_entries_written || !result.end) {
+                make_success_reply(xid).serialize(output)?;
+                nfs::nfsstat3::NFS3ERR_TOOSMALL.serialize(output)?;
+                dir_attr.serialize(output)?;
+                return Ok(());
+            }
             // false flag for the final entryplus* linked list
             false.serialize(&mut counting_output)?;
             // eof flag is only valid here if we wrote everything
@@ -1070,6 +1102,7 @@ pub async fn nfsproc3_readdir(
                 debug!("  -- readdir eof {:?}", false);
                 false.serialize(&mut counting_output)?;
             }
+            output.write_all(&counting_output.into_inner())?;
             debug!(
                 "readir {}, has_version {},  start at {}, flushing {} entries, complete {}",
                 dirid, has_version, args.cookie, ctr, all_entries_written
@@ -1340,24 +1373,6 @@ pub async fn nfsproc3_create(
         createmode3::GUARDED => {
             target_attributes.deserialize(input)?;
             debug!("create guarded {:?}", target_attributes);
-            if context.vfs.lookup(dirid, &dirops.name).await.is_ok() {
-                // file exists. Fail with NFS3ERR_EXIST.
-                // Re-read dir attributes
-                // for post op attr
-                let post_dir_attr = match context.vfs.getattr(dirid).await {
-                    Ok(v) => nfs::post_op_attr::attributes(v),
-                    Err(_) => nfs::post_op_attr::Void,
-                };
-
-                make_success_reply(xid).serialize(output)?;
-                nfs::nfsstat3::NFS3ERR_EXIST.serialize(output)?;
-                nfs::wcc_data {
-                    before: pre_dir_attr,
-                    after: post_dir_attr,
-                }
-                .serialize(output)?;
-                return Ok(());
-            }
         },
         createmode3::EXCLUSIVE => {
             createverf.deserialize(input)?;
@@ -1373,6 +1388,14 @@ pub async fn nfsproc3_create(
         // We are not returning a post op attribute
         fid = context.vfs.create_exclusive(dirid, &dirops.name, u64::from_be_bytes(createverf)).await;
         postopattr = nfs::post_op_attr::Void;
+    } else if matches!(createhow, createmode3::GUARDED) {
+        let res = context.vfs.create_guarded(dirid, &dirops.name, target_attributes).await;
+        fid = res.map(|x| x.0);
+        postopattr = if let Ok((_, fattr)) = res {
+            nfs::post_op_attr::attributes(fattr)
+        } else {
+            nfs::post_op_attr::Void
+        };
     } else {
         // create!
         let res = context.vfs.create(dirid, &dirops.name, target_attributes).await;
@@ -1489,13 +1512,14 @@ pub async fn nfsproc3_setattr(
     if let Err(stat) = id {
         make_success_reply(xid).serialize(output)?;
         stat.serialize(output)?;
+        nfs::wcc_data::default().serialize(output)?;
         return Ok(());
     }
     let id = id.unwrap();
 
     let ctime;
 
-    let pre_op_attr = match context.vfs.getattr(id).await {
+    let (pre_op_attr, current_attr) = match context.vfs.getattr(id).await {
         Ok(v) => {
             let wccattr = nfs::wcc_attr {
                 size: v.size,
@@ -1503,7 +1527,7 @@ pub async fn nfsproc3_setattr(
                 ctime: v.ctime,
             };
             ctime = v.ctime;
-            nfs::pre_op_attr::attributes(wccattr)
+            (nfs::pre_op_attr::attributes(wccattr), nfs::post_op_attr::attributes(v))
         },
         Err(stat) => {
             make_success_reply(xid).serialize(output)?;
@@ -1517,9 +1541,13 @@ pub async fn nfsproc3_setattr(
         sattrguard3::Void => {},
         sattrguard3::obj_ctime(c) => {
             if c.seconds != ctime.seconds || c.nseconds != ctime.nseconds {
+                let wcc_res = nfs::wcc_data {
+                    before: pre_op_attr,
+                    after: current_attr,
+                };
                 make_success_reply(xid).serialize(output)?;
                 nfs::nfsstat3::NFS3ERR_NOT_SYNC.serialize(output)?;
-                nfs::wcc_data::default().serialize(output)?;
+                wcc_res.serialize(output)?;
                 return Ok(()); // kraken: the original fell through and replied twice
             }
         },
@@ -1537,10 +1565,18 @@ pub async fn nfsproc3_setattr(
             wcc_res.serialize(output)?;
         },
         Err(stat) => {
+            let after = match context.vfs.getattr(id).await {
+                Ok(v) => nfs::post_op_attr::attributes(v),
+                Err(_) => nfs::post_op_attr::Void,
+            };
+            let wcc_res = nfs::wcc_data {
+                before: pre_op_attr,
+                after,
+            };
             error!("setattr error {:?} --> {:?}", xid, stat);
             make_success_reply(xid).serialize(output)?;
             stat.serialize(output)?;
-            nfs::wcc_data::default().serialize(output)?;
+            wcc_res.serialize(output)?;
         },
     }
     Ok(())
@@ -1693,6 +1729,7 @@ pub async fn nfsproc3_rename(
         make_success_reply(xid).serialize(output)?;
         nfs::nfsstat3::NFS3ERR_ROFS.serialize(output)?;
         nfs::wcc_data::default().serialize(output)?;
+        nfs::wcc_data::default().serialize(output)?;
         return Ok(());
     }
 
@@ -1710,6 +1747,7 @@ pub async fn nfsproc3_rename(
         make_success_reply(xid).serialize(output)?;
         stat.serialize(output)?;
         nfs::wcc_data::default().serialize(output)?;
+        nfs::wcc_data::default().serialize(output)?;
         error!("Directory does not exist");
         return Ok(());
     }
@@ -1720,6 +1758,7 @@ pub async fn nfsproc3_rename(
         // directory does not exist
         make_success_reply(xid).serialize(output)?;
         stat.serialize(output)?;
+        nfs::wcc_data::default().serialize(output)?;
         nfs::wcc_data::default().serialize(output)?;
         error!("Directory does not exist");
         return Ok(());
@@ -1744,6 +1783,7 @@ pub async fn nfsproc3_rename(
             make_success_reply(xid).serialize(output)?;
             stat.serialize(output)?;
             nfs::wcc_data::default().serialize(output)?;
+            nfs::wcc_data::default().serialize(output)?;
             return Ok(());
         },
     };
@@ -1762,6 +1802,7 @@ pub async fn nfsproc3_rename(
             error!("Cannot stat directory");
             make_success_reply(xid).serialize(output)?;
             stat.serialize(output)?;
+            nfs::wcc_data::default().serialize(output)?;
             nfs::wcc_data::default().serialize(output)?;
             return Ok(());
         },
@@ -2100,6 +2141,7 @@ pub async fn nfsproc3_readlink(
     if let Err(stat) = id {
         make_success_reply(xid).serialize(output)?;
         stat.serialize(output)?;
+        nfs::post_op_attr::Void.serialize(output)?;
         return Ok(());
     }
     let id = id.unwrap();

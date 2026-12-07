@@ -8,6 +8,8 @@
 	<string>Kraken</string>
 	<key>CFBundleExecutable</key>
 	<string>Kraken</string>
+	<key>CFBundleIconFile</key>
+	<string>Kraken</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.kraken.app</string>
 	<key>CFBundleInfoDictionaryVersion</key>

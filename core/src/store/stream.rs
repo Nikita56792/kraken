@@ -345,7 +345,9 @@ impl Source {
         let to = from + len as u64;
         let pieces: Vec<(u64, u32, u32)> = {
             let w = ws.st.lock().unwrap();
-            ensure!(!w.detached, "inode {} left the staging ring", ws.ino);
+            if w.detached {
+                return Err(RingDetached.into());
+            }
             let first = w.pieces.range(..=from).next_back().map(|(&o, _)| o).unwrap_or(from);
             w.pieces.range(first..to).map(|(&o, &(slot, l))| (o, slot, l)).collect()
         };
@@ -448,6 +450,18 @@ impl std::fmt::Display for PublishRefused {
 }
 impl std::error::Error for PublishRefused {}
 
+/// Benign concurrent race: the file left the staging ring (unlinked or detached) while the stream
+/// was reading from it.
+#[derive(Debug)]
+pub(crate) struct RingDetached;
+
+impl std::fmt::Display for RingDetached {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("file left the staging ring")
+    }
+}
+impl std::error::Error for RingDetached {}
+
 fn read_window(file: &File, from: u64, len: usize) -> Result<Vec<u8>> {
     let mut buf = uninit_vec(len);
     buf.par_chunks_mut(READ_PIECE).enumerate().try_for_each(|(i, piece)| -> Result<()> {
@@ -547,12 +561,25 @@ impl StoreInner {
     /// at most `budget` bytes, with checkpoints as they come due. Returns true if more data was
     /// ready than the budget allowed.
     pub(crate) fn stream_advance(&self, ino: u64, st: &Arc<HotState>, cfg: &SealConfig, budget: u64, report: &mut SealReport) -> Result<bool> {
-        let mut slot = st.stream.lock().unwrap();
-        let r = self.stream_run(ino, st, &mut slot, cfg, false, budget, report);
-        if r.is_err() {
-            self.drop_stream(st, &mut slot);
+        let r = {
+            let mut slot = st.stream.lock().unwrap();
+            let r = self.stream_run(ino, st, &mut slot, cfg, false, budget, report);
+            if r.is_err() {
+                self.drop_stream(st, &mut slot);
+            }
+            r
+        };
+        match r {
+            Ok((_, Published::Gone)) => {
+                report.raced += 1;
+                if self.ring_stream(ino).is_some() {
+                    let _ = self.ring_detach(ino);
+                }
+                Ok(false)
+            }
+            Ok((more, _)) => Ok(more),
+            Err(e) => Err(e),
         }
-        r.map(|(more, _)| more)
     }
 
     /// Final seal of a quiet file through its stream (started now if the file had none): chunks
@@ -604,8 +631,13 @@ impl StoreInner {
             let src = match (self.ring_stream(ino), self.ring()) {
                 // In the staging ring: read from there (its published end is this base).
                 (Some(ws), Some(ring)) => {
-                    let published = ws.st.lock().unwrap().published;
-                    ensure!(published == base, "inode {ino}: staging ring published to {published}, metadata to {base}");
+                    let (detached, published) = {
+                        let w = ws.st.lock().unwrap();
+                        (w.detached, w.published)
+                    };
+                    if detached || published != base {
+                        return Ok((false, Published::Gone));
+                    }
                     Source::Ring(ws, ring)
                 }
                 _ => match std::fs::OpenOptions::new().read(true).write(true).open(self.hot_path(ino)) {
@@ -661,7 +693,18 @@ impl StoreInner {
                 s.rewind(lw);
                 st.streamed_to.store(s.cursor, SeqCst);
             }
-            let size = self.stat(ino)?.size;
+            let size = match self.stat(ino) {
+                Ok(i) if i.hot || i.cow => i.size,
+                Ok(_) => {
+                    self.drop_stream(st, slot);
+                    return Ok((false, Published::Gone));
+                }
+                Err(e) if FsError::of(&e) == Some(FsError::NotFound) => {
+                    self.drop_stream(st, slot);
+                    return Ok((false, Published::Gone));
+                }
+                Err(e) => return Err(e),
+            };
             let end = range_end.unwrap_or(size).min(size);
             let limit = match &s.src {
                 _ if final_ => end,
@@ -684,7 +727,14 @@ impl StoreInner {
             let quota = (budget - done).min(checkpoint.saturating_sub(s.since_checkpoint).max(WINDOW));
             // A probe of a paused stream reads one window.
             let quota = if !final_ && s.idle_until > 0 { quota.min(WINDOW) } else { quota };
-            let n = self.stream_windows(st, s, limit, final_ && limit == size, quota, report)?;
+            let n = match self.stream_windows(st, s, limit, final_ && limit == size, quota, report) {
+                Ok(n) => n,
+                Err(e) if e.downcast_ref::<RingDetached>().is_some() || FsError::of(&e) == Some(FsError::NotFound) => {
+                    self.drop_stream(st, slot);
+                    return Ok((false, Published::Gone));
+                }
+                Err(e) => return Err(e),
+            };
             if n == 0 {
                 break;
             }
@@ -882,8 +932,15 @@ impl StoreInner {
             let out = match self.append_impl(&op, true) {
                 Ok(out) => out,
                 Err(e) => match e.downcast_ref::<PublishRefused>() {
-                    // A deduplicated-against chunk vanished just now: the next publish retries.
-                    Some(r) if r.missing => return Ok(Published::Nothing),
+                    // A deduplicated-against chunk vanished just now: rewind to `base` so the
+                    // next step re-ingests cleanly instead of retrying the stale extent list.
+                    Some(r) if r.missing => {
+                        let base = s.base;
+                        s.rewind(base);
+                        st.streamed_to.store(s.cursor, SeqCst);
+                        s.refresh_floor();
+                        return Ok(Published::Nothing);
+                    }
                     Some(_) => return Ok(Published::Gone),
                     None => return Err(e),
                 },
@@ -1113,7 +1170,15 @@ impl StoreInner {
         }
         let end = extents[k - 1].0 + extents[k - 1].2 as u64;
         let size = cur.size;
-        ensure!(end <= size, "stream publish past EOF ({end} > {size})");
+        if end > size {
+            // Concurrent truncate shrank the file below the stream's window: benign race.
+            return refused(false);
+        }
+        if let Some((rs, rl)) = range {
+            if end > rs + rl {
+                return refused(false);
+            }
+        }
         for (off, id, len) in &extents[..k] {
             let c = chunks.get(id)?.map(|v| *v.value()).context("extent references unknown chunk")?;
             let (loc, refs) = decode_chunk(&c);
@@ -1163,11 +1228,23 @@ impl StoreInner {
         }
         // Readers that loaded the pre-commit layout (hot, or a longer tail) retry.
         self.hot_unlinks.fetch_add(1, SeqCst);
+        // Lock order: st.stream -> inode_gate -> stripe -> j.wlock.
+        let _gate = self.inode_gate(ino).read().unwrap();
         let _stripe = self.stripe(ino).lock().unwrap();
         let from = s.punched_to;
         let mut keep = vec![];
         {
             let tx = self.j.db.begin_read()?;
+            // Verify under the stripe lock that the inode still exists and is STILL copy-on-write
+            // (not materialized back to hot by `ensure_hot_locked` or fully sealed since publish):
+            // punching a hot file's data would silently zero live bytes!
+            let Some(v) = tx.open_table(INODES)?.get(ino)? else {
+                return Ok(());
+            };
+            let i = Inode::decode(v.value())?;
+            if !i.cow || i.hot {
+                return Ok(());
+            }
             let ov = tx.open_table(OVERLAY)?;
             if let Some(r) = ov.range((ino, 0)..(ino, from))?.next_back() {
                 let (k, v) = r?;
@@ -1293,5 +1370,139 @@ mod tests {
         assert!(st.read_file(f).unwrap() == data);
         drop(st);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// C1 regression test: if a file transitions from `cow` back to `hot` (`ensure_hot_locked`)
+    /// after a streaming checkpoint published `[0, end)` but BEFORE `punch_published` runs,
+    /// `punch_published` must see `!i.cow || i.hot` under the stripe lock and skip `F_PUNCHHOLE`
+    /// so live hot bytes are never silently zeroed.
+    #[test]
+    fn punch_published_does_not_zero_after_cow_to_hot_transition() {
+        use crate::meta::ROOT_INO;
+        let dir = std::env::temp_dir().join(format!("kraken-punch-c1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = crate::profile::Profile::Balanced.settings();
+        settings.codec = Codec::Zstd(1);
+        settings.cache_bytes = 16 << 20;
+        settings.threads = 2;
+        let st = Store::create(&dir, settings).unwrap();
+        st.set_commit_config(CommitConfig { interval: std::time::Duration::from_secs(3600), checkpoint: std::time::Duration::from_secs(3600), ..Default::default() });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let data = text(8 << 20, 42);
+        let (f, _) = st.create_file(ROOT_INO, b"f", 0o644, true).unwrap();
+        for (k, piece) in data.chunks(1 << 20).enumerate() {
+            st.write_at(f, (k as u64) << 20, piece).unwrap();
+        }
+        let cfg = SealConfig { stream_min_bytes: 2 << 20, stream_lag_bytes: 1 << 20, checkpoint_bytes: 4 << 20, ..SealConfig::realtime() };
+        let r = st.seal_pass(&cfg).unwrap();
+        assert!(r.checkpoints >= 1 && r.failed.is_empty(), "{r:?}");
+        assert!(st.stat(f).unwrap().cow, "checkpoint made the file copy-on-write");
+
+        // Transition cow -> hot (materializing all extents back into hot/<f>).
+        {
+            let _s = st.stripe(f).lock().unwrap();
+            st.ensure_hot_locked(f, u64::MAX).unwrap();
+        }
+        let after = st.stat(f).unwrap();
+        assert!(after.hot && !after.cow);
+
+        // Now invoke `punch_published` as if a pre-transition checkpoint arrived late with a
+        // fresh `Stream` pointing at the same hot file and `punched_to = 0`.
+        let hot_file = std::fs::OpenOptions::new().read(true).write(true).open(st.hot_path(f)).unwrap();
+        let mut stale_stream = Stream {
+            hot: false,
+            base: 4 << 20,
+            cursor: 4 << 20,
+            stable_to: 4 << 20,
+            extents: vec![],
+            own: HashMap::new(),
+            dropped: HashMap::new(),
+            floor: None,
+            since_checkpoint: 0,
+            punched_to: 0,
+            src: Source::File(Arc::new(hot_file)),
+            probe_bytes: 0,
+            probe_raw_new: 0,
+            idle_until: 0,
+            audio: None,
+        };
+        st.punch_published(f, &mut stale_stream, 4 << 20).unwrap();
+        assert_eq!(stale_stream.punched_to, 0, "must abort punch when file is hot");
+        assert!(st.read_file(f).unwrap() == data, "live hot bytes must not be zeroed");
+
+        let (problems, _, _, _) = st.fsck().unwrap();
+        assert!(problems.is_empty(), "fsck: {problems:?}");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression test: truncating a streaming hot file to size 0 (`setattr(size=Some(0))`) must
+    /// truncate `hot/<ino>` in place instead of unlinking it. Otherwise the active `Stream` keeps
+    /// reading EOF/zeros from the unlinked fd while subsequent writes land in a new `hot/<ino>`,
+    /// causing `seal_pass` to seal all zeros and delete the new data.
+    #[test]
+    fn truncate_zero_with_active_stream_preserves_subsequent_writes() {
+        use crate::meta::ROOT_INO;
+        let dir = std::env::temp_dir().join(format!("kraken-trunc0-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = crate::profile::Profile::Balanced.settings();
+        settings.codec = Codec::Zstd(1);
+        settings.cache_bytes = 16 << 20;
+        settings.threads = 2;
+        let st = Store::create(&dir, settings).unwrap();
+
+        // Create a hot file > 16 KiB (2 MiB so `stream_advance` both opens `Source::File(fd_A)`
+        // and chunks past `MIN_STEP`).
+        let (f, _) = st.create_file(ROOT_INO, b"streamed.bin", 0o644, true).unwrap();
+        let initial = text(2 << 20, 11);
+        st.write_at(f, 0, &initial).unwrap();
+
+        let cfg = SealConfig {
+            seal_after: std::time::Duration::ZERO,
+            stream_min_bytes: 16 << 10,
+            stream_lag_bytes: 0,
+            checkpoint_bytes: 16 << 20,
+            ..SealConfig::realtime()
+        };
+        let hs = st.hot_state(f);
+        let mut report = SealReport::default();
+        st.stream_advance(f, &hs, &cfg, 1 << 20, &mut report).unwrap();
+        assert!(hs.stream.lock().unwrap().is_some(), "stream must hold Source::File(fd_A)");
+        assert!(hs.streamed_to.load(SeqCst) > 0, "stream must have advanced past 0");
+
+        // Truncate to 0 while the stream holds fd_A open, then write fresh non-zero bytes (> 64 KiB).
+        st.setattr(f, SetAttr { size: Some(0), ..Default::default() }).unwrap();
+        let fresh: Vec<u8> = (0usize..(256 << 10)).map(|i| ((i.wrapping_mul(37).wrapping_add(13)) % 251) as u8 + 1).collect();
+        assert!(fresh.iter().all(|&b| b != 0));
+        st.write_at(f, 0, &fresh).unwrap();
+
+        // Seal until the file is fully sealed.
+        for _ in 0..10 {
+            let r = st.seal_pass(&cfg).unwrap();
+            assert!(r.failed.is_empty(), "{r:?}");
+            let cur = st.stat(f).unwrap();
+            if !cur.hot && !cur.cow {
+                break;
+            }
+        }
+        let sealed = st.stat(f).unwrap();
+        assert!(!sealed.hot && !sealed.cow, "expected file to be sealed: {sealed:?}");
+        assert_eq!(sealed.size, fresh.len() as u64);
+
+        // Verify `read_at` returns the exact fresh non-zero bytes, NOT zeros.
+        let mut got = vec![0u8; fresh.len()];
+        let mut off = 0usize;
+        while off < got.len() {
+            let n = st.read_at(f, off as u64, &mut got[off..]).unwrap();
+            assert!(n > 0, "unexpected EOF at {off}");
+            off += n;
+        }
+        assert_eq!(got, fresh, "sealed data must match fresh non-zero writes, not zeros");
+
+        let (problems, _, _, _) = st.fsck().unwrap();
+        assert!(problems.is_empty(), "fsck: {problems:?}");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

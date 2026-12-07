@@ -185,7 +185,7 @@ impl StoreInner {
     }
 
     /// Wakes the sealer loops parked in `wait_for_work`.
-    pub(crate) fn signal_work(&self) {
+    pub fn signal_work(&self) {
         *self.work.pending.lock().unwrap() = true;
         self.work.cv.notify_all();
     }
@@ -401,6 +401,8 @@ impl StoreInner {
             }
             match self.stream_advance(f.ino, &f.state, cfg, PASS_BUDGET, &mut report) {
                 Ok(m) => more |= m,
+                Err(e) if FsError::of(&e) == Some(FsError::NotFound) => report.vanished += 1,
+                Err(e) if e.downcast_ref::<stream::PublishRefused>().is_some() || e.downcast_ref::<stream::RingDetached>().is_some() => report.raced += 1,
                 Err(e) => report.failed.push((f.ino, format!("stream: {e:#}"))),
             }
         }
@@ -427,10 +429,15 @@ impl StoreInner {
                 Ok(stream::Published::Partial(end)) if self.stat(f.ino).is_ok_and(|i| i.cow && end >= i.size) => {
                     // Tail published; other overlay ranges remain: the batch below seals them.
                     self.stream_discard(&f.state);
-                    let i = self.stat(f.ino)?;
-                    cands.push(Candidate { ino: f.ino, size: i.size, state: f.state, cow: true });
+                    if let Ok(i) = self.stat(f.ino) {
+                        if i.cow {
+                            cands.push(Candidate { ino: f.ino, size: i.size, state: f.state, cow: true });
+                        }
+                    }
                 }
                 Ok(_) => report.raced += 1,
+                Err(e) if FsError::of(&e) == Some(FsError::NotFound) => report.vanished += 1,
+                Err(e) if e.downcast_ref::<stream::PublishRefused>().is_some() || e.downcast_ref::<stream::RingDetached>().is_some() => report.raced += 1,
                 Err(e) => report.failed.push((f.ino, format!("stream: {e:#}"))),
             }
         }
@@ -502,11 +509,18 @@ impl StoreInner {
             let r = if failed {
                 Err(anyhow::anyhow!("ingest failed earlier"))
             } else if ready {
-                self.stream_finish(ino, &st, cfg, report).map(|p| {
-                    if matches!(p, stream::Published::Partial(_) | stream::Published::Nothing) {
+                self.stream_finish(ino, &st, cfg, report).map(|p| match p {
+                    stream::Published::Partial(_) | stream::Published::Nothing => {
                         // Written meanwhile: finished by a later pass.
                         more = true;
                     }
+                    stream::Published::Gone => {
+                        // Unlinked, detached, or truncated concurrently while streaming: benign
+                        // race; drop/detach any remaining ring stream cleanly without logging failure.
+                        report.raced += 1;
+                        let _ = self.ring_detach(ino);
+                    }
+                    stream::Published::Sealed | stream::Published::NoStream => {}
                 })
             } else {
                 self.stream_advance(ino, &st, cfg, PASS_BUDGET, report).map(|m| more |= m)
@@ -514,6 +528,14 @@ impl StoreInner {
             if let Err(e) = r {
                 if super::is_test_hook(&e) {
                     report.failed.push((ino, format!("{e:#}")));
+                    continue;
+                }
+                if FsError::of(&e) == Some(FsError::NotFound)
+                    || e.downcast_ref::<stream::PublishRefused>().is_some()
+                    || e.downcast_ref::<stream::RingDetached>().is_some()
+                {
+                    report.raced += 1;
+                    let _ = self.ring_detach(ino);
                     continue;
                 }
                 // (ENOSPC on a segment append, …): the file leaves the ring — its staged bytes
@@ -635,10 +657,6 @@ impl StoreInner {
                 }
             }
             for (c, (generation, ranges, out)) in batch.iter().zip(results) {
-                let body = match out.body {
-                    Ok(b) => b,
-                    Err(e) => { report.failed.push((c.ino, e)); continue; }
-                };
                 let Some(cur) = inodes.get(c.ino)?.map(|v| Inode::decode(v.value())).transpose()? else {
                     report.vanished += 1;
                     continue;
@@ -651,6 +669,10 @@ impl StoreInner {
                     report.raced += 1;
                     continue;
                 }
+                let body = match out.body {
+                    Ok(b) => b,
+                    Err(e) => { report.failed.push((c.ino, e)); continue; }
+                };
                 if c.cow {
                     // Defensive: the overlay ranges must be exactly the ones ingested.
                     let mut now = vec![];

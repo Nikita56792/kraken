@@ -88,6 +88,8 @@ extern uint32_t fuse_complete_dirs_enabled;
 extern uint32_t fuse_attr_replies;
 extern uint32_t fuse_dir_absent_hits;
 extern int32_t  fuse_dirset_bytes_current;
+/* KrakenFS (build 12): per-vnode negative cache for hot macOS xattrs */
+extern uint32_t fuse_xattr_neg_hits;
 
 /* trace */
 

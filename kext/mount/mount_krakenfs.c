@@ -569,7 +569,7 @@ check_kext_loaded(void)
 
 static void
 resolve_mountpoint(const char *arg, char resolved[MAXPATHLEN], uid_t ruid,
-                   gid_t rgid)
+                   gid_t rgid, bool dry_run)
 {
     struct stat sb;
 
@@ -579,6 +579,10 @@ resolve_mountpoint(const char *arg, char resolved[MAXPATHLEN], uid_t ruid,
 
     if (errno != ENOENT) {
         die(EX_USAGE, "%s: %s", arg, strerror(errno));
+    }
+
+    if (dry_run) {
+        die(EX_USAGE, "%s: mount point does not exist", arg);
     }
 
     /*
@@ -727,7 +731,7 @@ main(int argc, char **argv)
     check_option_combinations(&o);
 
     if (dry_run) {
-        resolve_mountpoint(argv[0], mntpath, ruid, rgid);
+        resolve_mountpoint(argv[0], mntpath, ruid, rgid, true);
         check_mountpoint_fs(mntpath, o.altflags);
         printf("mntpath=%s\n", mntpath);
         printf("fsname=%s\n", o.have_fsname ? o.fsname : "(default: "
@@ -762,7 +766,7 @@ main(int argc, char **argv)
 
     check_kext_loaded();
 
-    resolve_mountpoint(argv[0], mntpath, ruid, rgid);
+    resolve_mountpoint(argv[0], mntpath, ruid, rgid, false);
     check_mountpoint_fs(mntpath, o.altflags);
 
     if (ioctl(g_devfd, FUSEDEVIOCGETRANDOM, &drandom) != 0) {

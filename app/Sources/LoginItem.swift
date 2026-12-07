@@ -15,13 +15,19 @@ import Foundation
 @MainActor
 enum LoginItem {
     static var label: String {
+        #if DEBUG
         let e = ProcessInfo.processInfo.environment["KRAKEN_APP_LOGIN_LABEL"] ?? ""
-        return e.isEmpty ? "com.kraken.app" : e
+        if !e.isEmpty { return e }
+        #endif
+        return "com.kraken.app"
     }
 
     static var directory: String {
+        #if DEBUG
         let e = ProcessInfo.processInfo.environment["KRAKEN_APP_LAUNCHAGENTS_DIR"] ?? ""
-        return e.isEmpty ? NSHomeDirectory() + "/Library/LaunchAgents" : e
+        if !e.isEmpty { return e }
+        #endif
+        return NSHomeDirectory() + "/Library/LaunchAgents"
     }
 
     static var plistPath: String { directory + "/\(label).plist" }
@@ -88,10 +94,18 @@ enum LoginItem {
         }
     }
 
-    /// The app was moved since it was registered: point the login item at this copy.
+    /// The app was moved since it was registered: point the login item at this copy only when
+    /// running from /Applications/Kraken.app or when the currently registered app no longer exists
+    /// on disk, so launching a development build never hijacks the production login item.
     static func repairIfMoved() {
         state { s in
-            if case .stale = s { enable { _, _ in } }
+            if case .stale(let target) = s {
+                let isInstalledApp = Bundle.main.bundlePath == "/Applications/Kraken.app"
+                let targetExists = FileManager.default.fileExists(atPath: target)
+                if isInstalledApp || !targetExists {
+                    enable { _, _ in }
+                }
+            }
         }
     }
 }

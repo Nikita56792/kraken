@@ -53,9 +53,9 @@ This installs
 |---|---|
 | `/Library/Filesystems/krakenfs.fs/Contents/Extensions/KrakenFS.kext` | the kext (root:wheel) |
 | `/Library/Filesystems/krakenfs.fs/Contents/Resources/mount_krakenfs` | mount helper, setuid root (4755) |
-| `/Library/LaunchDaemons/com.kraken.krakenfs.load.plist` | runs `kmutil load -p …` at every boot (skip with `KRAKENFS_NO_BOOT_LOAD=1`) |
+| `/Library/LaunchDaemons/com.kraken.krakenfs.load.plist` | runs `kmutil load -p /Library/Filesystems/krakenfs.fs/Contents/Extensions/KrakenFS.kext` at every boot (skip with `KRAKENFS_NO_BOOT_LOAD=1`) |
 
-and runs `kmutil load -p` on the kext. Then:
+and runs `kmutil load -p` on the kext. `install.sh` exits `0` when loaded immediately, `27` or `28` when staged and awaiting Privacy & Security approval and/or a restart, or another non-zero code on a genuine error. When `27`/`28` is returned:
 
 1. System Settings → Privacy & Security → allow the KrakenFS system software
    (at the bottom of the page); confirm the restart / collection rebuild.
@@ -78,7 +78,7 @@ ls /dev/krakenfs*                                    # /dev/krakenfs0 … /dev/k
 sysctl vfs.generic.krakenfs                          # version, counters, tunables
 ```
 
-If it is listed in the collection but not loaded: `sudo kmutil load -b com.kraken.filesystems.krakenfs`.
+If it is listed in the collection but not loaded: `sudo kmutil load -p /Library/Filesystems/krakenfs.fs/Contents/Extensions/KrakenFS.kext`.
 
 Mounting is done by the daemon (PROTOCOL.md §1). By hand, for a test with any
 FUSE daemon that accepts an already open device descriptor:
@@ -136,5 +136,8 @@ Idempotent.
 
 * Unmount: `umount <mountpoint>` or `diskutil unmount force <mountpoint>`.
   If the daemon dies the volume is marked dead and must be unmounted.
-* The kext has been compiled and statically validated against the running
-  kernel (see CHANGES.md §6) but has not been loaded on this machine yet.
+* Current kext version is **build 12** (running live on macOS 27 / arm64e, Apple M4 Max),
+  including write-back error propagation, asynchronous write-behind, `clonefile`,
+  `renamex_np` (`RENAME_SWAP` / `RENAME_EXCL`), `attr-reply`, `complete-dirs`,
+  shared read locks (`FUSEFS_SHARED_LOCK`), and per-vnode hot macOS xattr negative caching
+  (`vfs.generic.krakenfs.counters.xattr_neg_hits`). See `CHANGES.md` for full build history.

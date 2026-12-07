@@ -118,8 +118,15 @@ impl XDR for Vec<u8> {
         Ok(())
     }
     fn deserialize<R: Read>(&mut self, src: &mut R) -> std::io::Result<()> {
+        const MAX_XDR_BYTES: u32 = 32 << 20;
         let mut length: u32 = 0;
         length.deserialize(src)?;
+        if length > MAX_XDR_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("XDR byte array length {length} exceeds maximum {MAX_XDR_BYTES}"),
+            ));
+        }
         self.resize(length as usize, 0);
         src.read_exact(self)?;
         // read padding
@@ -150,8 +157,15 @@ impl XDR for Vec<u32> {
         Ok(())
     }
     fn deserialize<R: Read>(&mut self, src: &mut R) -> std::io::Result<()> {
+        const MAX_XDR_U32S: u32 = 8_388_608;
         let mut length: u32 = 0;
         length.deserialize(src)?;
+        if length > MAX_XDR_U32S {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("XDR u32 array length {length} exceeds maximum {MAX_XDR_U32S}"),
+            ));
+        }
         self.resize(length as usize, 0);
         for i in self {
             i.deserialize(src)?;
@@ -232,3 +246,34 @@ macro_rules! xdr_bool_union {
 pub(crate) use xdr_bool_union;
 pub(crate) use xdr_enum_serde;
 pub(crate) use xdr_struct;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn vec_u8_rejects_oversize_length_without_allocating() {
+        let oversized = (32u32 << 20) + 1;
+        let raw = oversized.to_be_bytes();
+        let mut out: Vec<u8> = Vec::new();
+        let err = out.deserialize(&mut Cursor::new(&raw)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(out.is_empty());
+
+        let max_raw = u32::MAX.to_be_bytes();
+        let err = out.deserialize(&mut Cursor::new(&max_raw)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn vec_u32_rejects_oversize_length_without_allocating() {
+        let oversized = 8_388_609u32;
+        let raw = oversized.to_be_bytes();
+        let mut out: Vec<u32> = Vec::new();
+        let err = out.deserialize(&mut Cursor::new(&raw)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(out.is_empty());
+    }
+}

@@ -11,6 +11,6 @@
 <li>mounts the disk and starts the Kraken menu-bar icon at login;</li>
 <li>opens the disk in Finder.</li>
 </ul>
-<p>Updating keeps every file on the disk and takes over in a few seconds without unmounting it — programs with files open on it keep working.</p>
-<p class="m">No system settings or macOS security are changed and no kernel extensions are installed.</p>
+<p>Updating keeps every file on the disk — in NFS mode it takes over in a few seconds without unmounting, and in KrakenFS kernel mode it restarts cleanly when idle (or stages updates for the next restart).</p>
+<p class="m">macOS security settings are never changed. If SIP kext signing is disabled, the KrakenFS kernel extension is installed automatically for native local-volume speed (approval in Privacy &amp; Security and a restart activate it); otherwise Kraken Disk runs transparently in NFS mode alongside in-place APFS Fast Compression for high-speed apps and projects.</p>
 </body></html>

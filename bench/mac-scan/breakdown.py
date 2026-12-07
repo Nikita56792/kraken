@@ -1,5 +1,6 @@
 import os, sys, json, subprocess
-EST = '/Users/nikitasyzdykov/Desktop/kraken/core/target/release/examples/estimate'
+from pathlib import Path
+EST = os.environ.get('KRAKEN_ESTIMATE_BIN') or str(Path(__file__).resolve().parents[2] / 'core/target/release/examples/estimate')
 H = os.path.expanduser('~')
 for top in sys.argv[1:]:
     print('==', top.replace(H, '~'), flush=True)

@@ -43,6 +43,7 @@ pub const JXL_MAX_BYTES: u64 = 256 << 20;
 /// transcoding, 1 only −15.4 %.
 pub const JXL_EFFORT: u32 = 7;
 /// A transcode that saves less than this share is declined.
+#[cfg(feature = "jxl")]
 const JXL_MIN_SAVING: f64 = 0.02;
 
 /// The codec hint for the chunk `[off, off + len)` of a file whose PCM region is `audio`.
@@ -109,6 +110,12 @@ pub(crate) struct MediaState {
     prefetching: Arc<AtomicUsize>,
     /// Decline rows not yet written (published with the next conversion or `jxl_flush`).
     pending_skips: Mutex<Vec<(u64, MediaRow)>>,
+    /// Cached list of WAV/AIFF inodes keyed by `StoreInner::ns_epoch`, so idle recompression
+    /// does not re-scan millions of DIRENTS on every 256 MiB pass.
+    audio_inodes: Mutex<Option<(u64, Vec<u64>)>>,
+    /// Original JPEG BLAKE3 → (orig_len, jxl_len, donor_ino): lets `jxl_convert_staged` reuse
+    /// existing JXL chunk extents for identical JPEGs without re-running libjxl effort 7.
+    jxl_by_hash: quick_cache::sync::Cache<[u8; 32], (u64, u64, u64)>,
     /// Reconstructions done by this process and their total time (status / tests).
     pub reconstructions: Arc<AtomicU64>,
     pub reconstruct_ns: Arc<AtomicU64>,
@@ -122,6 +129,8 @@ impl MediaState {
             locks: (0..64).map(|_| Mutex::new(())).collect(),
             prefetching: Arc::new(AtomicUsize::new(0)),
             pending_skips: Mutex::new(vec![]),
+            audio_inodes: Mutex::new(None),
+            jxl_by_hash: quick_cache::sync::Cache::new(64 << 10),
             reconstructions: Arc::new(AtomicU64::new(0)),
             reconstruct_ns: Arc::new(AtomicU64::new(0)),
         }
@@ -129,6 +138,8 @@ impl MediaState {
 
     pub(crate) fn clear_cache(&self) {
         self.cache.clear();
+        self.jxl_by_hash.clear();
+        *self.audio_inodes.lock().unwrap() = None;
     }
 
     /// Releases the restore cache from another thread (memory-pressure handler).
@@ -227,6 +238,20 @@ fn is_jpeg_name(name: &[u8]) -> bool {
 impl StoreInner {
     // ------------------------------------------------------------------ audio
 
+    /// Reads up to `buf.len()` bytes from offset 0 of `ino`, looping across short reads
+    /// (e.g. a file straddling the ring published boundary).
+    fn read_prefix(&self, ino: u64, buf: &mut [u8]) -> Option<usize> {
+        let mut done = 0;
+        while done < buf.len() {
+            let n = self.read_at(ino, done as u64, &mut buf[done..]).ok()?;
+            if n == 0 {
+                break;
+            }
+            done += n;
+        }
+        Some(done)
+    }
+
     /// PCM region of the file `ino` (header read through the store: works for hot, sealed and
     /// copy-on-write files). None unless it starts with a WAV/AIFF header.
     pub(crate) fn audio_region(&self, ino: u64) -> Option<AudioRegion> {
@@ -235,11 +260,11 @@ impl StoreInner {
             return None;
         }
         let mut magic = [0u8; 12];
-        if self.read_at(ino, 0, &mut magic).ok()? < 12 || !audio::maybe_header(&magic) {
+        if self.read_prefix(ino, &mut magic)? < 12 || !audio::maybe_header(&magic) {
             return None;
         }
         let mut head = vec![0u8; SNIFF_BYTES.min(i.size) as usize];
-        let n = self.read_at(ino, 0, &mut head).ok()?;
+        let n = self.read_prefix(ino, &mut head)?;
         audio::sniff(&head[..n], i.size)
     }
 
@@ -247,31 +272,77 @@ impl StoreInner {
     /// header) located in one of `segments`. A chunk shared by several files takes the first
     /// file's layout (any is valid: the record carries the one it was encoded with).
     pub(crate) fn audio_chunk_hints(&self, segments: &HashSet<u32>) -> Result<HashMap<ChunkId, AudioChunk>> {
-        let mut inos = vec![];
+        if segments.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ns_ep = self.ns_epoch.load(SeqCst);
+        let inos = {
+            let cached = self.media.audio_inodes.lock().unwrap();
+            match &*cached {
+                Some((ep, list)) if *ep == ns_ep => Some(list.clone()),
+                _ => None,
+            }
+        };
+        let inos = match inos {
+            Some(list) => list,
+            None => {
+                let mut list = vec![];
+                {
+                    let tx = self.j.db.begin_read()?;
+                    for r in tx.open_table(DIRENTS)?.iter()? {
+                        let (k, v) = r?;
+                        let name = k.value().1;
+                        if !is_appledouble(name) && name_ext_is(name, audio::is_audio_ext) {
+                            list.push(v.value());
+                        }
+                    }
+                }
+                list.sort_unstable();
+                list.dedup();
+                if self.ns_epoch.load(SeqCst) == ns_ep {
+                    *self.media.audio_inodes.lock().unwrap() = Some((ns_ep, list.clone()));
+                }
+                list
+            }
+        };
+        if inos.is_empty() {
+            return Ok(HashMap::new());
+        }
+        // Only inspect/read WAV/AIFF headers for files that actually have at least one extent in
+        // `segments`, avoiding disk reads for unrelated audio files.
+        let mut matching: Vec<(u64, Vec<(u64, ChunkId, u32)>)> = vec![];
         {
             let tx = self.j.db.begin_read()?;
-            for r in tx.open_table(DIRENTS)?.iter()? {
-                let (k, v) = r?;
-                let name = k.value().1;
-                if !is_appledouble(name) && name_ext_is(name, audio::is_audio_ext) {
-                    inos.push(v.value());
+            let inodes = tx.open_table(INODES)?;
+            let ext = tx.open_table(EXTENTS)?;
+            let chunks = tx.open_table(CHUNKS)?;
+            for ino in inos {
+                let Some(v) = inodes.get(ino)? else { continue };
+                let Ok(i) = Inode::decode(v.value()) else { continue };
+                if i.kind != Kind::File || i.hot || i.media || i.size < 44 {
+                    continue;
+                }
+                let mut hits = vec![];
+                for r in ext.range((ino, 0)..=(ino, u64::MAX))? {
+                    let (k, v) = r?;
+                    let (id, len) = decode_extent(v.value());
+                    if let Some(c) = chunks.get(&id)? {
+                        let (loc, _) = decode_chunk(c.value());
+                        if segments.contains(&loc.segment) {
+                            hits.push((k.value().1, id, len));
+                        }
+                    }
+                }
+                if !hits.is_empty() {
+                    matching.push((ino, hits));
                 }
             }
         }
-        inos.sort_unstable();
-        inos.dedup();
         let mut out = HashMap::new();
-        for ino in inos {
+        for (ino, hits) in matching {
             let Some(region) = self.audio_region(ino) else { continue };
-            let Ok(layout) = self.load_layout(ino) else { continue };
-            if layout.hot || layout.inline.is_some() {
-                continue;
-            }
-            for &(off, id, loc) in layout.extents.iter() {
-                if !segments.contains(&loc.segment) {
-                    continue;
-                }
-                if let Some((phase, start, end)) = region.chunk(off, loc.raw_len as usize) {
+            for (off, id, len) in hits {
+                if let Some((phase, start, end)) = region.chunk(off, len as usize) {
                     out.entry(id).or_insert(AudioChunk { fmt: region.fmt, phase, start, end });
                 }
             }
@@ -371,16 +442,46 @@ impl StoreInner {
     /// pool's width: the files someone is waiting for (user-initiated QoS on the live pool) get
     /// the cores first, the guesses take what is left. Bounded to that pool's width in flight.
     fn media_prefetch_after(&self, ino: u64) {
+        const MAX_PREFETCH_DIR_SCAN: usize = 2048;
+        const MAX_PREFETCH_LOOKAHEAD: usize = PREFETCH_FILES * 8;
         let Ok(i) = self.stat(ino) else { return };
         if i.parent == 0 {
             return;
         }
-        let Ok(entries) = self.read_dir(i.parent) else { return };
-        let Some(pos) = entries.iter().position(|e| e.1 == ino) else { return };
+        // Cap directory scan so a huge folder (>2048 entries) never stalls every restore miss.
+        let candidates: Vec<u64> = {
+            let Ok(tx) = self.j.db.begin_read() else { return };
+            let Ok(t) = tx.open_table(DIRENTS) else { return };
+            let Ok(iter) = t.range((i.parent, &[][..])..(i.parent + 1, &[][..])) else { return };
+            let mut found = false;
+            let mut seen = 0usize;
+            let mut out = Vec::new();
+            for r in iter {
+                let Ok((_, v)) = r else { return };
+                let child = v.value();
+                if found {
+                    out.push(child);
+                    if out.len() >= MAX_PREFETCH_LOOKAHEAD {
+                        break;
+                    }
+                } else if child == ino {
+                    found = true;
+                } else {
+                    seen += 1;
+                    if seen >= MAX_PREFETCH_DIR_SCAN {
+                        return;
+                    }
+                }
+            }
+            out
+        };
+        if candidates.is_empty() {
+            return;
+        }
         let Ok(pool) = self.pool_for((self.pool().current_num_threads() / 2).max(2), libc::qos_class_t::QOS_CLASS_UTILITY) else { return };
         let limit = pool.current_num_threads();
         let mut started = 0;
-        for &(_, child) in entries[pos + 1..].iter() {
+        for child in candidates {
             if started >= PREFETCH_FILES || self.media.prefetching.load(SeqCst) >= limit {
                 break;
             }
@@ -412,13 +513,19 @@ impl StoreInner {
     // ------------------------------------------------------------------ JPEG XL: writes
 
     /// The seal gate (shared) for a data write to `ino` (`new_size`: a size change; None: a
-    /// write). A file stored as JPEG XL is restored to plain chunks first, outside the gate;
-    /// under the gate the state is re-checked (a conversion publishes holding it exclusively),
-    /// so the write never runs on a converted file.
+    /// write). A file stored as JPEG XL is restored to plain chunks first, outside the gate —
+    /// except `truncate(0)`, which drops the JPEG XL extents and MEDIA row directly without
+    /// restoring (never failing `truncate(0)` with ENOSPC). Under the gate the state is
+    /// re-checked (a conversion publishes holding it exclusively), so the write never runs on a
+    /// converted file.
     pub(crate) fn media_write_gate(&self, ino: u64, new_size: Option<u64>) -> Result<std::sync::RwLockReadGuard<'_, ()>> {
         loop {
             let g = self.seal_gate.read().unwrap();
             match self.stat(ino) {
+                Ok(i) if i.media && new_size == Some(0) => {
+                    drop(g);
+                    self.jxl_drop_zero(ino)?;
+                }
                 Ok(i) if i.media && new_size.is_none_or(|s| s != i.size) => {
                     drop(g);
                     self.jxl_restore(ino)?;
@@ -428,7 +535,63 @@ impl StoreInner {
         }
     }
 
+    /// Drops a JPEG XL file's extents and MEDIA row directly on `truncate(0)` without decoding
+    /// or appending new chunks (freeing space cleanly even when the volume is full).
+    pub(crate) fn jxl_drop_zero(&self, ino: u64) -> Result<bool> {
+        if rayon::current_thread_index().is_some() {
+            return off_pool(|| self.jxl_drop_zero(ino));
+        }
+        let _m = self.media.lock(ino);
+        let _gate = self.seal_gate.write().unwrap();
+        let now = now_ns();
+        let done = self.durable_txn_with_delta(|tx| {
+            let mut inodes = tx.open_table(INODES)?;
+            let Some(mut cur) = inodes.get(ino)?.map(|v| Inode::decode(v.value())).transpose()? else {
+                return Ok((false, 0, 0));
+            };
+            if !cur.media {
+                return Ok((false, 0, 0));
+            }
+            let mut chunks = tx.open_table(CHUNKS)?;
+            let mut extents = tx.open_table(EXTENTS)?;
+            let mut ids = vec![];
+            for r in extents.range((ino, 0)..=(ino, u64::MAX))? {
+                let (_, v) = r?;
+                ids.push(decode_extent(v.value()).0);
+            }
+            for id in &ids {
+                let cur = chunks.get(id)?.map(|v| *v.value());
+                if let Some(v) = cur {
+                    let (loc, refs) = decode_chunk(&v);
+                    chunks.insert(id, &encode_chunk(loc, refs.saturating_sub(1)))?;
+                }
+            }
+            extents.retain_in((ino, 0)..=(ino, u64::MAX), |_, _| false)?;
+            tx.open_table(INLINE)?.remove(ino)?;
+            tx.open_table(MEDIA)?.remove(ino)?;
+            tx.open_table(HOT)?.insert(ino, 0u64)?;
+            let old_size = cur.size;
+            cur.media = false;
+            cur.hot = true;
+            cur.cow = false;
+            cur.size = 0;
+            cur.mtime_ns = now;
+            cur.ctime_ns = now;
+            inodes.insert(ino, &cur.encode()[..])?;
+            Ok((true, -(old_size as i64), 0))
+        }, || {
+            self.inode_cache.remove(&ino);
+            self.layout_cache.remove(&ino);
+            self.media.rows.remove(&ino);
+        })?;
+        if done {
+            self.hot_state(ino);
+        }
+        Ok(done)
+    }
+
     /// Reads the bytes an extent list describes (`len` bytes from offset 0).
+    #[cfg(feature = "jxl")]
     fn read_extent_bytes(&self, extents: &[(u64, ChunkId, Loc)], len: u64) -> Result<Vec<u8>> {
         read_extents(&self.segs, &self.pool(), extents, len)
     }
@@ -508,6 +671,7 @@ impl StoreInner {
         })
     }
 
+    #[cfg(feature = "jxl")]
     fn jxl_decline(&self, ino: u64, i: &Inode, why: String) -> ConvertOutcome {
         self.media.pending_skips.lock().unwrap().push((ino, MediaRow::Skip { size: i.size, mtime_ns: i.mtime_ns }));
         ConvertOutcome::Declined(why)
@@ -567,26 +731,41 @@ impl StoreInner {
             return Ok(self.jxl_decline(ino, &i, "not a JPEG (no FF D8 FF)".into()));
         }
         let hash = *blake3::hash(&orig).as_bytes();
-        let jxl = match jpegxl::transcode_verified(&orig, JXL_EFFORT, pool) {
-            Ok(v) => v,
-            Err(e) if e.downcast_ref::<jpegxl::Rejected>().is_some() => return Ok(self.jxl_decline(ino, &i, format!("{e:#}"))),
-            Err(e) => return Err(e),
+        // Fast dedup path: if another converted JPEG with the exact same original BLAKE3 already
+        // exists, reuse its JXL chunk extents directly without running expensive libjxl encode+decode.
+        let reused = if !stop_before_publish {
+            self.find_jxl_donor(ino, i.size, &hash)?
+        } else {
+            None
         };
-        if (jxl.len() as f64) > (orig.len() as f64) * (1.0 - JXL_MIN_SAVING) {
-            return Ok(self.jxl_decline(ino, &i, format!("no gain ({} → {} bytes)", orig.len(), jxl.len())));
-        }
-        drop(orig);
-        let _ingest = self.ingest_lock.lock().unwrap();
-        let mut new_chunks = vec![];
-        let list = self.ingest_bytes(&jxl, None, &mut new_chunks)?;
-        // Records before the durable commit that references them (I4, segment.rs).
-        self.j.sync_segments(SyncMode::Barrier)?;
-        if stop_before_publish {
-            return Ok(ConvertOutcome::Raced);
-        }
+        let was_reused = reused.is_some();
+        let (jxl_len, list, new_chunks, _ingest_guard) = if let Some((jxl_len, donor_extents)) = reused {
+            drop(orig);
+            let ingest = self.ingest_lock.lock().unwrap();
+            (jxl_len, donor_extents, vec![], ingest)
+        } else {
+            let jxl = match jpegxl::transcode_verified(&orig, JXL_EFFORT, pool) {
+                Ok(v) => v,
+                Err(e) if e.downcast_ref::<jpegxl::Rejected>().is_some() => return Ok(self.jxl_decline(ino, &i, format!("{e:#}"))),
+                Err(e) => return Err(e),
+            };
+            if (jxl.len() as f64) > (orig.len() as f64) * (1.0 - JXL_MIN_SAVING) {
+                return Ok(self.jxl_decline(ino, &i, format!("no gain ({} → {} bytes)", orig.len(), jxl.len())));
+            }
+            drop(orig);
+            let ingest = self.ingest_lock.lock().unwrap();
+            let mut new_chunks = vec![];
+            let list = self.ingest_bytes(&jxl, None, &mut new_chunks)?;
+            // Records before the durable commit that references them (I4, segment.rs).
+            self.j.sync_segments(SyncMode::Barrier)?;
+            if stop_before_publish {
+                return Ok(ConvertOutcome::Raced);
+            }
+            (jxl.len() as u64, list, new_chunks, ingest)
+        };
         let _gate = self.seal_gate.write().unwrap();
         let skips = std::mem::take(&mut *self.media.pending_skips.lock().unwrap());
-        let row = MediaRow::Jxl { orig_len: i.size, jxl_len: jxl.len() as u64, hash };
+        let row = MediaRow::Jxl { orig_len: i.size, jxl_len, hash };
         let done = self.durable_txn(|tx| {
             let mut media = tx.open_table(MEDIA)?;
             for (s_ino, s_row) in &skips {
@@ -618,7 +797,62 @@ impl StoreInner {
                 self.media.rows.remove(s_ino);
             }
         })?;
-        Ok(if done { ConvertOutcome::Converted { orig: i.size, jxl: jxl.len() as u64 } } else { ConvertOutcome::Raced })
+        drop(_gate);
+        drop(_ingest_guard);
+        if done {
+            self.media.jxl_by_hash.insert(hash, (i.size, jxl_len, ino));
+            Ok(ConvertOutcome::Converted { orig: i.size, jxl: jxl_len })
+        } else {
+            if was_reused {
+                self.media.jxl_by_hash.remove(&hash);
+            }
+            Ok(ConvertOutcome::Raced)
+        }
+    }
+
+    /// Looks up an existing converted JPEG inode with identical `(orig_len, hash)` and returns its
+    /// JXL `(jxl_len, extents)` if all chunks are still live in CHUNKS.
+    #[cfg(feature = "jxl")]
+    fn find_jxl_donor(&self, self_ino: u64, orig_len: u64, hash: &[u8; 32]) -> Result<Option<(u64, Vec<(u64, ChunkId, u32)>)>> {
+        let Some((d_orig, d_jxl, donor_ino)) = self.media.jxl_by_hash.get(hash) else {
+            return Ok(None);
+        };
+        if d_orig != orig_len || donor_ino == self_ino {
+            return Ok(None);
+        }
+        let tx = self.j.db.begin_read()?;
+        let Some(iv) = tx.open_table(INODES)?.get(donor_ino)? else {
+            self.media.jxl_by_hash.remove(hash);
+            return Ok(None);
+        };
+        let di = Inode::decode(iv.value())?;
+        if !di.media || di.hot || di.cow || di.size != orig_len {
+            self.media.jxl_by_hash.remove(hash);
+            return Ok(None);
+        }
+        let row = tx.open_table(MEDIA)?.get(donor_ino)?.map(|v| MediaRow::decode(v.value())).transpose()?;
+        if !matches!(row, Some(MediaRow::Jxl { orig_len: o, jxl_len: j, hash: h }) if o == orig_len && j == d_jxl && &h == hash) {
+            self.media.jxl_by_hash.remove(hash);
+            return Ok(None);
+        }
+        let ext = tx.open_table(EXTENTS)?;
+        let chunks = tx.open_table(CHUNKS)?;
+        let mut out = vec![];
+        let mut covered = 0u64;
+        for r in ext.range((donor_ino, 0)..=(donor_ino, u64::MAX))? {
+            let (k, v) = r?;
+            let off = k.value().1;
+            let (id, len) = decode_extent(v.value());
+            if off != covered || chunks.get(&id)?.is_none() {
+                return Ok(None);
+            }
+            out.push((off, id, len));
+            covered += len as u64;
+        }
+        if covered != d_jxl || out.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((d_jxl, out)))
     }
 
     /// Restores a file stored as JPEG XL to plain chunks (reconstruction verified against the
@@ -692,18 +926,22 @@ impl StoreInner {
                 let (k, v) = r?;
                 let name = k.value().1;
                 let ino = v.value();
-                if is_appledouble(name) || !seen.insert(ino) {
+                if is_appledouble(name) {
                     continue;
                 }
                 let (jpeg, wav) = (is_jpeg_name(name), name_ext_is(name, audio::is_audio_ext));
-                if !jpeg && !wav {
+                let is_jxl = matches!(rows.get(&ino), Some(MediaRow::Jxl { .. }));
+                if !jpeg && !wav && !is_jxl {
+                    continue;
+                }
+                if !seen.insert(ino) {
                     continue;
                 }
                 let Some(i) = inodes.get(ino)?.map(|v| Inode::decode(v.value())).transpose()? else { continue };
                 if i.kind != Kind::File {
                     continue;
                 }
-                if wav {
+                if wav && !i.media {
                     s.audio_files += 1;
                     s.audio_bytes += i.size;
                     if !i.hot && !i.cow {
@@ -721,10 +959,14 @@ impl StoreInner {
                     }
                     continue;
                 }
+                if !jpeg && !i.media {
+                    continue;
+                }
                 s.jpeg_files += 1;
                 s.jpeg_bytes += i.size;
                 match rows.get(&ino) {
-                    Some(MediaRow::Jxl { orig_len, jxl_len, .. }) if i.media => {
+                    Some(MediaRow::Jxl { orig_len, jxl_len, hash }) if i.media => {
+                        self.media.jxl_by_hash.insert(*hash, (*orig_len, *jxl_len, ino));
                         s.jpeg_converted += 1;
                         s.jpeg_saved_bytes += orig_len.saturating_sub(*jxl_len);
                         s.converted.push(ino);
@@ -747,7 +989,17 @@ impl StoreInner {
             for (ino, row) in &rows {
                 let i = inodes.get(*ino)?.map(|v| Inode::decode(v.value())).transpose()?;
                 let keep = match (row, &i) {
-                    (MediaRow::Jxl { .. }, Some(i)) => i.media,
+                    (MediaRow::Jxl { orig_len, jxl_len, .. }, Some(i)) => {
+                        if i.media && i.kind == Kind::File && seen.insert(*ino) {
+                            s.jpeg_files += 1;
+                            s.jpeg_bytes += i.size;
+                            s.jpeg_converted += 1;
+                            s.jpeg_saved_bytes += orig_len.saturating_sub(*jxl_len);
+                            s.converted.push(*ino);
+                            s.converted_bytes += orig_len;
+                        }
+                        i.media
+                    }
                     (MediaRow::Skip { size, mtime_ns }, Some(i)) => *size == i.size && *mtime_ns == i.mtime_ns,
                     (_, None) => false,
                 };
@@ -781,6 +1033,7 @@ impl StoreInner {
     /// up to `sample` of the photos not yet converted (spread evenly over the disk) are encoded as
     /// JPEG XL for real and compared with what they occupy now (their records), the rate applied
     /// to all of them; turning it off — the exact bytes the converted photos save now.
+    #[cfg(feature = "jxl")]
     pub fn jpeg_xl_estimate(&self, sample: usize, pool: &rayon::ThreadPool) -> Result<JxlEstimate> {
         let t0 = std::time::Instant::now();
         let ms = self.media_scan()?;
@@ -829,6 +1082,11 @@ impl StoreInner {
         Ok(e)
     }
 
+    #[cfg(not(feature = "jxl"))]
+    pub fn jpeg_xl_estimate(&self, _sample: usize, _pool: &rayon::ThreadPool) -> Result<JxlEstimate> {
+        bail!("this build has no JPEG XL support (feature `jxl`)")
+    }
+
     /// Bytes available to unprivileged writers on the store's volume.
     pub fn free_space(&self) -> u64 {
         let Ok(p) = CString::new(self.root.as_os_str().as_bytes()) else { return 0 };
@@ -855,6 +1113,7 @@ fn off_pool<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 
 /// Reads `len` bytes described by `extents` (sorted, contiguous from 0) with batched parallel
 /// fetches.
+#[cfg(feature = "jxl")]
 fn read_extents(segs: &Segments, pool: &rayon::ThreadPool, extents: &[(u64, ChunkId, Loc)], len: u64) -> Result<Vec<u8>> {
     let covered = extents.last().map(|e| e.0 + e.2.raw_len as u64).unwrap_or(0);
     ensure!(covered == len, "extents cover {covered} of {len} bytes");
@@ -872,6 +1131,7 @@ fn read_extents(segs: &Segments, pool: &rayon::ThreadPool, extents: &[(u64, Chun
 }
 
 /// The JPEG XL extents of `ino` as committed now.
+#[cfg(feature = "jxl")]
 fn jxl_extents(j: &Journal, ino: u64) -> Result<Vec<(u64, ChunkId, Loc)>> {
     let tx = j.db.begin_read()?;
     let ext = tx.open_table(EXTENTS)?;
@@ -892,8 +1152,16 @@ fn jxl_extents(j: &Journal, ino: u64) -> Result<Vec<(u64, ChunkId, Loc)>> {
 fn reconstruct_raw(j: &Journal, segs: &Segments, pool: &rayon::ThreadPool, ino: u64, orig_len: u64, jxl_len: u64, hash: &[u8; 32]) -> Result<Arc<[u8]>> {
     #[cfg(feature = "jxl")]
     {
-        let extents = jxl_extents(j, ino)?;
-        let jxl = read_extents(segs, pool, &extents, jxl_len)?;
+        // Retry on stale segment locations (concurrent compaction retiring a segment).
+        let mut attempt = 0;
+        let jxl = loop {
+            let extents = jxl_extents(j, ino)?;
+            match read_extents(segs, pool, &extents, jxl_len) {
+                Ok(v) => break v,
+                Err(e) if attempt < 2 && is_stale_loc(&e) => attempt += 1,
+                Err(e) => return Err(e),
+            }
+        };
         let orig = crate::media::jpegxl::decode_jpeg(&jxl, orig_len as usize, pool).with_context(|| format!("reconstruct JPEG of inode {ino}"))?;
         ensure!(orig.len() as u64 == orig_len && blake3::hash(&orig).as_bytes() == hash, "inode {ino}: JPEG XL reconstruction does not match the original ({} of {orig_len} bytes)", orig.len());
         Ok(Arc::from(orig))
@@ -909,4 +1177,63 @@ fn reconstruct(j: &Journal, segs: &Segments, pool: &rayon::ThreadPool, ino: u64,
     st.reconstructions.fetch_add(1, Relaxed);
     st.reconstruct_ns.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
     Ok(v)
+}
+
+#[cfg(test)]
+mod wave1a_media_tests {
+    use super::*;
+
+    #[test]
+    fn truncate_zero_on_jxl_drops_without_restoring() {
+        let dir = std::env::temp_dir().join(format!("kraken-jxl-trunc0-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = crate::profile::Profile::Balanced.settings();
+        s.cache_bytes = 16 << 20;
+        s.threads = 2;
+        let st = Store::create(&dir, s).unwrap();
+
+        // Create and seal a file (large enough to use extents, not inline).
+        let (ino, _) = st.create_file(ROOT_INO, b"photo.jpg", 0o644, true).unwrap();
+        let body = vec![0x42u8; 128 << 10];
+        st.write_at(ino, 0, &body).unwrap();
+        st.seal_pass(&SealConfig { seal_after: Duration::ZERO, ..SealConfig::realtime() }).unwrap();
+        let orig_len = (body.len() as u64) + 32_768;
+        let fake_hash = [0xAAu8; 32];
+
+        // Mark `ino` as a JXL-converted file with a synthetic MEDIA row (if `truncate(0)` ever
+        // attempted `jxl_restore`, decoding this payload would fail AND 0 free space would fail
+        // with ENOSPC).
+        st.durable_txn_with_delta(|tx| {
+            let mut inodes = tx.open_table(INODES)?;
+            let mut i = Inode::decode(inodes.get(ino)?.unwrap().value())?;
+            let old = i.size;
+            i.media = true;
+            i.size = orig_len;
+            inodes.insert(ino, &i.encode()[..])?;
+            let row = MediaRow::Jxl { orig_len, jxl_len: body.len() as u64, hash: fake_hash };
+            tx.open_table(MEDIA)?.insert(ino, &row.encode()[..])?;
+            Ok(((), orig_len as i64 - old as i64, 0))
+        }, || {
+            st.inode_cache.remove(&ino);
+            st.layout_cache.remove(&ino);
+            st.media.rows.remove(&ino);
+        }).unwrap();
+        assert!(st.stat(ino).unwrap().media);
+        assert_eq!(st.statfs_fast().0, orig_len);
+
+        // Simulate a completely full volume: truncate(0) must still succeed without restoring.
+        st.test_set_free_space(Some(0));
+        let truncated = st.truncate(ino, 0).unwrap();
+        assert_eq!(truncated.size, 0);
+        assert!(!truncated.media);
+        assert_eq!(st.media_reconstructions().0, 0, "truncate(0) must never reconstruct/restore JXL");
+        assert_eq!(st.statfs_fast().0, 0);
+
+        let exact = st.stats().unwrap();
+        assert_eq!(st.statfs_fast(), (exact.logical_bytes, exact.inodes));
+        let (problems, _, _, _) = st.fsck().unwrap();
+        assert!(problems.is_empty(), "fsck: {problems:?}");
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
