@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="Kraken">
+  <defs>
+    <!-- macOS dark graphite / space-gray squircle tile -->
+    <linearGradient id="bg" x1="512" y1="64" x2="512" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2a2d34"/>
+      <stop offset="52%" stop-color="#1b1d22"/>
+      <stop offset="100%" stop-color="#111317"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="512" cy="320" r="430" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.10"/>
+      <stop offset="58%" stop-color="#9aa3b2" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#111317" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="512" y1="74" x2="512" y2="950" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.18"/>
+      <stop offset="35%" stop-color="#ffffff" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.28"/>
+    </linearGradient>
+
+    <!-- Brushed titanium / anodized silver-gray top storage slab -->
+    <linearGradient id="topPlate" x1="250" y1="255" x2="774" y2="515" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#dce1e8"/>
+      <stop offset="50%" stop-color="#b4bcc8"/>
+      <stop offset="100%" stop-color="#8b94a3"/>
+    </linearGradient>
+    <linearGradient id="topEdge" x1="242" y1="380" x2="782" y2="555" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#858e9c"/>
+      <stop offset="55%" stop-color="#68707d"/>
+      <stop offset="100%" stop-color="#505763"/>
+    </linearGradient>
+    <linearGradient id="topShine" x1="512" y1="250" x2="512" y2="495" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#ffffff" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Cool-neutral light-gray / slate-gray storage tiers below -->
+    <linearGradient id="midStroke" x1="256" y1="535" x2="768" y2="660" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e5e9ef"/>
+      <stop offset="100%" stop-color="#b6becb"/>
+    </linearGradient>
+    <linearGradient id="botStroke" x1="256" y1="650" x2="768" y2="775" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#b8c0cd"/>
+      <stop offset="100%" stop-color="#87909e"/>
+    </linearGradient>
+
+    <filter id="tileShadow" x="-12%" y="-10%" width="124%" height="126%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#050608" flood-opacity="0.36"/>
+    </filter>
+    <filter id="layerShadow" x="-15%" y="-15%" width="130%" height="140%">
+      <feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#050608" flood-opacity="0.50"/>
+    </filter>
+  </defs>
+
+  <!-- macOS squircle base -->
+  <g filter="url(#tileShadow)">
+    <rect x="74" y="74" width="876" height="876" rx="198" ry="198" fill="url(#bg)"/>
+    <rect x="74" y="74" width="876" height="876" rx="198" ry="198" fill="url(#glow)"/>
+    <rect x="76.5" y="76.5" width="871" height="871" rx="195.5" ry="195.5" fill="none" stroke="url(#rim)" stroke-width="5"/>
+  </g>
+
+  <!-- Layered isometric storage stack (Kraken compressed tiers) -->
+  <g filter="url(#layerShadow)">
+    <!-- Bottom storage tier -->
+    <path
+      d="M256 644 L488 760 Q512 772 536 760 L768 644"
+      fill="none"
+      stroke="url(#botStroke)"
+      stroke-width="46"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+
+    <!-- Middle storage tier -->
+    <path
+      d="M256 528 L488 644 Q512 656 536 644 L768 528"
+      fill="none"
+      stroke="url(#midStroke)"
+      stroke-width="46"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+
+    <!-- Top active volume slab: seamless extruded side wall + top face -->
+    <path
+      d="M242 376 L242 422 Q242 438 264 449 L488 561 Q512 573 536 561 L760 449 Q782 438 782 422 L782 376 Z"
+      fill="url(#topEdge)"
+    />
+    <path
+      d="M488 252 Q512 240 536 252 L760 364 Q782 375 782 376 Q782 387 760 398 L536 510 Q512 522 488 510 L264 398 Q242 387 242 376 Q242 375 264 364 Z"
+      fill="url(#topPlate)"
+    />
+    <path
+      d="M488 256 Q512 245 536 256 L754 365 Q772 374 754 383 L536 492 Q512 503 488 492 L270 383 Q252 374 270 365 Z"
+      fill="url(#topShine)"
+    />
+
+    <!-- Inner recessed storage platter diamond -->
+    <path
+      d="M498 326 Q512 319 526 326 L618 372 Q632 379 618 386 L526 432 Q512 439 498 432 L406 386 Q392 379 406 372 Z"
+      fill="#16191f"
+      fill-opacity="0.24"
+      stroke="#ffffff"
+      stroke-opacity="0.46"
+      stroke-width="6"
+    />
+  </g>
+</svg>
